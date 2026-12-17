@@ -1,0 +1,90 @@
+---
+type: Capability
+title: "AMI hardware profiler"
+description: "Measures a machine's memory topology (RAM bandwidth, GPUs, PCIe, NVMe sequential and random reads, free disk) so RelayLM can plan how a model is loaded."
+tags: [feature-spec]
+x-fs-id: FS-003
+x-fs-status: approved
+x-fs-repo: relaylm
+x-fs-requirement: ""
+x-fs-parent: "FS-002"
+x-fs-depends-on: []
+x-fs-deprecates: []
+x-fs-created: "2026-12-17"
+---
+
+# FS-003 AMI hardware profiler
+
+Original prompt: [FS-002 prompt](prompts/FS-002.md).
+
+## 1. Context
+
+`detect()` in `src/relaylm/hardware/detector.py` reports RAM, free RAM, CPU cores, NVIDIA GPU VRAM (total and free) and compute capability. It runs in milliseconds and `relaylm setup` calls it each time. That is enough to fit a model into VRAM or RAM, but not to plan out-of-core inference: whether experts can stream from disk depends on NVMe read speed, and whether a CPU-resident model is usable depends on RAM bandwidth. Neither is measured today. This spec adds that measurement as a separate, slower profile, so the fast `detect()` path stays as it is. Parent: FS-002.
+
+## 2. Scope
+
+### In scope
+
+- A `MemoryTopology` result with CPU, RAM, GPU, PCIe and storage figures, each tagged with where it came from.
+- Probes for RAM bandwidth and for NVMe sequential and 4 KiB random reads in the model directory.
+- Caching of measured values, and live reads of free RAM, free VRAM and free disk.
+
+### Out of scope
+
+- Non-NVIDIA GPUs (AMD, Intel, Apple). They appear as no GPU, as today in `detect()`. Deferred.
+- Measuring GPU memory bandwidth or PCIe transfer speed. They come from a lookup and the link generation, tagged `nominal`.
+- Any change to `detect()` or `HardwareProfile`.
+
+## 3. Requirements
+
+- **FS-003.3.1** `profile_topology(model_dir)` in `src/relaylm/ami/profiler.py` returns a `MemoryTopology` with these fields: CPU model name and core count; RAM total, free and bandwidth in GB/s; for each GPU its name, VRAM total and free, compute capability, memory bandwidth in GB/s, PCIe generation and width and the resulting PCIe bandwidth in GB/s; and for the storage holding `model_dir` its kind, sequential read in GB/s, 4 KiB random read in IOPS and free space in GB.
+- **FS-003.3.2** Every measured or looked-up figure is a `Measure(value, source)` where `source` is `measured`, `nominal` or `unknown`. A probe that fails, times out or is unsupported yields `Measure(None, "unknown")`. `profile_topology` never raises for a probe failure.
+- **FS-003.3.3** The storage probe writes a temporary file of at least 1 GiB in `model_dir`, reads it back sequentially and with 4 KiB random reads, then deletes it, including when the probe fails. It skips the probe, as `unknown`, when the free space is under 2 GiB plus the file size, or when the page cache cannot be bypassed (`O_DIRECT` or an equivalent) and the file would fit in free RAM.
+- **FS-003.3.4** The RAM bandwidth probe copies a buffer of at least 256 MiB and finishes in under 3 seconds.
+- **FS-003.3.5** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives `unknown`. PCIe bandwidth is computed from the current link generation and width that `nvidia-smi` reports, and is `nominal`.
+- **FS-003.3.6** The storage `kind` is `nvme`, `ssd`, `hdd`, `network` or `unknown`; a `model_dir` under `/mnt/<drive>` on WSL2 has kind `windows-mount`, which the planner treats as slow.
+- **FS-003.3.7** Measured and nominal figures are cached in `hardware.json` under the config directory, keyed by CPU model, GPU names and the storage device, and reused for 30 days. Free RAM, free VRAM and free disk are read live on every call. `profile_topology(model_dir, refresh=True)` ignores the cache.
+- **FS-003.3.8** `detect()` and `HardwareProfile` keep their current fields, signatures and results.
+
+## 4. Design
+
+Files changed:
+
+- `src/relaylm/ami/__init__.py`, `src/relaylm/ami/profiler.py`: `Measure`, `GpuInfo`, `StorageInfo`, `MemoryTopology`, `profile_topology`.
+- `src/relaylm/ami/gpu_table.py`: GPU name to memory bandwidth in GB/s. `shortcut: a hand-kept table, replace it by a measured copy kernel when a GPU falls outside it too often.`
+- `tests/unit/test_ami_profiler.py`.
+
+Reuse: GPU queries use `_nvidia_smi_path` from `src/relaylm/hardware/detector.py`, with extra `--query-gpu` fields (`name`, `pcie.link.gen.current`, `pcie.link.width.current`) in their own call, as `_gpu_compute_cap` does, so an old driver rejecting a field does not hide the GPU. Free RAM comes from `detect()`.
+
+Probes run in `profile_topology` only. The `relaylm fit` and `relaylm bench` commands call it; `relaylm setup` does not until a later spec says so.
+
+## 5. Security and reliability
+
+The test file is created with mode 0600 inside the model directory and removed in a `finally`. No probe runs as root or touches any other path. A probe is capped at 10 seconds; on timeout the figure is `unknown`. Concurrent heavy disk use skews results, so the result also records the time it was taken, and a value is never cached when the probe's own duration was over twice its expected length.
+
+## 6. Acceptance criteria
+
+- **FS-003.6.1** Verifies FS-003.3.1, FS-003.3.2. With `nvidia-smi` and the probes stubbed, `profile_topology` returns every field of FS-003.3.1; with each probe stubbed to raise, it returns a topology whose affected fields are `Measure(None, "unknown")` and does not raise.
+- **FS-003.6.2** Verifies FS-003.3.3. After the storage probe, with the read step stubbed to raise, the temporary file does not exist. With free space under 2 GiB plus the file size, no file is created and the storage figures are `unknown`.
+- **FS-003.6.3** Verifies FS-003.3.4. The RAM probe with a fake clock returns bytes divided by seconds, and its buffer is at least 256 MiB.
+- **FS-003.6.4** Verifies FS-003.3.5. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal); an unlisted GPU name gives `unknown` bandwidth.
+- **FS-003.6.5** Verifies FS-003.3.6. A `model_dir` of `/mnt/c/models` on a stubbed WSL2 host has kind `windows-mount`.
+- **FS-003.6.6** Verifies FS-003.3.7. A second call within 30 days runs no probe but returns a new free-RAM value; `refresh=True` runs the probes again; a cache keyed to a different GPU name is ignored.
+- **FS-003.6.7** Verifies FS-003.3.8. `detect()` returns the same `HardwareProfile` fields as before, and the existing `tests/unit/test_hardware_detector.py` passes unchanged.
+
+## 7. Decomposition and dependencies
+
+None.
+
+## 8. Open questions
+
+None.
+
+## 9. Deprecations
+
+None.
+
+## 10. Changelog
+
+- 2026-12-17: created.
+- 2026-12-17: approved.
