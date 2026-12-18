@@ -9,6 +9,8 @@ from relaylm.models.selector import (
 )
 
 
+# FS-005.6.10: AMI leaves select_model and setup as they are; these tests
+# and tests/unit/test_cli_setup.py pass unchanged.
 def _hardware(
     *, free_vram: float, total_vram: float, ram: float = 32.0
 ) -> HardwareProfile:

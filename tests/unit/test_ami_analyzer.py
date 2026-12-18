@@ -444,3 +444,16 @@ def test_mxfp4_moe_keeps_shared_weights_at_16_bits(tmp_path):
     a = analyze(str(d))
     assert a.resident_params_b == pytest.approx(17.0, rel=0.01)
     assert a.total_params_b == pytest.approx((expert + resident) / 1e9, rel=0.01)
+
+
+# FS-004.6.2
+def test_index_smaller_than_the_experts_is_not_trusted(tmp_path):
+    # GLM-4.5's index records its parameter count where the byte size goes.
+    d = model_dir(tmp_path, "mla_moe", config("mla_moe", quantization_config=None))
+    (d / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 672e9}})  # 336B at 16 bits
+    )
+    a = analyze(str(d))
+    assert a.resident_params_b > 0
+    assert a.total_params_b == pytest.approx(672, rel=0.02)  # counted instead
+    assert a.approximate is True

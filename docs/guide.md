@@ -420,6 +420,31 @@ RelayLM falls back to heuristic estimates (parameter count parsed from
 the name, FP16 assumed) and prints a warning. Auto-sizing will still
 work but may be conservative — `--max-model-len` lets you tune.
 
+### What Can This Machine Run?
+
+`relaylm fit` answers: given this machine's GPU, RAM, disk speed and free
+memory, what is the largest useful model it can run, and how fast?
+
+```bash
+relaylm fit                      # the built-in catalog
+relaylm fit Qwen/Qwen3-30B-A3B   # any Hub model, model folder or GGUF file
+relaylm fit --json               # for scripts
+```
+
+It measures RAM and disk speed once (cached for 30 days), reads each model's
+architecture, and tries four ways to place it: all on the GPU, some layers on
+the GPU and the rest in RAM, all in RAM, and, for mixture-of-experts models,
+the always-used weights in memory with the experts read from NVMe as needed.
+Each row shows the best placement, a predicted decode speed range, and how
+much GPU, RAM and disk it uses. "Useful" means at least 16k tokens of context
+and at least `ami.min_tokens_per_s` (default 2) tokens per second.
+
+The speeds are estimates from memory and disk bandwidth, shown as ranges and
+labelled `modeled`. Prompt processing speed is not estimated. Models streamed
+from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
+streaming needs a local NVMe or SSD, not a network drive or a Windows drive
+under `/mnt/c` in WSL2. Native Windows is not supported yet.
+
 ### Advanced Tuning
 
 You should not normally need these flags. If auto-sizing failed (rare —

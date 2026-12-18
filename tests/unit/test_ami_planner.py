@@ -1,0 +1,236 @@
+import builtins
+import socket
+import subprocess
+from dataclasses import replace
+
+import pytest
+
+from relaylm.ami.analyzer import ModelArchitecture
+from relaylm.ami.estimator import Estimate, estimate
+from relaylm.ami.planner import (
+    POLICIES,
+    Plan,
+    largest_useful,
+    plan_best,
+    plan_policies,
+)
+from relaylm.ami.profiler import GpuInfo, Measure, MemoryTopology, StorageInfo
+from relaylm.models.selector import MIN_CONTEXT_TOKENS, SAFETY_MARGIN
+
+CTX = MIN_CONTEXT_TOKENS
+
+
+def arch(name="m", total=7.0, resident=None, experts=0, per_token=0, bits=4.0,
+         layers=32, kv_heads=8, head_dim=128) -> ModelArchitecture:  # fmt: skip
+    resident = total if resident is None else resident
+    expert = total - resident
+    active = resident + (expert * per_token / experts if experts else 0)
+    return ModelArchitecture(
+        name=name,
+        is_moe=experts > 1,
+        total_params_b=total,
+        active_params_b=active,
+        num_experts=experts,
+        experts_per_token=per_token,
+        shared_experts=0,
+        resident_params_b=resident,
+        expert_params_b=expert,
+        num_layers=layers,
+        hidden_size=4096,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        max_context=131072,
+        quant=("test", bits),
+        weights_gb=total * bits / 8,
+        approximate=False,
+    )
+
+
+def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
+         gpu_bw=448.0) -> MemoryTopology:  # fmt: skip
+    gpus = []
+    if vram:
+        gpus.append(
+            GpuInfo("GPU", vram, vram, 8.6, Measure(gpu_bw, "nominal"), 4, 16,
+                    Measure(31.5, "nominal"))
+        )  # fmt: skip
+    seq_m = Measure(seq, "measured") if seq else Measure(None, "unknown")
+    return MemoryTopology(
+        cpu_model="cpu",
+        cpu_cores=8,
+        ram_total_gb=ram,
+        ram_free_gb=ram,
+        ram_bandwidth_gbs=Measure(ram_bw, "measured"),
+        gpus=gpus,
+        storage=StorageInfo(kind, seq_m, Measure(1e5, "measured"), disk),
+    )
+
+
+DENSE_7B = arch("dense-7b", total=7.0)  # 3.5 GB at 4 bits
+MOE_700B = arch("moe-700b", total=700.0, resident=20.0, experts=256, per_token=8)
+DENSE_70B_FP16 = arch("dense-70b", total=70.0, bits=16.0)
+
+
+# FS-005.6.1
+def test_dense_model_gets_a_gpu_plan():
+    plans = plan_policies(DENSE_7B, topo(), CTX)
+    assert plans["all-gpu"] is not None
+    big = arch("dense-14b", total=14.0, bits=8.0)  # 14 GB: half fits in VRAM
+    plans = plan_policies(big, topo(), CTX)
+    assert plans["all-gpu"] is None
+    assert plans["gpu-layers"] is not None
+    assert 0 < plans["gpu-layers"].gpu_layers < big.num_layers
+
+
+# FS-005.6.1
+def test_huge_moe_only_streams_experts():
+    plans = plan_policies(MOE_700B, topo(), CTX)
+    assert [p for p, plan in plans.items() if plan] == ["stream-experts"]
+    plan = plans["stream-experts"]
+    assert plan.tier_of("experts") == "nvme"
+    assert plan.tier_of("resident") == "ram"  # 10 GB does not fit an 8 GB card
+
+
+# FS-005.6.1
+def test_dense_bigger_than_memory_has_no_plan():
+    assert all(p is None for p in plan_policies(DENSE_70B_FP16, topo(), CTX).values())
+    assert plan_best(DENSE_70B_FP16, topo(), CTX) is None
+
+
+# FS-005.6.1
+def test_dense_never_streams():
+    assert plan_policies(DENSE_7B, topo(), CTX)["stream-experts"] is None
+
+
+# FS-005.6.2
+@pytest.mark.parametrize("model", [DENSE_7B, MOE_700B, arch(total=14.0, bits=8.0)])
+@pytest.mark.parametrize("t", [topo(), topo(vram=0), topo(vram=24, ram=64)])
+def test_plans_stay_within_budgets(model, t):
+    budgets = {
+        "gpu": (t.gpus[0].vram_free_gb if t.gpus else 0) * SAFETY_MARGIN,
+        "ram": t.ram_free_gb * SAFETY_MARGIN,
+        "nvme": t.storage.free_gb,
+    }
+    for plan in plan_policies(model, t, CTX).values():
+        if plan is None:
+            continue
+        for tier, budget in budgets.items():
+            assert plan.tier_gb(tier) <= budget + 1e-9, (plan.policy, tier)
+
+
+# FS-005.6.2
+@pytest.mark.parametrize("kind", ["hdd", "network", "windows-mount"])
+def test_slow_disks_do_not_stream(kind):
+    assert plan_policies(MOE_700B, topo(kind=kind), CTX)["stream-experts"] is None
+
+
+# FS-005.6.2
+def test_unknown_read_speed_does_not_stream():
+    assert plan_policies(MOE_700B, topo(seq=None), CTX)["stream-experts"] is None
+
+
+# FS-005.6.3
+def test_modeled_speed_is_bytes_over_bandwidth():
+    # 10 GB of weights in RAM, no KV cache, RAM at 50 GB/s: 5 tok/s.
+    model = arch(total=10.0, bits=8.0, kv_heads=0)
+    plan = plan_policies(model, topo(vram=0, ram=64, ram_bw=50.0), CTX)["ram-resident"]
+    est = estimate(plan, model, topo(vram=0, ram=64, ram_bw=50.0))
+    assert est.decode_tps == pytest.approx((5.0, 5.0))
+    assert est.basis == "modeled"
+    assert est.load_s == pytest.approx(10.0 / 5.0)
+
+
+# FS-005.6.3
+def test_streaming_range_and_no_hit_low_bound():
+    t = topo(vram=0, ram=32, seq=5.0, ram_bw=50.0)
+    model = replace(MOE_700B, num_kv_heads=0)
+    plan = plan_policies(model, t, CTX)["stream-experts"]
+    est = estimate(plan, model, t)
+    low, high = est.decode_tps
+    assert low < high
+    resident_gb = model.weights_gb * 20 / 700
+    expert_read_gb = (model.weights_gb - resident_gb) * 8 / 256  # 10.6 GB
+    assert low == pytest.approx(1 / (resident_gb / 50 + expert_read_gb / 5.0))
+
+
+# FS-005.6.3
+def test_unknown_bandwidth_gives_no_estimate():
+    t = replace(topo(), ram_bandwidth_gbs=Measure(None, "unknown"))
+    plan = plan_policies(DENSE_7B, topo(), CTX)["ram-resident"]
+    assert estimate(plan, DENSE_7B, t) is None
+
+
+# FS-005.6.4
+def test_best_plan_wins_and_ties_go_to_earlier_policy():
+    best = plan_best(DENSE_7B, topo(), CTX)
+    assert best is not None and best[0].policy == "all-gpu"
+    # Same bandwidth everywhere: equal speeds, so the first policy wins.
+    t = topo(gpu_bw=50.0, ram_bw=50.0)
+    assert plan_best(DENSE_7B, t, CTX)[0].policy == POLICIES[0]
+
+
+# FS-005.6.5
+def test_history_replaces_the_model():
+    class History:
+        def lookup(self, arch, plan, topology):
+            return 3.2
+
+    t = topo()
+    plan = plan_policies(DENSE_7B, t, CTX)["all-gpu"]
+    measured = estimate(plan, DENSE_7B, t, history=History())
+    assert measured.decode_tps == (3.2, 3.2) and measured.basis == "measured"
+    assert estimate(plan, DENSE_7B, t).basis == "modeled"
+
+
+# FS-005.6.6
+def test_planner_and_estimator_are_pure(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("I/O in a pure function")
+
+    monkeypatch.setattr(builtins, "open", refuse)
+    monkeypatch.setattr(socket, "socket", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    for model in (DENSE_7B, MOE_700B):
+        best = plan_best(model, topo(), CTX)
+        assert best is not None
+        assert estimate(best[0], model, topo()) is not None
+
+
+def est(tps: float) -> Estimate:
+    return Estimate((tps, tps * 1.5), 10.0, "modeled")
+
+
+def plan_for(model: ModelArchitecture, ctx: int = CTX) -> Plan:
+    return Plan("ram-resident", ctx, (("resident", "ram", 1.0),), 0.0)
+
+
+# FS-005.6.7
+def test_largest_useful_model():
+    big = arch("moe-700b", total=700.0)
+    mid = arch("dense-70b", total=70.0)
+    rows = [
+        (DENSE_7B, plan_for(DENSE_7B), est(40)),
+        (mid, plan_for(mid), est(1.5)),
+        (big, plan_for(big), est(2.4)),
+        (arch("no-plan", total=2000.0), None, None),
+    ]
+    assert largest_useful(rows, 2.0)[0].name == "moe-700b"
+    assert largest_useful(rows, 5.0)[0].name == "dense-7b"
+    assert largest_useful(rows, 50.0) is None
+
+
+# FS-005.6.7
+def test_short_context_is_not_useful():
+    short = replace(arch("short", total=100.0), max_context=8192)
+    rows = [
+        (short, plan_for(short), est(40)),
+        (DENSE_7B, plan_for(DENSE_7B, ctx=CTX // 2), est(40)),
+    ]
+    assert largest_useful(rows, 2.0) is None
+
+
+# FS-005.6.7
+def test_tie_on_size_goes_to_faster():
+    a, b = arch("a", total=30.0), arch("b", total=30.0)
+    rows = [(a, plan_for(a), est(3)), (b, plan_for(b), est(9))]
+    assert largest_useful(rows, 2.0)[0].name == "b"

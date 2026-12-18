@@ -85,7 +85,7 @@ def test_failing_probes_give_unknown(stubbed, monkeypatch, tmp_path):
     assert t.gpus[0].pcie_bandwidth_gbs == UNKNOWN
 
 
-# FS-003.6.2
+# FS-003.6.10
 def test_storage_probe_removes_file_on_failure(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise OSError("read failed")
@@ -96,7 +96,7 @@ def test_storage_probe_removes_file_on_failure(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-# FS-003.6.2
+# FS-003.6.10
 def test_storage_probe_skipped_when_disk_is_tight(tmp_path, monkeypatch):
     class Usage:
         free = 3 * (1 << 30) - 1  # under 2 GiB + a 1 GiB file
@@ -106,7 +106,7 @@ def test_storage_probe_skipped_when_disk_is_tight(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
-# FS-003.6.2
+# FS-003.6.10
 @pytest.mark.skipif(
     not hasattr(os, "posix_fadvise"), reason="cannot drop the page cache here"
 )
@@ -117,7 +117,7 @@ def test_storage_probe_measures_and_cleans_up(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-# FS-003.6.2
+# FS-003.6.10
 def test_storage_probe_gives_up_at_the_deadline(tmp_path, monkeypatch):
     ticks = iter(range(0, 10_000, 6))  # every look at the clock costs 6 s
     monkeypatch.setattr(profiler.time, "perf_counter", lambda: next(ticks))
@@ -264,3 +264,35 @@ def test_damaged_cache_is_ignored(stubbed, tmp_path, values):
     path.write_text(json.dumps({**json.loads(path.read_text()), "values": values}))
     assert profile_topology(tmp_path).ram_bandwidth_gbs.value == 40.0
     assert stubbed["ram"] == 2
+
+
+def _pread(fd, n, offset):  # os.pread is POSIX-only
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, n)
+
+
+# FS-003.6.9
+def test_storage_probe_uses_a_writable_parent_on_the_same_disk(tmp_path, monkeypatch):
+    # Model containers often create ~/.cache/huggingface as root.
+    locked = tmp_path / "huggingface"
+    locked.mkdir()
+    real_access = os.access
+    monkeypatch.setattr(
+        profiler.os,
+        "access",
+        lambda p, mode: False if Path(p) == locked else real_access(p, mode),
+    )
+    used = []
+    real_reads = profiler._timed_reads
+
+    def spy(path, size, deadline):
+        used.append(path.parent)
+        return real_reads(path, size, deadline)
+
+    monkeypatch.setattr(profiler, "_timed_reads", spy)
+    monkeypatch.setattr(profiler.os, "posix_fadvise", lambda *a: None, raising=False)
+    monkeypatch.setattr(profiler.os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    monkeypatch.setattr(profiler.os, "pread", _pread, raising=False)
+    profiler.storage_read(locked, size=1 << 20)
+    assert used == [tmp_path]
+    assert list(tmp_path.iterdir()) == [locked]

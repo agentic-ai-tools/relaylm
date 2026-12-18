@@ -1,0 +1,129 @@
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from relaylm.ami import analyzer, catalog, profiler
+from relaylm.cli.app import app
+from relaylm.models.selector import MIN_CONTEXT_TOKENS
+
+from .test_ami_planner import DENSE_7B, MOE_700B, arch, topo
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def machine(monkeypatch, tmp_path):
+    """A stubbed machine and catalog; records the model dir it was asked for."""
+    seen = {}
+
+    def profile(model_dir, refresh=False):
+        seen["model_dir"] = Path(model_dir)
+        return seen.get("topo", topo())
+
+    monkeypatch.setattr(profiler, "profile_topology", profile)
+    monkeypatch.setattr(catalog, "candidates", lambda: [DENSE_7B, MOE_700B])
+    monkeypatch.setattr(
+        "relaylm.config.loader.load_config", lambda: seen.get("config", {})
+    )
+    seen["dir"] = tmp_path
+    return seen
+
+
+# FS-005.6.8
+def test_fit_prints_rows_and_largest(machine):
+    # Streaming 10 GB of experts a token from a 5 GB/s disk is ~0.4 tok/s.
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "dense-7b" in out and "all-gpu" in out
+    assert "moe-700b" in out and "stream-experts" in out
+    assert "Largest useful model: moe-700b, stream-experts," in out
+    assert "tok/s" in out
+    assert "Prompt processing speed is not estimated" in out
+
+
+# FS-005.6.8
+def test_fit_with_nothing_useful(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": 10000}}
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert result.exit_code == 0
+    assert "No model is useful on this machine (minimum 10000 tok/s)" in result.output
+
+
+# FS-005.6.8
+def test_fit_json(machine):
+    # Streaming 10 GB of experts a token from a 5 GB/s disk is ~0.4 tok/s.
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    result = runner.invoke(app, ["fit", "--json", "--model-dir", str(machine["dir"])])
+    assert result.exit_code == 0
+    data = json.loads(result.output)
+    assert data["largest_useful"] == "moe-700b"
+    assert {r["model"] for r in data["models"]} == {"dense-7b", "moe-700b"}
+    row = next(r for r in data["models"] if r["model"] == "moe-700b")
+    assert row["policy"] == "stream-experts" and row["basis"] == "modeled"
+    assert row["nvme_gb"] > 0 and row["decode_tps"][0] > 0
+    assert data["context"] == MIN_CONTEXT_TOKENS
+
+
+# FS-005.6.8
+def test_fit_named_models_and_failures(machine, monkeypatch):
+    def fake_analyze(name, offline=False):
+        if name == "org/Gone":
+            raise analyzer.AnalyzerError("'org/Gone' was not found on Hugging Face")
+        return arch(name, total=7.0)
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+    result = runner.invoke(
+        app, ["fit", "org/Small-7B", "org/Gone", "--model-dir", str(machine["dir"])]
+    )
+    assert result.exit_code == 0, result.output
+    assert "org/Small-7B" in result.output
+    assert "org/Gone" in result.output and "not found" in result.output
+    assert "dense-7b" not in result.output  # the catalog is not used
+
+
+# FS-005.6.8
+def test_fit_lists_does_not_fit_and_not_enough_data(machine):
+    machine["topo"] = topo(vram=0, ram=8, seq=None)
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert "moe-700b" in result.output and "does not fit" in result.output
+    machine["topo"] = topo(vram=0, ram=64, ram_bw=0)
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert "not enough data" in result.output
+
+
+# FS-005.6.8
+def test_model_dir_default_and_config(machine, monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    runner.invoke(app, ["fit"])
+    assert machine["model_dir"] == tmp_path / ".cache" / "huggingface"
+    machine["config"] = {"ami": {"model_dir": str(tmp_path / "models")}}
+    runner.invoke(app, ["fit"])
+    assert machine["model_dir"] == tmp_path / "models"
+
+
+# FS-005.6.8
+def test_bad_min_tokens_setting(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": "fast"}}
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert result.exit_code != 0
+    assert "ami.min_tokens_per_s" in result.output
+
+
+# FS-005.6.9
+def test_catalog_works_offline(monkeypatch):
+    def no_network(*a, **k):
+        raise AssertionError("network used")
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", no_network)
+    models = catalog.candidates()
+    assert any(m.is_moe and m.total_params_b > 600 for m in models)
+    assert any(m.name == "Qwen/Qwen3-14B-AWQ" for m in models)
+    for m in models:
+        assert m.expert_params_b + m.resident_params_b == pytest.approx(
+            m.total_params_b, abs=0.2
+        )
+        assert 0 < m.active_params_b <= m.total_params_b

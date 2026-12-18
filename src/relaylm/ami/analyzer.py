@@ -330,7 +330,16 @@ def _parse_config(
     expert_params = one_expert * experts * moe_layers
 
     quant = _quant(cfg)
+    attn = 2 * hidden * heads * head_dim + 2 * hidden * kv_heads * head_dim
+    shared_inter = int(cfg.get("shared_expert_intermediate_size") or 0)
+    moe_mlp = expert_params / max(moe_layers, 1) + hidden * experts
+    moe_mlp += shared_inter * 3 * hidden or shared * one_expert
+    mlp = (layers - moe_layers) * 3 * hidden * inter + moe_layers * moe_mlp
+    embed = vocab * hidden * (1 if cfg.get("tie_word_embeddings") else 2)
+    counted = layers * attn + mlp + embed
+
     total_size = ((index or {}).get("metadata") or {}).get("total_size")
+    total = 0.0
     if total_size:
         # shortcut: one bit width for every tensor; AWQ and GPTQ keep embeddings
         # in 16 bits, so their count comes out a little high.
@@ -340,16 +349,12 @@ def _parse_config(
             expert_bytes = expert_params * quant[1] / 8
             total = expert_params + (float(total_size) - expert_bytes) / 2
         weights_gb = float(total_size) / 1e9
-    else:
-        attn = 2 * hidden * heads * head_dim + 2 * hidden * kv_heads * head_dim
+    # Fewer than the experts alone: the index is wrong (GLM-4.5 records its
+    # parameter count there), so count from the config instead.
+    if total <= expert_params:
         # MLA attention has other shapes; the GQA count is close, not exact.
-        approximate = approximate or bool(latent)
-        shared_inter = int(cfg.get("shared_expert_intermediate_size") or 0)
-        moe_mlp = expert_params / max(moe_layers, 1) + hidden * experts
-        moe_mlp += shared_inter * 3 * hidden or shared * one_expert
-        mlp = (layers - moe_layers) * 3 * hidden * inter + moe_layers * moe_mlp
-        embed = vocab * hidden * (1 if cfg.get("tie_word_embeddings") else 2)
-        total = layers * attn + mlp + embed
+        approximate = approximate or bool(latent) or bool(total_size)
+        total = counted
         weights_gb = total * quant[1] / 8 / 1e9
     resident = total - expert_params
     active = resident + per_token * one_expert * moe_layers

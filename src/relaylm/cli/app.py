@@ -1042,6 +1042,127 @@ def restore(
 
 
 @app.command()
+def fit(
+    models: list[str] = typer.Argument(
+        None,
+        help="Models to check (Hub ids, folders or GGUF files); default: the catalog",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print one JSON document"),
+    model_dir: Path | None = typer.Option(
+        None, "--model-dir", help="Where models live (default: ami.model_dir)"
+    ),
+) -> None:
+    """The largest useful model this machine can run, and how fast."""
+    import json
+
+    from relaylm.ami import analyzer, catalog, profiler
+    from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
+    from relaylm.config.loader import load_config
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+
+    ami = load_config().get("ami") or {}
+    try:
+        min_tps = float(ami.get("min_tokens_per_s", 2.0))
+    except (TypeError, ValueError):
+        typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
+        raise typer.Exit(code=1) from None
+    folder = (
+        model_dir
+        or Path(
+            ami.get("model_dir") or Path.home() / ".cache" / "huggingface"
+        ).expanduser()
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    topo = profiler.profile_topology(folder)
+
+    from relaylm.ami.analyzer import ModelArchitecture
+    from relaylm.ami.estimator import Estimate
+    from relaylm.ami.planner import Plan
+
+    rows: list[tuple[ModelArchitecture, Plan | None, Estimate | None, str]] = []
+    failures: list[tuple[str, str]] = []
+    if models:
+        archs = []
+        for name in models:
+            try:
+                archs.append(analyzer.analyze(name))
+            except analyzer.AnalyzerError as exc:
+                failures.append((name, str(exc)))
+    else:
+        archs = catalog.candidates()
+    for arch in archs:
+        best = plan_best(arch, topo, MIN_CONTEXT_TOKENS)
+        if best is None:
+            fits = any(plan_policies(arch, topo, MIN_CONTEXT_TOKENS).values())
+            rows.append(
+                (arch, None, None, "not enough data" if fits else "does not fit")
+            )
+        else:
+            rows.append((arch, best[0], best[1], ""))
+    winner = largest_useful([r[:3] for r in rows], min_tps)
+
+    if as_json:
+        out = []
+        for arch, plan, est, why in rows:
+            row: dict[str, Any] = {
+                "model": arch.name,
+                "total_params_b": arch.total_params_b,
+            }
+            if plan is None or est is None:
+                row["problem"] = why
+            else:
+                row |= {
+                    "policy": plan.policy,
+                    "decode_tps": list(est.decode_tps),
+                    "basis": est.basis,
+                    "load_s": est.load_s,
+                    "useful": is_useful((arch, plan, est), min_tps),
+                    **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
+                }
+            out.append(row)
+        out += [{"model": name, "problem": why} for name, why in failures]
+        doc = {
+            "context": MIN_CONTEXT_TOKENS,
+            "min_tokens_per_s": min_tps,
+            "models": out,
+            "largest_useful": winner[0].name if winner else None,
+        }
+        typer.echo(json.dumps(doc, indent=2))
+        return
+
+    width = max([len(r[0].name) for r in rows] + [len(n) for n, _ in failures] + [5])
+    for arch, plan, est, why in rows:
+        size = f"{arch.total_params_b:.1f}B"
+        if plan is None or est is None:
+            typer.echo(f"  {arch.name:<{width}}  {size:>7}  {why}")
+            continue
+        low, high = est.decode_tps
+        load = f"load {est.load_s:.0f}s" if est.load_s is not None else "load ?"
+        tiers = "  ".join(
+            f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
+        )
+        typer.echo(
+            f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
+            f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
+        )
+    for name, why in failures:
+        typer.echo(f"  {name:<{width}}  {why}")
+    typer.echo("")
+    if winner and winner[1] and winner[2]:
+        low, high = winner[2].decode_tps
+        typer.echo(
+            f"Largest useful model: {winner[0].name}, {winner[1].policy}, "
+            f"{low:.1f}-{high:.1f} tok/s"
+        )
+    else:
+        typer.echo(f"No model is useful on this machine (minimum {min_tps:g} tok/s)")
+    typer.echo(
+        f"Context {MIN_CONTEXT_TOKENS} tokens. "
+        "Prompt processing speed is not estimated."
+    )
+
+
+@app.command()
 def info() -> None:
     """Print runtime/build info — version, package location, git SHA, platform."""
     from relaylm._buildinfo import runtime_info

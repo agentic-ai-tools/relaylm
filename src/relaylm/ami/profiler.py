@@ -229,6 +229,18 @@ def _timed_reads(path: Path, size: int, deadline: float) -> tuple[Measure, Measu
         os.close(fd)
 
 
+def _writable_on_same_disk(model_dir: Path) -> Path | None:
+    """model_dir, or its nearest writable parent on the same disk: model
+    containers often create the Hugging Face cache as root."""
+    dev = os.stat(model_dir).st_dev
+    for d in (model_dir, *model_dir.resolve().parents):
+        if os.stat(d).st_dev != dev:
+            return None
+        if os.access(d, os.W_OK):
+            return d
+    return None
+
+
 def storage_read(
     model_dir: Path, size: int = STORAGE_PROBE_BYTES
 ) -> tuple[Measure, Measure]:
@@ -239,7 +251,10 @@ def storage_read(
     # from memory, which says nothing about the disk.
     if not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9:
         return UNKNOWN, UNKNOWN
-    path = model_dir / f".relaylm-probe-{os.getpid()}.tmp"
+    probe_dir = _writable_on_same_disk(model_dir)
+    if probe_dir is None:
+        return UNKNOWN, UNKNOWN
+    path = probe_dir / f".relaylm-probe-{os.getpid()}.tmp"
     deadline = time.perf_counter() + _STORAGE_PROBE_LIMIT_S
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
