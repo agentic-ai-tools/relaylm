@@ -9,7 +9,7 @@ x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
 x-fs-depends-on: []
-x-fs-deprecates: []
+x-fs-deprecates: [FS-003.3.5, FS-003.6.4]
 x-fs-created: "2026-12-17"
 ---
 
@@ -34,6 +34,7 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
 - Non-NVIDIA GPUs (AMD, Intel, Apple). They appear as no GPU, as today in `detect()`. Deferred.
 - Measuring GPU memory bandwidth or PCIe transfer speed. They come from a lookup and the link generation, tagged `nominal`.
 - Any change to `detect()` or `HardwareProfile`.
+- Native Windows (not WSL2). Disk type and disk speed come back `unknown` there, so out-of-core streaming is off. Native Windows support gets its own spec.
 
 ## 3. Requirements
 
@@ -42,9 +43,11 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
 - **FS-003.3.3** The storage probe writes a temporary file of at least 1 GiB in `model_dir`, reads it back sequentially and with 4 KiB random reads, then deletes it, including when the probe fails. It skips the probe, as `unknown`, when the free space is under 2 GiB plus the file size, or when the page cache cannot be bypassed (`O_DIRECT` or an equivalent) and the file would fit in free RAM.
 - **FS-003.3.4** The RAM bandwidth probe copies a buffer of at least 256 MiB and finishes in under 3 seconds.
 - **FS-003.3.5** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives `unknown`. PCIe bandwidth is computed from the current link generation and width that `nvidia-smi` reports, and is `nominal`.
+  > Deprecated by [FS-003.3.9](FS-003-ami-hardware-profiler.md) on 2026-12-17.
 - **FS-003.3.6** The storage `kind` is `nvme`, `ssd`, `hdd`, `network` or `unknown`; a `model_dir` under `/mnt/<drive>` on WSL2 has kind `windows-mount`, which the planner treats as slow.
 - **FS-003.3.7** Measured and nominal figures are cached in `hardware.json` under the config directory, keyed by CPU model, GPU names and the storage device, and reused for 30 days. Free RAM, free VRAM and free disk are read live on every call. `profile_topology(model_dir, refresh=True)` ignores the cache.
 - **FS-003.3.8** `detect()` and `HardwareProfile` keep their current fields, signatures and results.
+- **FS-003.3.9** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
 
 ## 4. Design
 
@@ -54,7 +57,7 @@ Files changed:
 - `src/relaylm/ami/gpu_table.py`: GPU name to memory bandwidth in GB/s. `shortcut: a hand-kept table, replace it by a measured copy kernel when a GPU falls outside it too often.`
 - `tests/unit/test_ami_profiler.py`.
 
-Reuse: GPU queries use `_nvidia_smi_path` from `src/relaylm/hardware/detector.py`, with extra `--query-gpu` fields (`name`, `pcie.link.gen.current`, `pcie.link.width.current`) in their own call, as `_gpu_compute_cap` does, so an old driver rejecting a field does not hide the GPU. Free RAM comes from `detect()`.
+Reuse: GPU queries use `_nvidia_smi_path` from `src/relaylm/hardware/detector.py`, with extra `--query-gpu` fields (`name`, `pcie.link.gen.max`, `pcie.link.width.current`) in their own call, as `_gpu_compute_cap` does, so an old driver rejecting a field does not hide the GPU. Free RAM comes from `detect()`.
 
 Probes run in `profile_topology` only. The `relaylm fit` and `relaylm bench` commands call it; `relaylm setup` does not until a later spec says so.
 
@@ -68,9 +71,11 @@ The test file is created with mode 0600 inside the model directory and removed i
 - **FS-003.6.2** Verifies FS-003.3.3. After the storage probe, with the read step stubbed to raise, the temporary file does not exist. With free space under 2 GiB plus the file size, no file is created and the storage figures are `unknown`.
 - **FS-003.6.3** Verifies FS-003.3.4. The RAM probe with a fake clock returns bytes divided by seconds, and its buffer is at least 256 MiB.
 - **FS-003.6.4** Verifies FS-003.3.5. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal); an unlisted GPU name gives `unknown` bandwidth.
+  > Deprecated by [FS-003.6.8](FS-003-ami-hardware-profiler.md) on 2026-12-17.
 - **FS-003.6.5** Verifies FS-003.3.6. A `model_dir` of `/mnt/c/models` on a stubbed WSL2 host has kind `windows-mount`.
 - **FS-003.6.6** Verifies FS-003.3.7. A second call within 30 days runs no probe but returns a new free-RAM value; `refresh=True` runs the probes again; a cache keyed to a different GPU name is ignored.
 - **FS-003.6.7** Verifies FS-003.3.8. `detect()` returns the same `HardwareProfile` fields as before, and the existing `tests/unit/test_hardware_detector.py` passes unchanged.
+- **FS-003.6.8** Verifies FS-003.3.9. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted GPU name gives `unknown` bandwidth.
 
 ## 7. Decomposition and dependencies
 
@@ -88,3 +93,5 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-17: FS-003.3.5 replaced by FS-003.3.9: An idle GPU lowers its current link generation to save power, so the current value depends on when the profile runs.
+- 2026-12-17: FS-003.6.4 replaced by FS-003.6.8: Follows FS-003.3.9 and adds the idle GPU case.

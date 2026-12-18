@@ -6,6 +6,7 @@ from relaylm.hardware import detector
 from relaylm.hardware.detector import HardwareProfile, _read_cpu_cores, _read_meminfo
 
 
+# FS-003.6.7: the profiler leaves detect() and HardwareProfile as they are.
 class TestHardwareProfile:
     def test_basic_profile(self) -> None:
         hp = HardwareProfile(ram_gb=16.0, cpu_cores=8)

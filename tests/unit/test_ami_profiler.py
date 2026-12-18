@@ -1,0 +1,266 @@
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from relaylm.ami import profiler
+from relaylm.ami.profiler import Measure, MemoryTopology, profile_topology
+from relaylm.hardware.detector import HardwareProfile
+
+UNKNOWN = Measure(None, "unknown")
+
+
+@pytest.fixture
+def stubbed(monkeypatch, tmp_path):
+    """Hardware and every probe stubbed; the calls are counted."""
+    calls = {"ram": 0, "storage": 0}
+    monkeypatch.setattr(profiler, "CONFIG_DIR", tmp_path / "cfg")
+    monkeypatch.setattr(
+        profiler,
+        "detect",
+        lambda: HardwareProfile(
+            ram_gb=32,
+            cpu_cores=8,
+            has_nvidia_gpu=True,
+            gpu_vram_gb=[8.0],
+            gpu_vram_free_gb=[7.0],
+            ram_available_gb=20.0,
+            gpu_compute_cap=8.6,
+        ),
+    )
+    monkeypatch.setattr(profiler, "_cpu_model", lambda: "Test CPU")
+    monkeypatch.setattr(
+        profiler, "_gpu_links", lambda: [("NVIDIA GeForce RTX 3060 Ti", 4, 16)]
+    )
+
+    def ram():
+        calls["ram"] += 1
+        return Measure(40.0, "measured")
+
+    def storage(model_dir):
+        calls["storage"] += 1
+        return Measure(5.0, "measured"), Measure(400000.0, "measured")
+
+    monkeypatch.setattr(profiler, "ram_bandwidth", ram)
+    monkeypatch.setattr(profiler, "storage_read", storage)
+    monkeypatch.setattr(profiler, "storage_kind", lambda d: "nvme")
+    return calls
+
+
+# FS-003.6.1
+def test_all_fields_present(stubbed, tmp_path):
+    t = profile_topology(tmp_path)
+    assert isinstance(t, MemoryTopology)
+    assert t.cpu_model == "Test CPU" and t.cpu_cores == 8
+    assert t.ram_total_gb == 32 and t.ram_free_gb == 20.0
+    assert t.ram_bandwidth_gbs == Measure(40.0, "measured")
+    g = t.gpus[0]
+    assert g.name == "NVIDIA GeForce RTX 3060 Ti"
+    assert (g.vram_total_gb, g.vram_free_gb, g.compute_cap) == (8.0, 7.0, 8.6)
+    assert g.mem_bandwidth_gbs.source == "nominal"
+    assert (g.pcie_gen, g.pcie_width) == (4, 16)
+    assert t.storage.kind == "nvme"
+    assert t.storage.seq_read_gbs == Measure(5.0, "measured")
+    assert t.storage.rand_read_iops == Measure(400000.0, "measured")
+    assert t.storage.free_gb > 0
+
+
+# FS-003.6.1
+def test_failing_probes_give_unknown(stubbed, monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise OSError("probe failed")
+
+    monkeypatch.setattr(profiler, "ram_bandwidth", boom)
+    monkeypatch.setattr(profiler, "storage_read", boom)
+    monkeypatch.setattr(profiler, "storage_kind", boom)
+    monkeypatch.setattr(profiler, "_gpu_links", boom)
+    t = profile_topology(tmp_path, refresh=True)
+    assert t.ram_bandwidth_gbs == UNKNOWN
+    assert t.storage.seq_read_gbs == UNKNOWN
+    assert t.storage.rand_read_iops == UNKNOWN
+    assert t.storage.kind == "unknown"
+    assert t.gpus[0].pcie_bandwidth_gbs == UNKNOWN
+
+
+# FS-003.6.2
+def test_storage_probe_removes_file_on_failure(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("read failed")
+
+    monkeypatch.setattr(profiler, "_timed_reads", boom)
+    seq, iops = profiler.storage_read(tmp_path, size=1 << 20)
+    assert (seq, iops) == (UNKNOWN, UNKNOWN)
+    assert list(tmp_path.iterdir()) == []
+
+
+# FS-003.6.2
+def test_storage_probe_skipped_when_disk_is_tight(tmp_path, monkeypatch):
+    class Usage:
+        free = 3 * (1 << 30) - 1  # under 2 GiB + a 1 GiB file
+
+    monkeypatch.setattr(profiler.shutil, "disk_usage", lambda p: Usage)
+    assert profiler.storage_read(tmp_path) == (UNKNOWN, UNKNOWN)
+    assert list(tmp_path.iterdir()) == []
+
+
+# FS-003.6.2
+@pytest.mark.skipif(
+    not hasattr(os, "posix_fadvise"), reason="cannot drop the page cache here"
+)
+def test_storage_probe_measures_and_cleans_up(tmp_path):
+    seq, iops = profiler.storage_read(tmp_path, size=1 << 20)
+    assert seq.source == iops.source == "measured"
+    assert seq.value > 0 and iops.value > 0
+    assert list(tmp_path.iterdir()) == []
+
+
+# FS-003.6.2
+def test_storage_probe_gives_up_at_the_deadline(tmp_path, monkeypatch):
+    ticks = iter(range(0, 10_000, 6))  # every look at the clock costs 6 s
+    monkeypatch.setattr(profiler.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(profiler.os, "posix_fadvise", lambda *a: None, raising=False)
+    written = []
+    monkeypatch.setattr(profiler.os, "fsync", written.append)
+    assert profiler.storage_read(tmp_path, size=1 << 30) == (UNKNOWN, UNKNOWN)
+    assert len(written) <= 2  # stopped long before the whole 1 GiB
+    assert list(tmp_path.iterdir()) == []
+
+
+# FS-003.6.3
+def test_ram_bandwidth_uses_clock_and_big_buffer():
+    ticks = iter([0.0, 2.0, 2.0, 3.0, 3.0, 7.0])  # copies of 2 s, 1 s and 4 s
+    m = profiler.ram_bandwidth(clock=lambda: next(ticks))
+    assert m.source == "measured"
+    assert m.value == pytest.approx(profiler.RAM_PROBE_BYTES / 1.0 / 1e9)
+    assert profiler.RAM_PROBE_BYTES >= 256 * (1 << 20)
+
+
+# FS-003.6.8
+def test_gpu_bandwidth_and_pcie():
+    assert profiler.pcie_bandwidth(4, 16) == Measure(31.5, "nominal")
+    assert profiler.pcie_bandwidth(None, 16) == UNKNOWN
+    m = profiler.gpu_bandwidth("NVIDIA GeForce RTX 3060 Ti")
+    assert m.source == "nominal" and m.value > 0
+    assert profiler.gpu_bandwidth("Unlisted GPU 9000") == UNKNOWN
+
+
+# FS-003.6.8
+def test_pcie_generation_is_the_maximum_not_the_idle_one(monkeypatch):
+    # An idle RTX 3060 Ti in a Gen4 slot reports gen.current 1, gen.max 4.
+    values = {
+        "name": "NVIDIA GeForce RTX 3060 Ti",
+        "pcie.link.gen.current": "1",
+        "pcie.link.gen.max": "4",
+        "pcie.link.width.current": "16",
+    }
+
+    def run(cmd, **kwargs):
+        query = next(a for a in cmd if a.startswith("--query-gpu="))
+        row = ", ".join(values[f] for f in query.split("=")[1].split(","))
+        return subprocess.CompletedProcess(cmd, 0, stdout=row + "\n")
+
+    monkeypatch.setattr(profiler, "_nvidia_smi_path", lambda: "nvidia-smi")
+    monkeypatch.setattr(profiler.subprocess, "run", run)
+    assert profiler._gpu_links() == [("NVIDIA GeForce RTX 3060 Ti", 4, 16)]
+
+
+# FS-003.6.1
+def test_cpu_model_comes_from_cpuinfo(monkeypatch, tmp_path):
+    info = tmp_path / "cpuinfo"
+    info.write_text("processor\t: 0\nmodel name\t: Intel Core i7-12700K\n")
+    monkeypatch.setattr(profiler, "_CPUINFO", info)
+    assert profiler._cpu_model() == "Intel Core i7-12700K"
+    monkeypatch.setattr(profiler, "_CPUINFO", tmp_path / "missing")
+    assert profiler._cpu_model()
+
+
+# FS-003.6.5
+def test_wsl_windows_mount(monkeypatch):
+    monkeypatch.setattr(profiler, "is_wsl2", lambda: True)
+    assert profiler.storage_kind(Path("/mnt/c/models")) == "windows-mount"
+    assert profiler.storage_kind(Path("/mnt/data/models")) != "windows-mount"
+
+
+# FS-003.6.5
+def test_wsl_virtual_disk_is_not_called_hdd(monkeypatch, tmp_path):
+    # WSL2 sets the rotational flag on every virtual disk, SSD-backed or not.
+    monkeypatch.setattr(profiler, "is_wsl2", lambda: True)
+    assert profiler.storage_kind(tmp_path) == "unknown"
+
+
+# FS-003.6.5
+def test_network_mount(monkeypatch, tmp_path):
+    mounts = tmp_path / "mounts"
+    share = tmp_path.resolve() / "my share"
+    share.mkdir()
+    root = tmp_path.resolve().as_posix()
+    escaped = share.as_posix().replace(" ", "\\040")
+    mounts.write_text(f"/dev/sda1 {root} ext4 rw 0 0\nnas:/m {escaped} nfs4 rw 0 0\n")
+    monkeypatch.setattr(profiler, "_PROC_MOUNTS", mounts)
+    monkeypatch.setattr(profiler, "is_wsl2", lambda: True)
+    assert profiler.storage_kind(share) == "network"
+    assert profiler.storage_kind(tmp_path) == "unknown"
+
+
+# FS-003.6.6
+def test_cache_reuse_live_values_and_refresh(stubbed, monkeypatch, tmp_path):
+    profile_topology(tmp_path)
+    assert stubbed == {"ram": 1, "storage": 1}
+    monkeypatch.setattr(
+        profiler,
+        "detect",
+        lambda: HardwareProfile(
+            ram_gb=32, cpu_cores=8, ram_available_gb=11.0,
+            has_nvidia_gpu=True, gpu_vram_gb=[8.0], gpu_vram_free_gb=[2.0],
+        ),
+    )  # fmt: skip
+    t = profile_topology(tmp_path)
+    assert stubbed == {"ram": 1, "storage": 1}  # no probe ran
+    assert t.ram_free_gb == 11.0 and t.gpus[0].vram_free_gb == 2.0
+    assert t.ram_bandwidth_gbs == Measure(40.0, "measured")
+    profile_topology(tmp_path, refresh=True)
+    assert stubbed == {"ram": 2, "storage": 2}
+
+
+# FS-003.6.6
+def test_cache_ignored_for_other_gpu_and_when_old(stubbed, monkeypatch, tmp_path):
+    profile_topology(tmp_path)
+    monkeypatch.setattr(profiler, "_gpu_links", lambda: [("Other GPU", 4, 16)])
+    profile_topology(tmp_path)
+    assert stubbed["ram"] == 2
+    path = tmp_path / "cfg" / "hardware.json"
+    data = json.loads(path.read_text())
+    data["at"] = time.time() - 31 * 86400
+    path.write_text(json.dumps(data))
+    profile_topology(tmp_path)
+    assert stubbed["ram"] == 3
+
+
+# FS-003.6.6
+def test_slow_probe_is_not_cached(stubbed, monkeypatch, tmp_path):
+    ticks = iter([0.0, 100.0] + [100.0] * 10)
+    monkeypatch.setattr(profiler.time, "monotonic", lambda: next(ticks))
+    profile_topology(tmp_path)
+    assert not (tmp_path / "cfg" / "hardware.json").exists()
+
+
+# FS-003.6.6
+def test_failed_probe_is_not_cached(stubbed, monkeypatch, tmp_path):
+    works = profiler.storage_read
+    monkeypatch.setattr(profiler, "storage_read", lambda d: (UNKNOWN, UNKNOWN))
+    assert profile_topology(tmp_path).storage.seq_read_gbs == UNKNOWN
+    monkeypatch.setattr(profiler, "storage_read", works)
+    assert profile_topology(tmp_path).storage.seq_read_gbs.value == 5.0
+
+
+# FS-003.6.6
+@pytest.mark.parametrize("values", [{}, {"ram": None, "seq": 1, "iops": 1}, []])
+def test_damaged_cache_is_ignored(stubbed, tmp_path, values):
+    profile_topology(tmp_path)
+    path = tmp_path / "cfg" / "hardware.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "values": values}))
+    assert profile_topology(tmp_path).ram_bandwidth_gbs.value == 40.0
+    assert stubbed["ram"] == 2

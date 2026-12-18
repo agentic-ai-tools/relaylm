@@ -51,6 +51,7 @@ This follows the project principle that setup is one command and sizes itself: u
 - Putting the KV cache on NVMe, speculative decoding, and multi-node inference.
 - Installing Colibrì from source for the user, and downloading Colibrì model files (see FS-006).
 - Changes to Colibrì itself: spec in `colibri`.
+- Native Windows (not WSL2) support for out-of-core streaming. This family targets Linux and WSL2; native Windows gets its own spec.
 
 ## 3. Requirements
 

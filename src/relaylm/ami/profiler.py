@@ -1,0 +1,339 @@
+"""Hardware memory topology: the numbers out-of-core planning needs.
+
+`detect()` stays the fast path; this adds slower measurements (RAM and disk
+speed) on top of it, cached so they run rarely.
+"""
+
+import json
+import os
+import platform
+import random
+import shutil
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import TypeVar
+
+from relaylm.ami.gpu_table import GPU_BANDWIDTH_GBS
+from relaylm.config.loader import CONFIG_DIR
+from relaylm.hardware.detector import _nvidia_smi_path, detect
+from relaylm.platform import is_wsl2
+
+T = TypeVar("T")
+
+_CPUINFO = Path("/proc/cpuinfo")
+_PROC_MOUNTS = Path("/proc/mounts")
+_NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs"}
+
+RAM_PROBE_BYTES = 256 * (1 << 20)
+STORAGE_PROBE_BYTES = 1 << 30
+CACHE_FILE = "hardware.json"
+CACHE_MAX_AGE_S = 30 * 86400
+# Slower than this and the machine was busy, so the numbers are not kept.
+_MAX_CACHEABLE_PROBE_S = 20.0
+_STORAGE_PROBE_LIMIT_S = 10.0
+# Flush this often while writing: one fsync of the whole file could block for
+# minutes on a slow disk, out of reach of the limit above.
+_SYNC_EVERY = 64 * (1 << 20)
+_RAND_READS = 4000
+_RAND_BUDGET_S = 2.0
+# GB/s per PCIe lane after encoding overhead, by generation.
+_PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
+
+
+@dataclass(frozen=True)
+class Measure:
+    value: float | None
+    source: str  # "measured", "nominal" or "unknown"
+
+
+UNKNOWN = Measure(None, "unknown")
+
+
+@dataclass(frozen=True)
+class GpuInfo:
+    name: str
+    vram_total_gb: float
+    vram_free_gb: float
+    compute_cap: float | None
+    mem_bandwidth_gbs: Measure
+    pcie_gen: int | None
+    pcie_width: int | None
+    pcie_bandwidth_gbs: Measure
+
+
+@dataclass(frozen=True)
+class StorageInfo:
+    kind: str
+    seq_read_gbs: Measure
+    rand_read_iops: Measure
+    free_gb: float
+
+
+@dataclass(frozen=True)
+class MemoryTopology:
+    cpu_model: str
+    cpu_cores: int
+    ram_total_gb: float
+    ram_free_gb: float
+    ram_bandwidth_gbs: Measure
+    gpus: list[GpuInfo] = field(default_factory=list)
+    storage: StorageInfo = field(
+        default_factory=lambda: StorageInfo("unknown", UNKNOWN, UNKNOWN, 0.0)
+    )
+
+
+def _cpu_model() -> str:
+    # On Linux, platform.processor() only gives the architecture.
+    try:
+        for line in _CPUINFO.read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine() or "unknown"
+
+
+def ram_bandwidth(clock: Callable[[], float] = time.perf_counter) -> Measure:
+    # Both buffers are filled first: the first touch of new memory costs several
+    # times more than the copy itself.
+    src = bytearray(b"\x01") * RAM_PROBE_BYTES
+    dst = memoryview(bytearray(b"\x02") * RAM_PROBE_BYTES)
+    times = []
+    for _ in range(3):
+        start = clock()
+        dst[:] = src
+        times.append(clock() - start)
+    # shortcut: one thread, so a low estimate on CPUs where several threads
+    # reach more; use a threaded native copy if estimates come out too slow.
+    best = min(times)
+    if best <= 0:
+        return UNKNOWN
+    return Measure(RAM_PROBE_BYTES / best / 1e9, "measured")
+
+
+def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
+    if gen not in _PCIE_LANE_GBS or not width:
+        return UNKNOWN
+    return Measure(round(_PCIE_LANE_GBS[gen] * width, 1), "nominal")
+
+
+def gpu_bandwidth(name: str) -> Measure:
+    value = GPU_BANDWIDTH_GBS.get(name)
+    return Measure(value, "nominal") if value else UNKNOWN
+
+
+def _gpu_links() -> list[tuple[str, int | None, int | None]]:
+    """(name, PCIe generation, PCIe width) per GPU. Its own query: old drivers
+    reject some fields, and that must not hide the GPU.
+
+    The maximum generation, because an idle GPU drops its link to Gen1."""
+    binary = _nvidia_smi_path()
+    if binary is None:
+        return []
+    out = subprocess.run(
+        [
+            binary,
+            "--query-gpu=name,pcie.link.gen.max,pcie.link.width.current",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout
+    rows = []
+    for line in out.strip().splitlines():
+        name, gen, width = (p.strip() for p in line.split(",")[:3])
+        rows.append(
+            (name, int(gen) if gen.isdigit() else None,
+             int(width) if width.isdigit() else None)
+        )  # fmt: skip
+    return rows
+
+
+def _fs_type(path: Path) -> str:
+    """Filesystem type of the mount holding `path`; "" without /proc/mounts."""
+    try:
+        lines = _PROC_MOUNTS.read_text().splitlines()
+    except OSError:
+        return ""
+    target = PurePosixPath(path.resolve().as_posix())
+    best, fs_type = -1, ""
+    for line in lines:
+        _, mount, kind = line.split()[:3]
+        mount = mount.replace("\\040", " ")
+        # >=: of two mounts on one directory, the later one is visible.
+        if target.is_relative_to(mount) and len(mount) >= best:
+            best, fs_type = len(mount), kind
+    return fs_type
+
+
+def storage_kind(model_dir: Path) -> str:
+    parts = PurePosixPath(model_dir.as_posix()).parts
+    if is_wsl2():
+        if parts[:2] == ("/", "mnt") and len(parts) > 2 and len(parts[2]) == 1:
+            return "windows-mount"
+    if _fs_type(model_dir) in _NETWORK_FS:
+        return "network"
+    # WSL2 flags every virtual disk as rotational, so the flag says nothing.
+    if is_wsl2():
+        return "unknown"
+    # shortcut: Linux sysfs only; other systems report unknown, and the planner
+    # then goes by the measured read speed alone.
+    dev = os.stat(model_dir).st_dev
+    sys_dev = Path(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}")
+    if not sys_dev.exists():
+        return "unknown"
+    real = sys_dev.resolve()
+    for node in (real, real.parent):
+        rot = node / "queue" / "rotational"
+        if rot.exists():
+            if node.name.startswith("nvme"):
+                return "nvme"
+            return "hdd" if rot.read_text().strip() == "1" else "ssd"
+    return "unknown"
+
+
+def _check_deadline(deadline: float) -> None:
+    if time.perf_counter() > deadline:
+        raise TimeoutError("storage probe took too long")
+
+
+def _timed_reads(path: Path, size: int, deadline: float) -> tuple[Measure, Measure]:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fadvise = getattr(os, "posix_fadvise", None)
+        if fadvise:
+            fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        start = time.perf_counter()
+        read = 0
+        while chunk := os.read(fd, 1 << 20):
+            read += len(chunk)
+            _check_deadline(deadline)
+        seq = Measure(read / (time.perf_counter() - start) / 1e9, "measured")
+        if fadvise:
+            fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        rng = random.Random(0)
+        blocks = max(size // 4096, 1)
+        start = time.perf_counter()
+        n = 0
+        while n < _RAND_READS and time.perf_counter() - start < _RAND_BUDGET_S:
+            os.pread(fd, 4096, rng.randrange(blocks) * 4096)
+            n += 1
+        iops = Measure(n / (time.perf_counter() - start), "measured")
+        return seq, iops
+    finally:
+        os.close(fd)
+
+
+def storage_read(
+    model_dir: Path, size: int = STORAGE_PROBE_BYTES
+) -> tuple[Measure, Measure]:
+    """(sequential GB/s, random 4 KiB IOPS) from a temporary file in model_dir."""
+    if shutil.disk_usage(model_dir).free < 2 * (1 << 30) + size:
+        return UNKNOWN, UNKNOWN
+    # Without a way to drop the page cache a file that fits in RAM reads back
+    # from memory, which says nothing about the disk.
+    if not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9:
+        return UNKNOWN, UNKNOWN
+    path = model_dir / f".relaylm-probe-{os.getpid()}.tmp"
+    deadline = time.perf_counter() + _STORAGE_PROBE_LIMIT_S
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            block = os.urandom(1 << 20)
+            for start in range(0, size, _SYNC_EVERY):
+                for _ in range(start, min(start + _SYNC_EVERY, size), len(block)):
+                    f.write(block)
+                f.flush()
+                os.fsync(f.fileno())
+                _check_deadline(deadline)
+        return _timed_reads(path, size, deadline)
+    except OSError:
+        return UNKNOWN, UNKNOWN
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _safe(fn: Callable[[], T], default: T) -> T:
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - a probe must never stop setup
+        return default
+
+
+def _cache_key(model_dir: Path, gpu_names: list[str]) -> str:
+    dev = _safe(lambda: os.stat(model_dir).st_dev, 0)
+    return "|".join([_cpu_model(), *gpu_names, str(dev)])
+
+
+def _load_cache(key: str) -> dict[str, float] | None:
+    try:
+        data = json.loads((CONFIG_DIR / CACHE_FILE).read_text())
+        if data["key"] == key and time.time() - data["at"] < CACHE_MAX_AGE_S:
+            return {k: float(data["values"][k]) for k in ("ram", "seq", "iops")}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _save_cache(key: str, values: dict[str, float]) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        (CONFIG_DIR / CACHE_FILE).write_text(
+            json.dumps({"key": key, "at": time.time(), "values": values})
+        )
+    except OSError:
+        pass
+
+
+def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
+    hw = detect()
+    no_links: list[tuple[str, int | None, int | None]] = []
+    links = _safe(_gpu_links, no_links)
+    names = [n for n, _, _ in links]
+    key = _cache_key(model_dir, names)
+    cached = None if refresh else _load_cache(key)
+    if cached is not None:
+        ram_bw, seq, iops = (
+            Measure(cached[k], "measured") for k in ("ram", "seq", "iops")
+        )
+    else:
+        start = time.monotonic()
+        ram_bw = _safe(ram_bandwidth, UNKNOWN)
+        seq, iops = _safe(lambda: storage_read(model_dir), (UNKNOWN, UNKNOWN))
+        in_time = time.monotonic() - start <= _MAX_CACHEABLE_PROBE_S
+        values = {"ram": ram_bw.value, "seq": seq.value, "iops": iops.value}
+        known = {k: v for k, v in values.items() if v is not None}
+        # A failure may be temporary (a full disk), so it is tried again.
+        if in_time and len(known) == len(values):
+            _save_cache(key, known)
+    gpus = []
+    for i, total in enumerate(hw.gpu_vram_gb):
+        name, gen, width = links[i] if i < len(links) else ("unknown", None, None)
+        gpus.append(
+            GpuInfo(
+                name=name,
+                vram_total_gb=total,
+                vram_free_gb=hw.gpu_vram_free_gb[i],
+                compute_cap=hw.gpu_compute_cap if i == 0 else None,
+                mem_bandwidth_gbs=gpu_bandwidth(name),
+                pcie_gen=gen,
+                pcie_width=width,
+                pcie_bandwidth_gbs=pcie_bandwidth(gen, width),
+            )
+        )
+    kind = _safe(lambda: storage_kind(model_dir), "unknown")
+    free = _safe(lambda: shutil.disk_usage(model_dir).free / 1e9, 0.0)
+    return MemoryTopology(
+        cpu_model=_cpu_model(),
+        cpu_cores=hw.cpu_cores,
+        ram_total_gb=hw.ram_gb,
+        ram_free_gb=hw.ram_available_gb,
+        ram_bandwidth_gbs=ram_bw,
+        gpus=gpus,
+        storage=StorageInfo(kind, seq, iops, free),
+    )
