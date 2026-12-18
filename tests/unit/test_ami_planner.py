@@ -141,6 +141,15 @@ def test_modeled_speed_is_bytes_over_bandwidth():
 
 
 # FS-005.6.3
+def test_load_time_skips_the_kv_cache():
+    model = arch(total=10.0, bits=8.0)
+    t = topo(vram=0, ram=64, ram_bw=50.0)
+    plan = plan_policies(model, t, CTX)["ram-resident"]
+    assert plan.tier_gb("ram") > 10.0  # the KV cache is placed in RAM too
+    assert estimate(plan, model, t).load_s == pytest.approx(10.0 / 5.0)
+
+
+# FS-005.6.3
 def test_streaming_range_and_no_hit_low_bound():
     t = topo(vram=0, ram=32, seq=5.0, ram_bw=50.0)
     model = replace(MOE_700B, num_kv_heads=0)

@@ -1066,13 +1066,14 @@ def fit(
     except (TypeError, ValueError):
         typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
         raise typer.Exit(code=1) from None
-    folder = (
-        model_dir
-        or Path(
-            ami.get("model_dir") or Path.home() / ".cache" / "huggingface"
-        ).expanduser()
-    )
-    folder.mkdir(parents=True, exist_ok=True)
+    named = model_dir or ami.get("model_dir")
+    folder = Path(named or Path.home() / ".cache" / "huggingface").expanduser()
+    if not named:
+        folder.mkdir(parents=True, exist_ok=True)
+    elif not folder.is_dir():
+        # A typo must not leave an empty folder behind.
+        typer.echo(f"No folder at {folder}.", err=True)
+        raise typer.Exit(code=1)
     topo = profiler.profile_topology(folder)
 
     from relaylm.ami.analyzer import ModelArchitecture

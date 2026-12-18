@@ -10,13 +10,14 @@ import platform
 import random
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TypeVar
 
-from relaylm.ami.gpu_table import GPU_BANDWIDTH_GBS
+from relaylm.ami.gpu_table import GPU_BANDWIDTH_GBS, UNLISTED_NVIDIA_GBS
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.hardware.detector import _nvidia_smi_path, detect
 from relaylm.platform import is_wsl2
@@ -122,6 +123,8 @@ def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
 
 def gpu_bandwidth(name: str) -> Measure:
     value = GPU_BANDWIDTH_GBS.get(name)
+    if value is None and name.startswith("NVIDIA"):
+        value = UNLISTED_NVIDIA_GBS
     return Measure(value, "nominal") if value else UNKNOWN
 
 
@@ -317,6 +320,8 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
             Measure(cached[k], "measured") for k in ("ram", "seq", "iops")
         )
     else:
+        # Up to ~10 s on a slow disk; stderr keeps JSON output clean.
+        print("Measuring RAM and disk speed (once)...", file=sys.stderr)
         start = time.monotonic()
         ram_bw = _safe(ram_bandwidth, UNKNOWN)
         seq, iops = _safe(lambda: storage_read(model_dir), (UNKNOWN, UNKNOWN))

@@ -7,10 +7,24 @@ GPU_BANDWIDTH_GBS: dict[str, float] = {
     "NVIDIA GeForce RTX 3070": 448.0,
     "NVIDIA GeForce RTX 3080": 760.0,
     "NVIDIA GeForce RTX 3090": 936.0,
+    "NVIDIA GeForce RTX 4060": 272.0,
     "NVIDIA GeForce RTX 4060 Ti": 288.0,
     "NVIDIA GeForce RTX 4070": 504.0,
+    "NVIDIA GeForce RTX 4070 SUPER": 504.0,
+    "NVIDIA GeForce RTX 4070 Ti": 504.0,
+    "NVIDIA GeForce RTX 4070 Ti SUPER": 672.0,
     "NVIDIA GeForce RTX 4080": 717.0,
+    "NVIDIA GeForce RTX 4080 SUPER": 736.0,
     "NVIDIA GeForce RTX 4090": 1008.0,
+    "NVIDIA GeForce RTX 5060 Ti": 448.0,
+    "NVIDIA GeForce RTX 5070": 672.0,
+    "NVIDIA GeForce RTX 5070 Ti": 896.0,
+    "NVIDIA GeForce RTX 5080": 960.0,
+    "NVIDIA GeForce RTX 5090": 1792.0,
     "NVIDIA A100-SXM4-80GB": 2039.0,
     "NVIDIA H100 80GB HBM3": 3350.0,
 }
+
+# Any NVIDIA card not listed (laptop GPUs, new models): low enough that the
+# plan is not oversold on most of them.
+UNLISTED_NVIDIA_GBS = 250.0

@@ -62,7 +62,12 @@ def estimate(
     shortcut: decode is modeled as memory-bound, with no compute or overlap
     term, and fixed cache hit rates; measured runs (FS-007) correct it.
     """
-    loaded = sum(gb for _, tier, gb in plan.placements if tier in ("gpu", "ram"))
+    # The KV cache starts empty, so only weights are read from disk at load.
+    loaded = sum(
+        gb
+        for part, tier, gb in plan.placements
+        if tier in ("gpu", "ram") and part != "kv"
+    )
     seq = topology.storage.seq_read_gbs.value
     load_s = loaded / seq if seq else None
     if history is not None and (measured := history.lookup(arch, plan, topology)):

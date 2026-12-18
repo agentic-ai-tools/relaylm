@@ -100,9 +100,18 @@ def test_model_dir_default_and_config(machine, monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     runner.invoke(app, ["fit"])
     assert machine["model_dir"] == tmp_path / ".cache" / "huggingface"
+    (tmp_path / "models").mkdir()
     machine["config"] = {"ami": {"model_dir": str(tmp_path / "models")}}
     runner.invoke(app, ["fit"])
     assert machine["model_dir"] == tmp_path / "models"
+
+
+# FS-005.6.8
+def test_missing_model_dir_is_not_created(machine, tmp_path):
+    typo = tmp_path / "modles"
+    result = runner.invoke(app, ["fit", "--model-dir", str(typo)])
+    assert result.exit_code == 1
+    assert "No folder at" in result.output and not typo.exists()
 
 
 # FS-005.6.8
@@ -122,6 +131,9 @@ def test_catalog_works_offline(monkeypatch):
     models = catalog.candidates()
     assert any(m.is_moe and m.total_params_b > 600 for m in models)
     assert any(m.name == "Qwen/Qwen3-14B-AWQ" for m in models)
+    # Registry models with a GGUF build are judged at the size setup runs.
+    q8b = next(m for m in models if m.name.startswith("Qwen/Qwen3-8B "))
+    assert q8b.name == "Qwen/Qwen3-8B Q4_K_M" and q8b.weights_gb == 4.68
     for m in models:
         assert m.expert_params_b + m.resident_params_b == pytest.approx(
             m.total_params_b, abs=0.2

@@ -5,8 +5,10 @@ The MoE entries were made with `analyze()` from each model's Hub config (on
 per weight, measured on unsloth's Qwen3-30B-A3B file.
 """
 
+from dataclasses import replace
+
 from relaylm.ami.analyzer import ModelArchitecture
-from relaylm.models.registry import REGISTRY
+from relaylm.models.registry import REGISTRY, ModelSpec
 
 
 def _moe(
@@ -64,5 +66,18 @@ OUT_OF_CORE: tuple[ModelArchitecture, ...] = (
 )  # fmt: skip
 
 
+def _registry(spec: ModelSpec) -> ModelArchitecture:
+    arch = ModelArchitecture.from_spec(spec)
+    if not spec.gguf:
+        return arch
+    # The GGUF build is what setup runs through llama.cpp without a big GPU.
+    return replace(
+        arch,
+        name=f"{spec.name} {spec.gguf_quant}",
+        quant=(spec.gguf_quant, spec.gguf_gb * 8 / spec.params_b),
+        weights_gb=spec.gguf_gb,
+    )
+
+
 def candidates() -> list[ModelArchitecture]:
-    return [ModelArchitecture.from_spec(s) for s in REGISTRY] + list(OUT_OF_CORE)
+    return [_registry(s) for s in REGISTRY] + list(OUT_OF_CORE)
