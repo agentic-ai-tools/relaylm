@@ -1,0 +1,352 @@
+import io
+import json
+import shutil
+import struct
+import time
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from relaylm.ami import analyzer
+from relaylm.ami.analyzer import AnalyzerError, ModelArchitecture, analyze
+from relaylm.models.registry import find, heuristic_spec
+
+FIX = Path(__file__).parent / "fixtures" / "ami"
+
+
+def model_dir(tmp_path: Path, name: str, config: dict | None = None) -> Path:
+    """A local model directory holding a fixture's config and index."""
+    d = tmp_path / name
+    d.mkdir()
+    cfg = config or json.loads((FIX / f"{name}_config.json").read_text())
+    (d / "config.json").write_text(json.dumps(cfg))
+    index = FIX / f"{name}_index.json"
+    if index.exists():
+        shutil.copy(index, d / "model.safetensors.index.json")
+    return d
+
+
+def config(name: str, **changes) -> dict:
+    cfg = json.loads((FIX / f"{name}_config.json").read_text())
+    for key, value in changes.items():
+        if value is None:
+            cfg.pop(key, None)
+        else:
+            cfg[key] = value
+    return cfg
+
+
+@pytest.fixture
+def hub(monkeypatch, tmp_path):
+    """A fake Hugging Face Hub: files[repo/file] -> bytes, or an HTTP status."""
+    monkeypatch.setattr(analyzer, "CONFIG_DIR", tmp_path / "cfg")
+    files: dict[str, object] = {}
+    calls: list[str] = []
+
+    def urlopen(req, timeout=None):
+        url = req.full_url
+        calls.append(url)
+        if files.get("__down__"):
+            raise urllib.error.URLError("network down")
+        key = url.removeprefix("https://huggingface.co/").replace("/resolve/main", "")
+        body = files.get(key, 404)
+        if isinstance(body, int):
+            raise urllib.error.HTTPError(url, body, "err", {}, io.BytesIO())
+        return io.BytesIO(body)
+
+    def check_access(model_id, token, filename="config.json"):
+        return files.get(f"__access__/{model_id}", "ok")
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(analyzer, "check_access", check_access)
+    return files, calls
+
+
+def publish(files, repo: str, name: str, **changes) -> None:
+    files[f"{repo}/config.json"] = json.dumps(config(name, **changes)).encode()
+    index = FIX / f"{name}_index.json"
+    if index.exists():
+        files[f"{repo}/model.safetensors.index.json"] = index.read_bytes()
+
+
+# FS-004.6.1
+def test_dense_has_no_experts(tmp_path):
+    a = analyze(str(model_dir(tmp_path, "dense")))
+    assert isinstance(a, ModelArchitecture)
+    assert a.is_moe is False
+    assert (a.num_experts, a.experts_per_token, a.shared_experts) == (0, 0, 0)
+    assert (a.num_layers, a.hidden_size, a.num_kv_heads, a.head_dim) == (
+        32, 4096, 8, 128
+    )  # fmt: skip
+    assert a.max_context == 131072
+    assert a.quant == ("bf16", 16.0)
+    assert a.weights_gb == pytest.approx(16.06, abs=0.01)
+    assert a.approximate is False
+
+
+# FS-004.6.1
+def test_moe_expert_counts(tmp_path):
+    a = analyze(str(model_dir(tmp_path, "mla_moe")))
+    assert a.is_moe is True
+    assert (a.num_experts, a.experts_per_token, a.shared_experts) == (256, 8, 1)
+    assert a.quant == ("fp8", 8.0)
+
+
+# FS-004.6.1
+@pytest.mark.parametrize("key", ["num_local_experts", "num_experts"])
+def test_other_expert_keys(tmp_path, key):
+    cfg = config("mla_moe", n_routed_experts=None, **{key: 8})
+    a = analyze(str(model_dir(tmp_path, "mla_moe", cfg)))
+    assert a.is_moe and a.num_experts == 8
+
+
+# FS-004.6.2
+def test_dense_active_is_total(tmp_path):
+    a = analyze(str(model_dir(tmp_path, "dense")))
+    assert a.active_params_b == a.total_params_b
+    assert a.total_params_b == pytest.approx(8.03, abs=0.01)
+    assert a.expert_params_b == 0
+
+
+# FS-004.6.2
+def test_moe_split(tmp_path):
+    a = analyze(str(model_dir(tmp_path, "mla_moe")))
+    assert a.total_params_b == pytest.approx(671.0, abs=0.1)
+    assert a.active_params_b < a.total_params_b / 10
+    assert a.expert_params_b + a.resident_params_b == pytest.approx(
+        a.total_params_b, rel=0.01
+    )
+    # DeepSeek-V3 publishes 37B active.
+    assert a.active_params_b == pytest.approx(37.5, abs=1.0)
+
+
+# FS-004.6.2
+def test_moe_count_without_index(tmp_path):
+    d = model_dir(tmp_path, "mla_moe")
+    (d / "model.safetensors.index.json").unlink()
+    a = analyze(str(d))
+    assert a.expert_params_b + a.resident_params_b == pytest.approx(
+        a.total_params_b, rel=0.01
+    )
+    assert a.approximate is True  # MLA attention is counted as if it were GQA
+
+
+# FS-004.6.3
+def test_quantization_changes_param_count(tmp_path):
+    awq = config("dense", quantization_config={"quant_method": "awq", "bits": 4})
+    d = model_dir(tmp_path, "dense", awq)
+    (d / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 4e9}})
+    )
+    a = analyze(str(d))
+    assert a.total_params_b == pytest.approx(8.0, rel=0.01)
+    assert a.quant == ("awq", 4.0)
+    cfg = json.loads((d / "config.json").read_text())
+    del cfg["quantization_config"], cfg["torch_dtype"]
+    (d / "config.json").write_text(json.dumps(cfg))
+    b = analyze(str(d))
+    assert b.total_params_b == pytest.approx(2.0, rel=0.01)
+    assert b.quant[1] == 16.0
+
+
+# FS-004.6.3
+def test_dense_count_without_index(tmp_path):
+    d = model_dir(tmp_path, "dense")
+    (d / "model.safetensors.index.json").unlink()
+    a = analyze(str(d))
+    assert a.total_params_b == pytest.approx(8.03, abs=0.02)
+    assert a.approximate is False
+
+
+# FS-004.6.4
+def test_kv_bytes(tmp_path):
+    dense = analyze(str(model_dir(tmp_path, "dense")))
+    assert dense.kv_bytes_per_token() == 131072
+    assert dense.kv_bytes_per_token(cache_bits=8) == 65536
+    mla = analyze(str(model_dir(tmp_path, "mla_moe")))
+    assert mla.kv_bytes_per_token() == 61 * 576 * 2
+
+
+# FS-004.6.4
+def test_sliding_window_is_approximate(tmp_path):
+    cfg = config("dense", sliding_window=4096)
+    a = analyze(str(model_dir(tmp_path, "dense", cfg)))
+    assert a.kv_bytes_per_token() == 131072
+    assert a.approximate is True
+    off = config("dense", sliding_window=4096, use_sliding_window=False)
+    (tmp_path / "off").mkdir()
+    assert analyze(str(model_dir(tmp_path / "off", "dense", off))).approximate is False
+
+
+# FS-004.6.5
+def test_no_config_falls_back_to_heuristic(hub):
+    a = analyze("someone/Mystery-7B-GGUF-only")
+    assert a.approximate is True and a.is_moe is False
+    assert a.total_params_b == heuristic_spec("someone/Mystery-7B-GGUF-only").params_b
+
+
+# FS-004.6.5
+def test_malformed_config_falls_back_to_heuristic(hub):
+    files, _ = hub
+    files["someone/Broken-3B/config.json"] = b"{not json"
+    assert analyze("someone/Broken-3B").approximate is True
+
+
+# FS-004.6.5
+@pytest.mark.parametrize("access", ["gated", "missing"])
+def test_gated_or_missing_repo_raises(hub, access):
+    files, _ = hub
+    files["__access__/org/Locked-8B"] = access
+    files["org/Locked-8B/config.json"] = 401
+    with pytest.raises(AnalyzerError, match="Locked-8B"):
+        analyze("org/Locked-8B")
+
+
+# FS-004.6.6
+def test_registry_model_needs_no_network(hub):
+    files, calls = hub
+    files["__down__"] = True
+    a = analyze("Qwen/Qwen3-14B-AWQ")
+    assert calls == []
+    assert a == ModelArchitecture.from_spec(find("Qwen/Qwen3-14B-AWQ"))
+    assert a.is_moe is False and a.total_params_b == a.active_params_b
+    assert a.quant[0] == "awq"
+
+
+# FS-004.6.7
+def test_cache_used_within_7_days(hub):
+    files, calls = hub
+    publish(files, "org/Dense-8B", "dense")
+    first = analyze("org/Dense-8B")
+    n = len(calls)
+    assert analyze("org/Dense-8B") == first
+    assert len(calls) == n
+
+
+# FS-004.6.7
+def test_cache_expires_after_7_days(hub):
+    files, calls = hub
+    publish(files, "org/Dense-8B", "dense")
+    analyze("org/Dense-8B")
+    path = next((analyzer.CONFIG_DIR / "models").iterdir())
+    data = json.loads(path.read_text())
+    data["at"] = time.time() - 8 * 86400
+    path.write_text(json.dumps(data))
+    n = len(calls)
+    analyze("org/Dense-8B")
+    assert len(calls) > n
+
+
+# FS-004.6.7
+def test_network_down_uses_stale_cache_or_raises(hub):
+    files, _ = hub
+    publish(files, "org/Dense-8B", "dense")
+    first = analyze("org/Dense-8B")
+    path = next((analyzer.CONFIG_DIR / "models").iterdir())
+    data = json.loads(path.read_text())
+    data["at"] = time.time() - 30 * 86400
+    path.write_text(json.dumps(data))
+    files["__down__"] = True
+    assert analyze("org/Dense-8B") == first
+    assert analyze("org/Dense-8B", offline=True) == first
+    with pytest.raises(AnalyzerError, match="org/Never-Seen"):
+        analyze("org/Never-Seen")
+    with pytest.raises(AnalyzerError, match="org/Never-Seen"):
+        analyze("org/Never-Seen", offline=True)
+
+
+# FS-004.6.7
+def test_damaged_cache_is_refetched(hub):
+    files, calls = hub
+    publish(files, "org/Dense-8B", "dense")
+    analyze("org/Dense-8B")
+    path = next((analyzer.CONFIG_DIR / "models").iterdir())
+    path.write_text(json.dumps({"at": time.time(), "card": ["not", "a", "card"]}))
+    n = len(calls)
+    assert analyze("org/Dense-8B").total_params_b == pytest.approx(8.03, abs=0.01)
+    assert len(calls) > n
+
+
+# FS-004.6.1
+def test_oversized_file_is_refused(hub, monkeypatch):
+    files, _ = hub
+    monkeypatch.setattr(analyzer, "MAX_CARD_BYTES", 100)
+    publish(files, "org/Dense-8B", "dense")
+    assert analyze("org/Dense-8B").approximate is True  # treated as unusable
+
+
+# FS-004.6.1
+def test_token_goes_only_to_the_hub(hub, monkeypatch):
+    files, _ = hub
+    sent = []
+    real = analyzer.urllib.request.urlopen
+
+    def spy(req, timeout=None):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return real(req, timeout)
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", spy)
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    publish(files, "org/Dense-8B", "dense")
+    analyze("org/Dense-8B")
+    assert sent and all(u.startswith("https://huggingface.co/") for u, _ in sent)
+    assert all(h == "Bearer hf_secret" for _, h in sent)
+
+
+def gguf_bytes(arch: str, meta: dict, tensors: dict[str, list[int]]) -> bytes:
+    """A minimal GGUF v3 header: metadata, then tensor infos."""
+
+    def s(text: str) -> bytes:
+        raw = text.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    kv = {"general.architecture": arch, **meta}
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
+    for key, value in kv.items():
+        if isinstance(value, str):
+            out += s(key) + struct.pack("<I", 8) + s(value)
+        elif isinstance(value, list):  # array of strings, like the vocab
+            out += s(key) + struct.pack("<IIQ", 9, 8, len(value))
+            out += b"".join(s(v) for v in value)
+        else:
+            out += s(key) + struct.pack("<IQ", 10, value)
+    for name, dims in tensors.items():
+        out += s(name) + struct.pack("<I", len(dims))
+        out += struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", 2, 0)
+    return out
+
+
+# FS-004.6.1
+def test_gguf_moe_file(tmp_path):
+    h, layers, experts = 64, 2, 4
+    tensors = {"token_embd.weight": [h, 100], "output.weight": [h, 100]}
+    for i in range(layers):
+        tensors[f"blk.{i}.attn_q.weight"] = [h, h]
+        tensors[f"blk.{i}.attn_k.weight"] = [h, 32]
+        tensors[f"blk.{i}.attn_v.weight"] = [h, 32]
+        tensors[f"blk.{i}.attn_output.weight"] = [h, h]
+        for part in ("up", "gate", "down"):
+            tensors[f"blk.{i}.ffn_{part}_exps.weight"] = [h, 16, experts]
+    meta = {
+        "qwen3moe.block_count": layers,
+        "qwen3moe.embedding_length": h,
+        "qwen3moe.attention.head_count": 4,
+        "qwen3moe.attention.head_count_kv": 2,
+        "qwen3moe.context_length": 32768,
+        "qwen3moe.expert_count": experts,
+        "qwen3moe.expert_used_count": 2,
+        "general.file_type": 15,
+        "tokenizer.ggml.tokens": ["a", "b", "c"],
+    }
+    path = tmp_path / "tiny-Q4_K_M.gguf"
+    path.write_bytes(gguf_bytes("qwen3moe", meta, tensors))
+    a = analyze(str(path))
+    expert = 3 * h * 16 * experts * layers
+    total = expert + 2 * h * 100 + layers * (2 * h * h + 2 * h * 32)
+    assert a.is_moe and (a.num_experts, a.experts_per_token) == (4, 2)
+    assert a.total_params_b * 1e9 == pytest.approx(total)
+    assert a.expert_params_b * 1e9 == pytest.approx(expert)
+    assert a.active_params_b * 1e9 == pytest.approx(total - expert + expert / 2)
+    assert (a.num_kv_heads, a.head_dim, a.max_context) == (2, 16, 32768)
+    assert a.quant[0] == "Q4_K_M"
