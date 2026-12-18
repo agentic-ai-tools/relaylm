@@ -134,8 +134,16 @@ def test_ram_bandwidth_uses_clock_and_big_buffer():
     ticks = iter([0.0, 2.0, 2.0, 3.0, 3.0, 7.0])  # copies of 2 s, 1 s and 4 s
     m = profiler.ram_bandwidth(clock=lambda: next(ticks))
     assert m.source == "measured"
-    assert m.value == pytest.approx(profiler.RAM_PROBE_BYTES / 1.0 / 1e9)
+    # Whole buffer over the best round, within the bytes lost to thread split.
+    assert m.value == pytest.approx(profiler.RAM_PROBE_BYTES / 1.0 / 1e9, rel=1e-6)
     assert profiler.RAM_PROBE_BYTES >= 256 * (1 << 20)
+
+
+# FS-003.6.3
+def test_ram_bandwidth_real_run():
+    # Runs the native scan: any machine reads RAM faster than 1 GB/s.
+    m = profiler.ram_bandwidth()
+    assert m.source == "measured" and m.value > 1.0
 
 
 # FS-003.6.11

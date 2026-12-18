@@ -4,6 +4,8 @@
 speed) on top of it, cached so they run rarely.
 """
 
+import ctypes
+import ctypes.util
 import json
 import os
 import platform
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TypeVar
@@ -29,6 +32,8 @@ _PROC_MOUNTS = Path("/proc/mounts")
 _NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs"}
 
 RAM_PROBE_BYTES = 256 * (1 << 20)
+# More threads than this added nothing on a 24-thread i9-12900K (peak at 4).
+_RAM_PROBE_THREADS = 8
 STORAGE_PROBE_BYTES = 1 << 30
 CACHE_FILE = "hardware.json"
 CACHE_MAX_AGE_S = 30 * 86400
@@ -97,22 +102,36 @@ def _cpu_model() -> str:
     return platform.processor() or platform.machine() or "unknown"
 
 
+def _memchr() -> Callable[[int, int, int], int | None]:
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "msvcrt")
+    fn = libc.memchr
+    fn.restype = ctypes.c_void_p
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+    return fn
+
+
 def ram_bandwidth(clock: Callable[[], float] = time.perf_counter) -> Measure:
-    # Both buffers are filled first: the first touch of new memory costs several
-    # times more than the copy itself.
-    src = bytearray(b"\x01") * RAM_PROBE_BYTES
-    dst = memoryview(bytearray(b"\x02") * RAM_PROBE_BYTES)
+    """Read bandwidth, which is what decode needs.
+
+    memchr for an absent byte reads the whole buffer at memory speed, and a
+    ctypes call releases the GIL, so the threads read in parallel; one thread
+    reaches well under half of a desktop's bandwidth."""
+    memchr = _memchr()
+    # Filled first: the first touch of new memory costs more than the read.
+    buf = bytearray(b"\x01") * RAM_PROBE_BYTES
+    base = ctypes.addressof((ctypes.c_char * RAM_PROBE_BYTES).from_buffer(buf))
+    n = min(os.cpu_count() or 1, _RAM_PROBE_THREADS)
+    step = RAM_PROBE_BYTES // n
     times = []
-    for _ in range(3):
-        start = clock()
-        dst[:] = src
-        times.append(clock() - start)
-    # shortcut: one thread, so a low estimate on CPUs where several threads
-    # reach more; use a threaded native copy if estimates come out too slow.
+    with ThreadPoolExecutor(n) as pool:
+        for _ in range(3):
+            start = clock()
+            list(pool.map(lambda i: memchr(base + i * step, 0, step), range(n)))
+            times.append(clock() - start)
     best = min(times)
     if best <= 0:
         return UNKNOWN
-    return Measure(RAM_PROBE_BYTES / best / 1e9, "measured")
+    return Measure(n * step / best / 1e9, "measured")
 
 
 def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
