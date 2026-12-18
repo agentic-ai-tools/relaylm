@@ -350,3 +350,97 @@ def test_gguf_moe_file(tmp_path):
     assert a.active_params_b * 1e9 == pytest.approx(total - expert + expert / 2)
     assert (a.num_kv_heads, a.head_dim, a.max_context) == (2, 16, 32768)
     assert a.quant[0] == "Q4_K_M"
+
+
+# FS-004.6.3
+@pytest.mark.parametrize(
+    ("qcfg", "bits"),
+    [
+        ({"quant_method": "mxfp4"}, 4.25),
+        (
+            {
+                "quant_method": "compressed-tensors",
+                "config_groups": {"group_0": {"weights": {"num_bits": 4}}},
+            },
+            4.0,
+        ),
+        ({"quant_method": "compressed-tensors"}, 8.0),
+    ],
+)
+def test_other_quantization_methods(tmp_path, qcfg, bits):
+    a = analyze(
+        str(model_dir(tmp_path, "dense", config("dense", quantization_config=qcfg)))
+    )
+    assert a.quant == (qcfg["quant_method"], bits)
+    assert a.total_params_b == pytest.approx(16.06 * 8 / bits, rel=0.01)
+
+
+# FS-004.6.7
+def test_rate_limit_is_not_saved_as_no_card(hub):
+    files, _ = hub
+    files["org/Busy-14B/config.json"] = 429
+    with pytest.raises(AnalyzerError, match="org/Busy-14B"):
+        analyze("org/Busy-14B")
+    assert not (analyzer.CONFIG_DIR / "models").exists()
+    publish(files, "org/Busy-14B", "dense")
+    assert analyze("org/Busy-14B").approximate is False
+
+
+# FS-004.6.5
+def test_missing_local_gguf_is_a_clear_error(hub):
+    with pytest.raises(AnalyzerError, match="models/typo.gguf"):
+        analyze("models/typo.gguf")
+
+
+def gguf_header(tokens: int = 3) -> bytes:
+    h = 64
+    tensors = {"token_embd.weight": [h, 100], "blk.0.attn_q.weight": [h, h]}
+    meta = {
+        "llama.block_count": 1,
+        "llama.embedding_length": h,
+        "llama.attention.head_count": 4,
+        "general.file_type": 7,
+        "tokenizer.ggml.tokens": ["t"] * tokens,
+    }
+    return gguf_bytes("llama", meta, tensors)
+
+
+# FS-004.6.1
+def test_hub_gguf_retries_a_long_header_and_reads_the_size(hub, monkeypatch):
+    files, calls = hub
+    header = gguf_header(tokens=50)
+    monkeypatch.setattr(analyzer, "_GGUF_RANGES", (100, len(header) + 10))
+    real = analyzer.urllib.request.urlopen
+    ranges = []
+
+    def ranged(req, timeout=None):
+        if "Locked" in req.full_url or not req.full_url.endswith(".gguf"):
+            return real(req, timeout)
+        end = int(req.get_header("Range").split("-")[1])
+        ranges.append(end + 1)
+        resp = io.BytesIO(header[: end + 1])
+        resp.headers = {"Content-Range": f"bytes 0-{end}/7700000000"}
+        return resp
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", ranged)
+    a = analyze("org/Tiny-GGUF/tiny-Q8_0.gguf")
+    assert ranges == [100, len(header) + 10]  # cut short once, then whole
+    assert a.weights_gb == pytest.approx(7.7)
+    assert a.quant[0] == "Q8_0"
+    assert a.total_params_b * 1e9 == 64 * 100 + 64 * 64
+
+
+# FS-004.6.3
+def test_mxfp4_moe_keeps_shared_weights_at_16_bits(tmp_path):
+    # Like gpt-oss: only the experts are MXFP4; attention and embeddings bf16.
+    cfg = config("mla_moe", quantization_config={"quant_method": "mxfp4"})
+    d = model_dir(tmp_path, "mla_moe", cfg)
+    expert = 3 * 7168 * 2048 * 256 * 58
+    resident = 17e9
+    size = expert * 4.25 / 8 + resident * 2
+    (d / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": size}})
+    )
+    a = analyze(str(d))
+    assert a.resident_params_b == pytest.approx(17.0, rel=0.01)
+    assert a.total_params_b == pytest.approx((expert + resident) / 1e9, rel=0.01)

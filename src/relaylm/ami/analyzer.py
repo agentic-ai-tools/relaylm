@@ -4,6 +4,7 @@ Reads the model's own files (config.json and the safetensors index, or a GGUF
 header) from a local path or the Hugging Face Hub. Never downloads weights.
 """
 
+import io
 import json
 import os
 import re
@@ -32,8 +33,10 @@ _ALWAYS_THERE = ".gitattributes"
 _REGISTRY_CONTEXT = 32768
 _DTYPE_BITS = {"float32": 32.0, "bfloat16": 16.0, "float16": 16.0}
 _DTYPE_NAMES = {"float32": "fp32", "bfloat16": "bf16", "float16": "fp16"}
-_GGUF_FILE_TYPES = {0: "F32", 1: "F16", 7: "Q8_0", 15: "Q4_K_M", 17: "Q5_K_M"}
-_GGUF_FILE_TYPES |= {2: "Q4_0", 18: "Q6_K", 30: "BF16"}
+_GGUF_FILE_TYPES = {
+    0: "F32", 1: "F16", 2: "Q4_0", 7: "Q8_0", 15: "Q4_K_M", 17: "Q5_K_M",
+    18: "Q6_K", 30: "BF16",
+}  # fmt: skip
 
 
 class AnalyzerError(Exception):
@@ -152,7 +155,8 @@ def _get(
             headers = getattr(resp, "headers", None)
             content_range = headers.get("Content-Range", "") if headers else ""
     except urllib.error.HTTPError as exc:
-        if 400 <= exc.code < 500:
+        # Only these mean "not there"; 429 and 5xx are passing trouble.
+        if exc.code in (401, 403, 404):
             return None
         raise _OfflineError(str(exc)) from exc
     except (urllib.error.URLError, OSError) as exc:
@@ -190,14 +194,19 @@ def _fetch_card(model: str) -> dict[str, Any] | None:
 
 
 def _fetch_gguf(model: str) -> dict[str, Any] | None:
-    org, repo, filename = model.split("/", 2)
+    parts = model.split("/", 2)
+    if len(parts) < 3:
+        raise AnalyzerError(
+            f"No GGUF file at '{model}' (a Hub GGUF is org/repo/file.gguf)."
+        )
+    org, repo, filename = parts
     for size in _GGUF_RANGES:
         got = _get(f"{org}/{repo}", filename, size, byte_range=size)
         if got is None:
             return None
         body, content_range = got
         try:
-            header = _read_gguf(_Buffer(body))
+            header = _read_gguf(io.BytesIO(body))
         except EOFError:
             continue
         except ValueError:
@@ -265,8 +274,14 @@ def _quant(cfg: dict[str, Any]) -> tuple[str, float]:
         return "fp8", 8.0
     if method == "bitsandbytes":
         return method, 4.0 if q.get("load_in_4bit") else 8.0
+    if method == "mxfp4":
+        return method, 4.25  # 4-bit values plus one 8-bit scale per 32
+    groups = q.get("config_groups") or {}
+    bits = [g.get("weights", {}).get("num_bits") for g in groups.values()]
+    if bits and all(isinstance(b, int) for b in bits):
+        return method, float(min(bits))  # compressed-tensors
     if method:
-        return method, 8.0  # e.g. compressed-tensors: most ship 8-bit weights
+        return method, 8.0  # unknown methods: most ship 8-bit weights
     dtype = str(cfg.get("torch_dtype") or cfg.get("dtype"))
     return _DTYPE_NAMES.get(dtype, "fp16"), _DTYPE_BITS.get(dtype, 16.0)
 
@@ -320,6 +335,10 @@ def _parse_config(
         # shortcut: one bit width for every tensor; AWQ and GPTQ keep embeddings
         # in 16 bits, so their count comes out a little high.
         total = float(total_size) * 8 / quant[1]
+        if quant[0] == "mxfp4" and is_moe:
+            # MXFP4 checkpoints quantize only the experts; the rest stays bf16.
+            expert_bytes = expert_params * quant[1] / 8
+            total = expert_params + (float(total_size) - expert_bytes) / 2
         weights_gb = float(total_size) / 1e9
     else:
         attn = 2 * hidden * heads * head_dim + 2 * hidden * kv_heads * head_dim
@@ -359,17 +378,7 @@ def _parse_config(
 # ---- GGUF -----------------------------------------------------------------
 
 
-class _Buffer:
-    def __init__(self, data: bytes):
-        self.data, self.pos = data, 0
-
-    def read(self, n: int) -> bytes:
-        chunk = self.data[self.pos : self.pos + n]
-        self.pos += n
-        return chunk
-
-
-def _take(f: "IO[bytes] | _Buffer", n: int) -> bytes:
+def _take(f: IO[bytes], n: int) -> bytes:
     chunk = f.read(n)
     if len(chunk) < n:
         raise EOFError("GGUF header is longer than what was read")
@@ -380,7 +389,7 @@ _SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?"}
 _SCALARS |= {10: "Q", 11: "q", 12: "d"}
 
 
-def _gguf_value(f: "IO[bytes] | _Buffer", kind: int) -> Any:
+def _gguf_value(f: IO[bytes], kind: int) -> Any:
     if kind in _SCALARS:
         fmt = "<" + _SCALARS[kind]
         return struct.unpack(fmt, _take(f, struct.calcsize(fmt)))[0]
@@ -395,7 +404,7 @@ def _gguf_value(f: "IO[bytes] | _Buffer", kind: int) -> Any:
     raise ValueError(f"unknown GGUF value type {kind}")
 
 
-def _read_gguf(f: "IO[bytes] | _Buffer") -> dict[str, Any]:
+def _read_gguf(f: IO[bytes]) -> dict[str, Any]:
     """Metadata and parameter counts from a GGUF header."""
     if _take(f, 4) != b"GGUF":
         raise ValueError("not a GGUF file")
