@@ -463,9 +463,24 @@ models. Install it yourself:
 git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh
 ```
 
-RelayLM finds `coli` at `ami.colibri.path`, then on `PATH`, then in
-`~/colibri/c/coli`. Colibrì runs its own model folders (by default in
-`~/colibri-models`), so pass the folder to fit:
+It runs on Linux and in WSL2, not native Windows. Keep its models on a local
+NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
+experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
+then on `PATH`, then in `~/colibri/c/coli`.
+
+Colibrì runs its own model folders, not Hugging Face ids. Get one of two ways:
+
+- `coli setup` picks a model for your hardware and downloads it to
+  `~/colibri-models`. It also starts serving on port 8000, the port of
+  RelayLM's model server, so stop it with `coli stop --port 8000` before you
+  run `relaylm setup` or `fit --start`.
+- `coli import model.gguf` turns a GGUF you already have into a folder,
+  `model.colibri`, next to the file. The weights stay in the GGUF; pass
+  `--out <folder>` to write the folder elsewhere.
+
+Colibrì `v2.4.0` runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
+DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the folder's
+`config.json` and says when Colibrì cannot run it. Pass the folder to fit:
 
 ```bash
 relaylm fit ~/colibri-models/qwen36-35b --start
@@ -474,6 +489,17 @@ relaylm fit ~/colibri-models/qwen36-35b --start
 After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use
 it. The server's output goes to `~/.config/relaylm/colibri.log`.
+
+Colibrì keeps running after `fit` ends, and RelayLM has no command to stop it
+yet. Stop it with:
+
+```bash
+coli stop --port 8001
+```
+
+The prompt router does not use a Colibrì model yet: your coding agents keep
+using the model `relaylm setup` serves. Send requests to the OpenAI URL that
+`fit --start` prints (`http://127.0.0.1:8001/v1`) to use Colibrì directly.
 
 #### Measured speed
 
