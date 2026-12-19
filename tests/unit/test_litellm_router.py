@@ -11,6 +11,7 @@ from relaylm.router.policy import (
     complex_keywords,
     local_tiers,
     resolve_local_tiers,
+    speed_tiers,
 )
 
 
@@ -352,6 +353,40 @@ class TestFS001CapabilityTiers:
             "m", ANTHROPIC, ["anthropic"], local_tiers=["COMPLEX"]
         )
         assert _auto(cfg)["complexity_router_default_model"] == "anthropic"
+
+
+class TestSpeedTiers:
+    # FS-008.6.1
+    @pytest.mark.parametrize(
+        "params_b, tok_s, expected",
+        [
+            (700, 2.4, ["SIMPLE"]),
+            (700, 6, ["SIMPLE", "MEDIUM", "COMPLEX"]),
+            (8, 40, ["SIMPLE"]),
+            (14.8, 6, ["SIMPLE", "MEDIUM"]),
+            (70, 1.5, []),
+        ],
+    )
+    def test_speed_tiers(self, params_b: float, tok_s: float, expected: list) -> None:
+        assert speed_tiers(params_b, tok_s) == expected
+
+    # FS-008.6.2
+    def test_resolve_order(self) -> None:
+        override = {"routing": {"local_tiers": ["SIMPLE"]}}
+        assert resolve_local_tiers(override, 700, False, tok_s=40) == ["SIMPLE"]
+        assert resolve_local_tiers({}, 700, False, tok_s=6) == ALL_TIERS[:3]
+        assert resolve_local_tiers({}, 14.8, True) == local_tiers(14.8, True)
+
+    # FS-008.6.3
+    def test_no_speed_keeps_the_fs001_config(self) -> None:
+        config = {"fallback": {"order": ["anthropic"]}}
+        usable = {"anthropic": ({}, "sk-test")}
+        with patch.object(litellm, "_usable_providers", return_value=usable):
+            cfg, _ = litellm.router_inputs(
+                "Qwen/Qwen3-14B-AWQ", config, 16384, on_gpu=True, predicted_tok_s=None
+            )
+        expected = (FIXTURES / "litellm_14b_gpu.yml").read_text(encoding="utf-8")
+        assert yaml.safe_dump(cfg, sort_keys=True) == expected
 
 
 class TestLengthRouting:

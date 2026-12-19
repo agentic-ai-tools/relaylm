@@ -9,7 +9,7 @@ x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
 x-fs-depends-on: ["FS-005", "FS-006", "FS-007"]
-x-fs-deprecates: []
+x-fs-deprecates: [FS-008.3.4, FS-008.3.5, FS-008.6.4, FS-008.6.5, FS-008.3.8, FS-008.6.8]
 x-fs-created: "2026-12-17"
 ---
 
@@ -42,7 +42,14 @@ FS-001 splits prompt tiers between the local model and the cloud by two facts: t
 - **FS-008.3.2** `resolve_local_tiers(config, params_b, on_gpu, tok_s=None)` gives `routing.local_tiers` first (unchanged validation, FS-001.3.2), then `speed_tiers(params_b, tok_s)` when `tok_s` is given, then `local_tiers(params_b, on_gpu)` when it is `None`.
 - **FS-008.3.3** `router_inputs(..., predicted_tok_s=None)` passes the value on. When it is `None`, the generated config is identical to the config the code generates without this spec.
 - **FS-008.3.4** After `relaylm fit --start` has a healthy engine and a benchmark result (FS-007), it regenerates the router config with the measured decode speed and the model's total parameters, and refreshes the running router the way the provider-add refresh does (FS-001.3.7), validating `routing.local_tiers` before removing the router.
+  > Deprecated by [FS-008.3.6](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
 - **FS-008.3.5** When the router is refreshed from a speed, the setup output prints `Local model: <n> tok/s (<measured or modeled>)` before the `Routing:` line. `relaylm setup` without a prediction prints neither the new line nor changes the `Routing:` line.
+  > Deprecated by [FS-008.3.7](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
+- **FS-008.3.6** After `relaylm fit --start` has a healthy engine and an `ok` benchmark result (FS-007), and the started model is the router's local model (the first entry of `models` in `config.yml`), it regenerates the router config with the measured decode speed and the model's total parameters, and refreshes the running router the way the provider-add refresh does (FS-001.3.7), validating `routing.local_tiers` before removing the router. When the started model is another model, it prints that the router still serves the configured model and leaves the router unchanged.
+- **FS-008.3.7** When the router is built from a speed (by `fit --start`, or from a logged or saved speed per FS-008.3.9), the output prints `Local model: <n> tok/s (measured)` before the `Routing:` line. Without a speed, there is no new line and the `Routing:` line is unchanged.
+- **FS-008.3.8** `relaylm setup` and `relaylm providers add` pass, as `predicted_tok_s`, the most recent `ok` decode speed in the telemetry log (FS-007.3.1) for the router's local model and this machine's hardware signature; with no such event they pass `None`, so FS-001 behaviour is unchanged.
+  > Deprecated by [FS-008.3.9](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
+- **FS-008.3.9** `relaylm setup` passes, as `predicted_tok_s`, the most recent `ok` decode speed in the telemetry log (FS-007.3.1) for its model, its backend, its policy (`all-gpu` on a GPU, else `ram-resident`) and this machine's hardware signature; events from another backend or policy, and `relaylm bench` events, never match. The speed the router was last built with is saved as `router.local_tok_s`, and `relaylm providers add` passes that value. With no such speed, both pass `None`, so FS-001 behaviour is unchanged.
 
 ## 4. Design
 
@@ -66,7 +73,14 @@ A wrong speed only moves a tier between local and cloud; it cannot expose a key 
 - **FS-008.6.2** Verifies FS-008.3.2. With `routing.local_tiers: ["SIMPLE"]` and `tok_s=40`, `resolve_local_tiers` returns `["SIMPLE"]`; without an override and with `tok_s=6` and `params_b=700` it returns three tiers; with `tok_s=None` it returns what `local_tiers` returns.
 - **FS-008.6.3** Verifies FS-008.3.3. For a 14.8B model on a GPU with `predicted_tok_s=None`, `yaml.safe_dump(build_litellm_config(...), sort_keys=True)` equals the fixture captured for FS-001.6.8.
 - **FS-008.6.4** Verifies FS-008.3.4. With a stubbed benchmark of 6 tok/s for a 700B model, `fit --start` builds the router config with the three-tier split and calls the refresh; with `routing.local_tiers: "SIMPLE"` it exits non-zero without removing the router.
+  > Deprecated by [FS-008.6.6](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
 - **FS-008.6.5** Verifies FS-008.3.5. The refresh output has a `Local model: 6.0 tok/s (measured)` line before `Routing:`; `relaylm setup` output with no prediction has no `Local model:` line.
+  > Deprecated by [FS-008.6.7](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
+- **FS-008.6.6** Verifies FS-008.3.6. With a stubbed benchmark of 6 tok/s for the router's 700B model, `fit --start` builds the router config with the three-tier split and calls the refresh; with `routing.local_tiers: "SIMPLE"` it exits non-zero without removing the router; when the started model is not the router's model, it prints that the router still serves the configured model and does not refresh it.
+- **FS-008.6.7** Verifies FS-008.3.7. The refresh output has a `Local model: 6.0 tok/s (measured)` line before `Routing:`; `relaylm setup` output with no logged speed has no `Local model:` line.
+- **FS-008.6.8** Verifies FS-008.3.8. With a logged `ok` event of 6 tok/s for the router's model on this hardware, `relaylm setup` and `relaylm providers add` build the router config from that speed; with an event for another model or another hardware signature, or none, the config equals the one built without this spec.
+  > Deprecated by [FS-008.6.9](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
+- **FS-008.6.9** Verifies FS-008.3.9. With a logged `ok` event of 6 tok/s for setup's model, backend and policy on this hardware, `relaylm setup` builds the router config from that speed and saves `router.local_tok_s`; an event from another model, backend, policy or hardware signature gives `None`; `relaylm providers add` passes the saved `router.local_tok_s`, or `None` when it is unset.
 
 ## 7. Decomposition and dependencies
 
@@ -84,3 +98,10 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-19: FS-008.3.4 replaced by FS-008.3.6: User decision 2026-12-19: refresh only for the router's own model; routing to another engine (Colibri) is a later spec.
+- 2026-12-19: FS-008.3.5 replaced by FS-008.3.7: User decision 2026-12-19: setup and providers add reuse the logged speed.
+- 2026-12-19: FS-008.6.4 replaced by FS-008.6.6: Follows the FS-008.3.6 amendment.
+- 2026-12-19: FS-008.6.5 replaced by FS-008.6.7: Follows the FS-008.3.7 amendment.
+- 2026-12-19: added FS-008.3.8 and FS-008.6.8: User decision 2026-12-19: setup and providers add reuse the logged speed, so a later run does not silently drop the speed-based tiers.
+- 2026-12-19: FS-008.3.8 replaced by FS-008.3.9: Review 2026-12-19: a CPU llama.cpp speed must not decide the tiers of a GPU vLLM server.
+- 2026-12-19: FS-008.6.8 replaced by FS-008.6.9: Follows the FS-008.3.9 amendment.

@@ -551,6 +551,7 @@ def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
         "workers": 8,
         "team": True,
         "on_gpu": True,  # FS-001.3.7: vLLM always runs on the GPU
+        "predicted_tok_s": None,  # FS-008.3.8: no speed logged
     }
     # Autoconfig is for developer machines, not the shared server.
     assert "agents" not in result.stdout  # the summary; warnings go to stderr
@@ -688,6 +689,103 @@ def test_fs001_6_7_setup_prints_routing_line(fs001_config: None, reused: bool) -
     assert result.exit_code == 0, result.output
     assert spy.call_args.kwargs["on_gpu"] is False
     assert SIMPLE_SPLIT in result.output
+
+
+def _log_speed(
+    model: str,
+    hardware: str = "hw",
+    backend: str | None = "llamacpp",
+    policy: str = "ram-resident",
+) -> None:
+    from relaylm.ami import telemetry
+
+    telemetry.record(
+        {
+            "hardware": hardware,
+            "model": model,
+            "backend": backend,
+            "policy": policy,
+            "decode_tps": 6.0,
+            "outcome": "ok",
+        }
+    )
+
+
+@pytest.fixture
+def speed_log(tmp_path: Path) -> Iterator[Path]:
+    from relaylm.ami import profiler, telemetry
+
+    with (
+        patch.object(telemetry, "CONFIG_DIR", tmp_path),
+        patch.object(profiler, "hardware_key", return_value="hw"),
+    ):
+        yield tmp_path
+
+
+# FS-008.6.7
+def test_setup_without_a_logged_speed_prints_no_speed(
+    fs001_config: None, speed_log: Path
+) -> None:
+    save_config({"providers": GPU_14B_CONFIG["providers"]})
+    with _router_inputs_spy() as spy:
+        result, _ = _run([], _manager(), hw=LAPTOP, router=_router(), cloud=True)
+    assert result.exit_code == 0, result.output
+    assert spy.call_args.kwargs["predicted_tok_s"] is None
+    assert "Local model:" not in result.output
+
+
+# FS-008.6.9
+@pytest.mark.parametrize("saved", [6.0, None])
+def test_provider_refresh_reuses_the_saved_speed(
+    fs001_config: None, speed_log: Path, saved: float | None
+) -> None:
+    # A logged speed for the model is ignored: only the saved one counts.
+    _log_speed("Qwen/Qwen3-14B-AWQ", backend="vllm", policy="all-gpu")
+    router_cfg = {**GPU_14B_CONFIG["router"]}
+    if saved is not None:
+        router_cfg["local_tok_s"] = saved
+    save_config({**GPU_14B_CONFIG, "router": router_cfg})
+    router = _router()
+    with (
+        patch("relaylm.router.litellm.LiteLLMManager", return_value=router),
+        patch("relaylm.hardware.detector.detect", return_value=LAPTOP),
+        patch("relaylm.container.vllm.running_context", return_value=16384),
+        _router_inputs_spy() as spy,
+    ):
+        result = runner.invoke(
+            app, ["providers", "add", "anthropic", "--key", "sk-ant-test", "--yes"]
+        )
+    assert result.exit_code == 0, result.output
+    assert spy.call_args.kwargs["predicted_tok_s"] == saved
+    assert ("Local model: 6.0 tok/s (measured)" in result.output) == bool(saved)
+    assert load_config()["router"].get("local_tok_s") == saved
+
+
+# FS-008.6.9
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ({}, 6.0),
+        ({"backend": "vllm"}, None),  # another backend
+        ({"policy": "all-gpu"}, None),  # a GPU run never decides for CPU
+        ({"hardware": "other-machine"}, None),
+        ({"backend": None}, None),  # `relaylm bench`
+        ({"model": "Qwen/Qwen3-0.6B"}, None),
+    ],
+)
+def test_setup_reuses_only_a_matching_logged_speed(
+    fs001_config: None, speed_log: Path, change: dict, expected: Any
+) -> None:
+    save_config({"providers": GPU_14B_CONFIG["providers"]})
+    with _router_inputs_spy() as spy:
+        _run([], _manager(), hw=LAPTOP, router=_router(), cloud=True)
+    # LAPTOP has no GPU: setup serves its model with llama.cpp on the CPU.
+    _log_speed(**{"model": spy.call_args.args[0], **change})
+    with _router_inputs_spy() as spy:
+        result, _ = _run([], _manager(), hw=LAPTOP, router=_router(), cloud=True)
+    assert result.exit_code == 0, result.output
+    assert spy.call_args.kwargs["predicted_tok_s"] == expected
+    assert load_config()["router"].get("local_tok_s") == expected
 
 
 def test_fs001_6_6_provider_refresh_without_gpu(fs001_config: None) -> None:

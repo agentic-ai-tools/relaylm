@@ -1,4 +1,5 @@
 import json
+from unittest.mock import MagicMock
 
 import pytest
 from typer.testing import CliRunner
@@ -186,6 +187,90 @@ def test_unwritable_log_still_starts(machine, monkeypatch, capsys):
     assert result.exit_code == 0, result.output
     assert stub.started
     assert result.output.count("telemetry not saved") == 1
+
+
+BIG = "org/Big-700B"
+
+
+@pytest.fixture
+def routed(machine, monkeypatch):
+    """A LiteLLM router serving BIG, with an Anthropic key, and a stub router."""
+    from relaylm.providers.keychain import store_key
+
+    store_key("relaylm-anthropic", "sk-ant-test")
+    config = {
+        "container_runtime": "podman",
+        "models": [{"name": BIG}],
+        "router": {"type": "litellm", "port": 4100, "vllm_port": 8000},
+        "providers": {
+            "anthropic": {"enabled": True, "keychain_service": "relaylm-anthropic"}
+        },
+        "fallback": {"order": ["anthropic"]},
+    }
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: config)
+    monkeypatch.setattr("relaylm.config.loader.save_config", lambda c: None)
+    big = arch(BIG, total=700.0, resident=20.0, experts=256, per_token=8)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: big)
+    monkeypatch.setattr(
+        "relaylm.ami.planner.largest_useful", lambda rows, min_tps: rows[0]
+    )
+    router = MagicMock()
+    router.reconcile.return_value = ("rid", False)
+    router.wait_until_ready.return_value = True
+    router.endpoint_url = "http://127.0.0.1:4100/v1"
+    monkeypatch.setattr("relaylm.router.litellm.LiteLLMManager", lambda *a, **k: router)
+    monkeypatch.setattr("relaylm.container.vllm.running_context", lambda rt: 16384)
+    monkeypatch.setattr(
+        "relaylm.agents.detector.run_autoconfig", lambda: MagicMock(summary="")
+    )
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    return config, router
+
+
+def _started(monkeypatch, served):
+    stub = Stub("llamacpp", ["all-gpu", "gpu-layers", "ram-resident", "stream-experts"])
+    stub.served_model = served
+    _use(monkeypatch, stub)
+    _fixed_estimate(monkeypatch, 5.0)
+    _speeds(monkeypatch, {stub.url: 6.0})
+    return runner.invoke(app, ["fit", BIG, "--start"])
+
+
+# FS-008.6.6
+# FS-008.6.7
+def test_fit_start_refreshes_the_router_from_the_measured_speed(routed, monkeypatch):
+    _, router = routed
+    result = _started(monkeypatch, served=BIG)
+    assert result.exit_code == 0, result.output
+    router.remove.assert_called_once()
+    litellm_config, _ = router.reconcile.call_args.args
+    tiers = litellm_config["model_list"][-1]["litellm_params"][
+        "complexity_router_config"
+    ]["tiers"]
+    assert tiers["SIMPLE"] == tiers["MEDIUM"] == tiers["COMPLEX"] == "local-auto"
+    assert tiers["REASONING"] == "anthropic"
+    speed = result.output.index("Local model: 6.0 tok/s (measured)")
+    assert speed < result.output.index("Routing:")
+
+
+# FS-008.6.6
+def test_fit_start_bad_override_keeps_the_router(routed, monkeypatch):
+    config, router = routed
+    config["routing"] = {"local_tiers": "SIMPLE"}
+    result = _started(monkeypatch, served=BIG)
+    assert result.exit_code == 1
+    assert "routing.local_tiers" in result.output
+    router.remove.assert_not_called()
+
+
+# FS-008.6.6
+def test_fit_start_of_another_model_leaves_the_router(routed, monkeypatch):
+    _, router = routed
+    result = _started(monkeypatch, served=None)  # e.g. Colibrì
+    assert result.exit_code == 0, result.output
+    assert f"The router still serves {BIG}" in result.output
+    router.remove.assert_not_called()
+    router.reconcile.assert_not_called()
 
 
 # FS-007.6.7

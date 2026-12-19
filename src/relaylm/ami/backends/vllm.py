@@ -31,6 +31,8 @@ class ContainerBackend:
         self._manager: VLLMManager | None = None
         self._start: tuple[ModelSpec, bool, VLLMOverrides] | None = None
         self._created: str | None = None
+        # The registry model it serves: the router's model when it matches.
+        self.served_model: str | None = None
 
     @functools.cached_property
     def runtime(self) -> str | None:
@@ -77,6 +79,7 @@ class ContainerBackend:
             overrides = VLLMOverrides()
             args, env = _tool_args(spec.name), {}
         self._start = (spec, gpu, overrides)
+        self.served_model = spec.name
         signature = self._manager._signature([spec], gpu, overrides)
         return LaunchSpec(args, env, LOCAL_PORT, signature)
 

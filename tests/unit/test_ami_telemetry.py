@@ -7,6 +7,7 @@ import pytest
 
 from relaylm.ami import telemetry
 from relaylm.ami.planner import Plan
+from relaylm.router.policy import resolve_local_tiers
 
 from .test_ami_planner import arch, topo
 
@@ -71,6 +72,23 @@ def test_local_model_paths_are_not_logged(log_dir, tmp_path):
     plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
     machine = replace(topo(), key="hw")
     assert telemetry.TelemetryHistory().lookup(arch(str(folder)), plan, machine) == 7
+
+
+# FS-002.6.3
+@pytest.mark.parametrize(
+    "tps, local",
+    [(6.0, ["SIMPLE", "MEDIUM", "COMPLEX"]), (3.0, ["SIMPLE"]), (1.0, [])],
+)
+def test_recorded_speed_decides_the_local_tiers(log_dir, tps, local):
+    big = arch("org/Big-700B", total=700.0, resident=20.0, experts=256, per_token=8)
+    plan = Plan("stream-experts", CTX, (("experts", "nvme", 340.0),), cache_gb=6.0)
+    machine = replace(topo(), key="hw")
+    telemetry.record(
+        {**_event(tps, policy="stream-experts"), "model": big.name, "hardware": "hw"}
+    )
+    measured = telemetry.TelemetryHistory("llamacpp").lookup(big, plan, machine)
+    assert measured == tps
+    assert resolve_local_tiers({}, big.total_params_b, False, measured) == local
 
 
 # FS-007.6.7

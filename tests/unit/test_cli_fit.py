@@ -32,6 +32,7 @@ def machine(monkeypatch, tmp_path):
 
 
 # FS-005.6.8
+# FS-002.6.1
 def test_fit_prints_rows_and_largest(machine):
     # Streaming 10 GB of experts a token from a 5 GB/s disk is ~0.4 tok/s.
     machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}

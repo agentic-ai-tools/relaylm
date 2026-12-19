@@ -9,7 +9,7 @@ import json
 import os
 import statistics
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -76,6 +76,26 @@ def _events() -> list[dict[str, Any]]:
             if isinstance(doc := json.loads(line), dict):
                 events.append(doc)
     return events
+
+
+def latest_speed(
+    models: Iterable[str], hardware: str, backend: str, policy: str
+) -> float | None:
+    """The newest `ok` decode speed of any of `models` run on this hardware
+    by `backend` with `policy`; bench events (no backend) never match."""
+    names = {model_id(m) for m in models}
+    for e in reversed(_events()):
+        tps = e.get("decode_tps")
+        if (
+            e.get("outcome") == "ok"
+            and e.get("hardware") == hardware
+            and e.get("model") in names
+            and e.get("backend") == backend
+            and e.get("policy") == policy
+            and isinstance(tps, int | float)
+        ):
+            return float(tps)
+    return None
 
 
 class TelemetryHistory:

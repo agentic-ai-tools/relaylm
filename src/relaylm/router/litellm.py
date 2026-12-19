@@ -229,11 +229,13 @@ def router_inputs(
     *,
     api_base: str = CONTAINER_API_BASE,
     on_gpu: bool = True,
+    predicted_tok_s: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """(litellm config, container env with API keys) from relaylm's config.
 
     `on_gpu`: whether the local model runs on a GPU; with its size it picks
-    which complexity tiers stay local.
+    which complexity tiers stay local. `predicted_tok_s`, when known, picks
+    them by size and speed instead.
     """
     usable: dict[str, dict[str, Any]] = {}
     env: dict[str, str] = {"LITELLM_MASTER_KEY": master_key()}
@@ -251,7 +253,7 @@ def router_inputs(
         context_tokens,
         api_base=api_base,
         team=config.get("mode") == "team",
-        local_tiers=resolve_local_tiers(config, params_b, on_gpu),
+        local_tiers=resolve_local_tiers(config, params_b, on_gpu, predicted_tok_s),
     )
     return cfg, env
 

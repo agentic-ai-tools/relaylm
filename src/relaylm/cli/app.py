@@ -179,10 +179,12 @@ def _start_router(
     workers: int | None = None,
     team: bool = False,
     on_gpu: bool = True,
-) -> tuple[str, dict[str, int]] | None:
+    predicted_tok_s: float | None = None,
+) -> tuple[str, dict[str, float]] | None:
     """Start or refresh the LiteLLM router. Return its URL and the context
     windows to save under ``router`` (``context``: local model, ``auto_context``:
-    what relaylm-auto can take), or None on failure."""
+    what relaylm-auto can take), or None on failure. A measured
+    `predicted_tok_s` picks the local tiers by speed."""
     from relaylm.config.loader import load_config
     from relaylm.container.vllm import running_context
     from relaylm.router import litellm
@@ -193,7 +195,7 @@ def _start_router(
     try:
         context = running_context(rt)
         litellm_config, env = litellm.router_inputs(
-            local_model, config, context, on_gpu=on_gpu
+            local_model, config, context, on_gpu=on_gpu, predicted_tok_s=predicted_tok_s
         )
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
@@ -205,9 +207,72 @@ def _start_router(
             err=True,
         )
         return None
+    windows = _windows(mgr.endpoint_url, litellm_config, env, context)
+    saved: dict[str, float] = {**windows}
+    if predicted_tok_s is not None:
+        typer.echo(f"Local model: {predicted_tok_s:.1f} tok/s (measured)")
+        # `providers add` reuses it: it cannot tell which backend serves.
+        saved["local_tok_s"] = predicted_tok_s
     if line := litellm.routing_line(litellm_config):
         typer.echo(line)
-    return mgr.endpoint_url, _windows(mgr.endpoint_url, litellm_config, env, context)
+    return mgr.endpoint_url, saved
+
+
+def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
+    """The newest speed measured for `model` as setup serves it: same backend,
+    same policy, this machine. A CPU run never decides for a GPU server."""
+    from relaylm.ami import profiler, telemetry
+    from relaylm.models.registry import find
+
+    spec = find(model)
+    # fit names a llama.cpp model "<name> <quant>"; vLLM by its name.
+    names = [model, f"{spec.name} {spec.gguf_quant}"] if spec and spec.gguf else [model]
+    key = profiler.hardware_key(_ami_folder(None, check=False))
+    policy = "all-gpu" if gpu else "ram-resident"
+    return telemetry.latest_speed(names, key, backend, policy)
+
+
+def _refresh_router(config: dict[str, Any], predicted_tok_s: float | None) -> bool:
+    """Rebuild the running router from `config`; False when it did not start.
+
+    Routing settings are checked before the running router is removed.
+    """
+    from relaylm.config.loader import load_config, save_config
+    from relaylm.hardware.detector import detect
+    from relaylm.router.litellm import LiteLLMManager
+
+    _check_routing(config)
+    typer.echo("Updating prompt router...")
+    router_cfg = config["router"]
+    rt = config.get("container_runtime", "docker")
+    router_port = router_cfg.get("port", 4000)
+    host = router_cfg.get("host", "127.0.0.1")
+    workers = router_cfg.get("workers")
+    # Keys are not in the reuse signature, so a rotated key needs a new
+    # container.
+    LiteLLMManager(rt, port=router_port, host=host, workers=workers).remove()
+    started = _start_router(
+        rt,
+        router_port,
+        config["models"][0]["name"],
+        host=host,
+        workers=workers,
+        team=config.get("mode") == "team",
+        on_gpu=detect().has_nvidia_gpu,
+        predicted_tok_s=predicted_tok_s,
+    )
+    if started is None:
+        return False
+    url, windows = started
+    config = load_config()
+    config["router"].update(windows)
+    save_config(config)
+    typer.echo(f"Router updated at {url}")
+    from relaylm.agents.detector import run_autoconfig
+
+    # relaylm-auto's window just changed; agents need the new limit.
+    typer.echo(run_autoconfig().summary)
+    return True
 
 
 def _windows(
@@ -656,7 +721,9 @@ def setup(
             typer.echo(f"Error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
         endpoint = f"http://{local_host(bind)}:{router_port}/v1"
-        windows = _windows(endpoint, litellm_config, env, native_args.max_model_len)
+        windows: dict[str, float] = {
+            **_windows(endpoint, litellm_config, env, native_args.max_model_len)
+        }
     else:
         assert manager is not None and rt is not None
 
@@ -809,6 +876,7 @@ def setup(
                 workers=workers,
                 team=team,
                 on_gpu=use_gpu,  # what the model server was started with
+                predicted_tok_s=_logged_speed(selected_specs[0].name, backend, use_gpu),
             )
             if started is None:
                 raise typer.Exit(code=1)
@@ -932,51 +1000,22 @@ def add(
         )
     _secrets_check()
 
-    from relaylm.config.loader import load_config, save_config
+    from relaylm.config.loader import load_config
 
     config = load_config()
     router_cfg = config.get("router", {})
     models = config.get("models", [])
     if router_cfg.get("type") == "litellm" and models:
-        from relaylm.hardware.detector import detect
-        from relaylm.router.litellm import LiteLLMManager
-
         if config.get("install") == "native":
             typer.echo(
                 "Provider saved. Apply it with `sudo relaylm setup --team "
                 "--native --yes`."
             )
             return
-        _check_routing(config)
-        typer.echo("Updating prompt router...")
-        rt = config.get("container_runtime", "docker")
-        router_port = router_cfg.get("port", 4000)
-        host = router_cfg.get("host", "127.0.0.1")
-        workers = router_cfg.get("workers")
-        # Keys are not in the reuse signature, so a rotated key needs a new
-        # container.
-        LiteLLMManager(rt, port=router_port, host=host, workers=workers).remove()
-        started = _start_router(
-            rt,
-            router_port,
-            models[0]["name"],
-            host=host,
-            workers=workers,
-            team=config.get("mode") == "team",
-            on_gpu=detect().has_nvidia_gpu,
-        )
-        if started is None:
+        # The speed setup or fit --start last routed with, if any.
+        if not _refresh_router(config, router_cfg.get("local_tok_s")):
             typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
             raise typer.Exit(code=1)
-        url, windows = started
-        config = load_config()
-        config["router"].update(windows)
-        save_config(config)
-        typer.echo(f"Router updated at {url}")
-        from relaylm.agents.detector import run_autoconfig
-
-        # relaylm-auto's window just changed; agents need the new limit.
-        typer.echo(run_autoconfig().summary)
 
 
 @providers_app.command("list")
@@ -1242,6 +1281,27 @@ def telemetry_clear() -> None:
 _START_ATTEMPTS = 3
 
 
+def _route_by_speed(served: str | None, tok_s: float) -> None:
+    """Refresh the router's tiers when it serves the model just measured."""
+    from relaylm.config.loader import load_config
+
+    config = load_config()
+    models = config.get("models") or []
+    if (config.get("router") or {}).get("type") != "litellm" or not models:
+        return
+    routed = models[0]["name"]
+    if served != routed:
+        # shortcut: the router only reaches setup's model; routing to another
+        # engine (Colibrì on the host) needs its own spec.
+        typer.echo(f"The router still serves {routed}; it was not changed.")
+    elif config.get("install") == "native":
+        typer.echo("Apply the speed to the router with `sudo relaylm setup --team "
+                   "--native --yes`.")  # fmt: skip
+    elif not _refresh_router(config, tok_s):
+        typer.echo("The model runs, but the router was not updated.", err=True)
+        raise typer.Exit(code=1)
+
+
 def _pick_backend(
     arch: "ModelArchitecture",
     topo: "MemoryTopology",
@@ -1330,6 +1390,8 @@ def _start_on_best_backend(
             typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
             if refusal := agent_refusal(backend):
                 typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
+            if tps is not None:
+                _route_by_speed(getattr(backend, "served_model", None), tps)
             return
         if outcome == "too_slow":
             low = est.decode_tps[0]
