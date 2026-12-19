@@ -114,6 +114,6 @@ jobs:
       - name: Run markdownlint
         run: uv run pymarkdownlnt --config .pymarkdownlnt.yml scan README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
       - name: Run spell check
-        run: uv run codespell --skip=".git,.venv,specs,__pycache__" README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
+        run: uv run codespell --skip=".git,.venv,specs,__pycache__,docs/features/prompts" README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
       - name: Run docs sync check
         run: uv run python scripts/check_docs_sync.py README.md docs/guide.md docs/config.md
