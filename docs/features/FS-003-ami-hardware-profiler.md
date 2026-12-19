@@ -9,7 +9,7 @@ x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
 x-fs-depends-on: []
-x-fs-deprecates: [FS-003.3.5, FS-003.6.4, FS-003.3.3, FS-003.6.2, FS-003.3.9, FS-003.6.8]
+x-fs-deprecates: [FS-003.3.5, FS-003.6.4, FS-003.3.3, FS-003.6.2, FS-003.3.9, FS-003.6.8, FS-003.3.11, FS-003.6.11]
 x-fs-created: "2026-12-17"
 ---
 
@@ -52,6 +52,8 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
   > Deprecated by [FS-003.3.11](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.3.10** The storage probe writes a temporary file of at least 1 GiB in `model_dir`, or, when `model_dir` is not writable, in its nearest writable parent folder on the same disk; reads it back sequentially and with 4 KiB random reads; then deletes it, including when the probe fails. It skips the probe, as `unknown`, when the free space is under 2 GiB plus the file size, when no such folder exists, or when the page cache cannot be bypassed (`O_DIRECT` or an equivalent) and the file would fit in free RAM.
 - **FS-003.3.11** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; an NVIDIA name not in the table gives a conservative 250 GB/s, also `nominal`, and any other name gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
+  > Deprecated by [FS-003.3.12](FS-003-ami-hardware-profiler.md) on 2026-12-18.
+- **FS-003.3.12** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives a conservative 250 GB/s, also `nominal`, and a GPU whose name `nvidia-smi` did not report gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
 
 ## 4. Design
 
@@ -85,6 +87,8 @@ The test file is created with mode 0600 inside the model directory and removed i
 - **FS-003.6.9** Verifies FS-003.3.10. With `model_dir` not writable, the storage probe writes its file in the parent folder on the same disk and removes it afterwards.
 - **FS-003.6.10** Verifies FS-003.3.10. After the storage probe, with the read step stubbed to raise, the temporary file does not exist. With free space under 2 GiB plus the file size, no file is created and the storage figures are `unknown`.
 - **FS-003.6.11** Verifies FS-003.3.11. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted NVIDIA name gives a nominal 250 GB/s and a non-NVIDIA name gives `unknown` bandwidth.
+  > Deprecated by [FS-003.6.12](FS-003-ami-hardware-profiler.md) on 2026-12-18.
+- **FS-003.6.12** Verifies FS-003.3.12. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted name such as `Tesla P40` gives a nominal 250 GB/s and an unreported name gives `unknown` bandwidth.
 
 ## 7. Decomposition and dependencies
 
@@ -108,3 +112,5 @@ None.
 - 2026-12-17: FS-003.6.2 replaced by FS-003.6.10: Follows FS-003.3.10, which replaced FS-003.3.3.
 - 2026-12-18: FS-003.3.9 replaced by FS-003.3.11: Review: RTX 50 and laptop GPUs missing from the table lost every GPU plan in fit.
 - 2026-12-18: FS-003.6.8 replaced by FS-003.6.11: Follows the FS-003.3.9 amendment.
+- 2026-12-18: FS-003.3.11 replaced by FS-003.3.12: Review: cloud cards are named 'Tesla ...', so an NVIDIA prefix test missed them.
+- 2026-12-18: FS-003.6.11 replaced by FS-003.6.12: Follows the FS-003.3.11 amendment.

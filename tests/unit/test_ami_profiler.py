@@ -146,7 +146,7 @@ def test_ram_bandwidth_real_run():
     assert m.source == "measured" and m.value > 1.0
 
 
-# FS-003.6.11
+# FS-003.6.12
 def test_gpu_bandwidth_and_pcie():
     assert profiler.pcie_bandwidth(4, 16) == Measure(31.5, "nominal")
     assert profiler.pcie_bandwidth(None, 16) == UNKNOWN
@@ -154,10 +154,11 @@ def test_gpu_bandwidth_and_pcie():
     assert m.source == "nominal" and m.value > 0
     laptop = profiler.gpu_bandwidth("NVIDIA GeForce RTX 4060 Laptop GPU")
     assert laptop == Measure(250.0, "nominal")
-    assert profiler.gpu_bandwidth("Unlisted GPU 9000") == UNKNOWN
+    assert profiler.gpu_bandwidth("Tesla P40") == Measure(250.0, "nominal")
+    assert profiler.gpu_bandwidth("unknown") == UNKNOWN
 
 
-# FS-003.6.11
+# FS-003.6.12
 def test_pcie_generation_is_the_maximum_not_the_idle_one(monkeypatch):
     # An idle RTX 3060 Ti in a Gen4 slot reports gen.current 1, gen.max 4.
     values = {

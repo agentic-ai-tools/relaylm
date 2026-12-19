@@ -5,7 +5,6 @@ speed) on top of it, cached so they run rarely.
 """
 
 import ctypes
-import ctypes.util
 import json
 import os
 import platform
@@ -32,8 +31,10 @@ _PROC_MOUNTS = Path("/proc/mounts")
 _NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "9p", "fuse.sshfs"}
 
 RAM_PROBE_BYTES = 256 * (1 << 20)
-# More threads than this added nothing on a 24-thread i9-12900K (peak at 4).
+# shortcut: 8 threads fill a desktop's 2 memory channels (an i9-12900K peaked
+# at 4), not a server's 8-12; raise it when servers run CPU plans.
 _RAM_PROBE_THREADS = 8
+_PROBE_VERSION = "v2"
 STORAGE_PROBE_BYTES = 1 << 30
 CACHE_FILE = "hardware.json"
 CACHE_MAX_AGE_S = 30 * 86400
@@ -103,7 +104,9 @@ def _cpu_model() -> str:
 
 
 def _memchr() -> Callable[[int, int, int], int | None]:
-    libc = ctypes.CDLL(ctypes.util.find_library("c") or "msvcrt")
+    # CDLL(None) is the running process, which always has libc loaded;
+    # find_library misses it on NixOS and musl.
+    libc = ctypes.CDLL(None) if os.name == "posix" else ctypes.cdll.msvcrt
     fn = libc.memchr
     fn.restype = ctypes.c_void_p
     fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
@@ -142,7 +145,8 @@ def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
 
 def gpu_bandwidth(name: str) -> Measure:
     value = GPU_BANDWIDTH_GBS.get(name)
-    if value is None and name.startswith("NVIDIA"):
+    # Every named GPU comes from nvidia-smi; old cards are named "Tesla ...".
+    if value is None and name != "unknown":
         value = UNLISTED_NVIDIA_GBS
     return Measure(value, "nominal") if value else UNKNOWN
 
@@ -304,7 +308,8 @@ def _safe(fn: Callable[[], T], default: T) -> T:
 
 def _cache_key(model_dir: Path, gpu_names: list[str]) -> str:
     dev = _safe(lambda: os.stat(model_dir).st_dev, 0)
-    return "|".join([_cpu_model(), *gpu_names, str(dev)])
+    # Bump the version when a probe changes, so old results are measured again.
+    return "|".join([_PROBE_VERSION, _cpu_model(), *gpu_names, str(dev)])
 
 
 def _load_cache(key: str) -> dict[str, float] | None:

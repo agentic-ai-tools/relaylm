@@ -21,10 +21,19 @@ GPU_BANDWIDTH_GBS: dict[str, float] = {
     "NVIDIA GeForce RTX 5070 Ti": 896.0,
     "NVIDIA GeForce RTX 5080": 960.0,
     "NVIDIA GeForce RTX 5090": 1792.0,
+    "Tesla T4": 320.0,
+    "Tesla V100-SXM2-16GB": 900.0,
+    "NVIDIA A10G": 600.0,
+    "NVIDIA L4": 300.0,
+    "NVIDIA L40S": 864.0,
+    "NVIDIA A100-SXM4-40GB": 1555.0,
+    "NVIDIA A100-PCIE-40GB": 1555.0,
+    "NVIDIA A100 80GB PCIe": 1935.0,
     "NVIDIA A100-SXM4-80GB": 2039.0,
+    "NVIDIA H100 PCIe": 2000.0,
     "NVIDIA H100 80GB HBM3": 3350.0,
 }
 
-# Any NVIDIA card not listed (laptop GPUs, new models): low enough that the
-# plan is not oversold on most of them.
+# Any GPU not listed (laptop GPUs, new models): low enough that the plan is
+# not oversold on most of them.
 UNLISTED_NVIDIA_GBS = 250.0
