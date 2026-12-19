@@ -90,6 +90,7 @@ class MemoryTopology:
     storage: StorageInfo = field(
         default_factory=lambda: StorageInfo("unknown", UNKNOWN, UNKNOWN, 0.0)
     )
+    key: str = ""  # the probe cache key: telemetry's hardware signature
 
 
 def _cpu_model() -> str:
@@ -332,12 +333,20 @@ def _save_cache(key: str, values: dict[str, float]) -> None:
         pass
 
 
+def _links() -> list[tuple[str, int | None, int | None]]:
+    no_links: list[tuple[str, int | None, int | None]] = []
+    return _safe(_gpu_links, no_links)
+
+
+def hardware_key(model_dir: Path) -> str:
+    """The probe cache key, without probing: telemetry's hardware signature."""
+    return _cache_key(model_dir, [n for n, _, _ in _links()])
+
+
 def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
     hw = detect()
-    no_links: list[tuple[str, int | None, int | None]] = []
-    links = _safe(_gpu_links, no_links)
-    names = [n for n, _, _ in links]
-    key = _cache_key(model_dir, names)
+    links = _links()
+    key = _cache_key(model_dir, [n for n, _, _ in links])
     cached = None if refresh else _load_cache(key)
     if cached is not None:
         ram_bw, seq, iops = (
@@ -380,4 +389,5 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         ram_bandwidth_gbs=ram_bw,
         gpus=gpus,
         storage=StorageInfo(kind, seq, iops, free),
+        key=key,
     )

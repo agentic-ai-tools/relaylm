@@ -30,6 +30,7 @@ class ContainerBackend:
         self.llamacpp = name == "llamacpp"
         self._manager: VLLMManager | None = None
         self._start: tuple[ModelSpec, bool, VLLMOverrides] | None = None
+        self._created: str | None = None
 
     @functools.cached_property
     def runtime(self) -> str | None:
@@ -94,7 +95,7 @@ class ContainerBackend:
             )
         hw = detect()
         total = hw.gpu_vram_gb[0] if hw.gpu_vram_gb else 0.0
-        container_id, _, _ = self._manager.reconcile(
+        container_id, reused, _ = self._manager.reconcile(
             [spec],
             gpu=gpu,
             total_vram_gb=total,
@@ -102,6 +103,8 @@ class ContainerBackend:
             overrides=overrides,
             hf_token=os.environ.get("HF_TOKEN"),
         )
+        # A reused container is setup's server: stop() must leave it running.
+        self._created = None if reused else container_id
         if not self._manager.wait_until_ready(
             timeout=_READY_TIMEOUT_S, container_id=container_id
         ):
@@ -111,8 +114,9 @@ class ContainerBackend:
         return answers(self.endpoint())
 
     def stop(self) -> None:
-        if self._manager is not None and self._manager.container_id:
-            self._manager.shutdown(self._manager.container_id)
+        if self._manager is not None and self._created:
+            self._manager.shutdown(self._created)
+            self._created = None
 
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{LOCAL_PORT}/v1"

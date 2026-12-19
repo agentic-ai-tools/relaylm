@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from relaylm.ami.analyzer import ModelArchitecture
+    from relaylm.ami.estimator import Estimate
+    from relaylm.ami.planner import Plan
     from relaylm.ami.profiler import MemoryTopology
     from relaylm.cloud.log import CallLog
     from relaylm.container.vllm import ResolvedVLLMArgs
@@ -1064,8 +1066,9 @@ def fit(
         typer.echo("Use --start or --json, not both.", err=True)
         raise typer.Exit(code=2)
 
-    from relaylm.ami import analyzer, catalog, profiler
+    from relaylm.ami import analyzer, catalog
     from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
+    from relaylm.ami.telemetry import TelemetryHistory
     from relaylm.config.loader import load_config
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -1075,19 +1078,8 @@ def fit(
     except (TypeError, ValueError):
         typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
         raise typer.Exit(code=1) from None
-    named = model_dir or ami.get("model_dir")
-    folder = Path(named or Path.home() / ".cache" / "huggingface").expanduser()
-    if not named:
-        folder.mkdir(parents=True, exist_ok=True)
-    elif not folder.is_dir():
-        # A typo must not leave an empty folder behind.
-        typer.echo(f"No folder at {folder}.", err=True)
-        raise typer.Exit(code=1)
-    topo = profiler.profile_topology(folder)
-
-    from relaylm.ami.analyzer import ModelArchitecture
-    from relaylm.ami.estimator import Estimate
-    from relaylm.ami.planner import Plan
+    topo = _ami_topology(model_dir)
+    history = TelemetryHistory()  # measured speeds from any backend
 
     rows: list[tuple[ModelArchitecture, Plan | None, Estimate | None, str]] = []
     failures: list[tuple[str, str]] = []
@@ -1101,7 +1093,7 @@ def fit(
     else:
         archs = catalog.candidates()
     for arch in archs:
-        best = plan_best(arch, topo, MIN_CONTEXT_TOKENS)
+        best = plan_best(arch, topo, MIN_CONTEXT_TOKENS, history)
         if best is None:
             fits = any(plan_policies(arch, topo, MIN_CONTEXT_TOKENS).values())
             rows.append(
@@ -1173,16 +1165,91 @@ def fit(
     if start:
         if not winner:
             raise typer.Exit(code=1)
-        _start_on_best_backend(winner[0], topo, MIN_CONTEXT_TOKENS)
+        _start_on_best_backend(winner[0], model_dir, MIN_CONTEXT_TOKENS)
 
 
-def _start_on_best_backend(
-    arch: "ModelArchitecture", topo: "MemoryTopology", context: int
+@app.command()
+def bench(
+    url: str | None = typer.Option(
+        None, "--url", help="OpenAI URL to measure (default: the local server)"
+    ),
+    tokens: int = typer.Option(128, "--tokens", min=1, help="Tokens per reply"),
 ) -> None:
-    """Start `arch` on the backend with the best low speed it can reach."""
-    from relaylm.ami import backends
-    from relaylm.ami.backends import colibri
-    from relaylm.ami.backends.base import agent_refusal
+    """Measure time to first token and decode speed of a running server."""
+    from relaylm.ami import bench as ami_bench
+    from relaylm.ami import profiler, telemetry
+    from relaylm.container.vllm import LOCAL_PORT
+
+    target = (url or f"http://127.0.0.1:{LOCAL_PORT}/v1").rstrip("/")
+    try:
+        result = ami_bench.run(target, tokens)
+    except RuntimeError as exc:
+        typer.echo(f"{exc} ({target})", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"Model: {result.model}")
+    typer.echo(f"Time to first token: {result.ttft_s:.2f} s")
+    typer.echo(f"Decode: {result.decode_tps:.1f} tok/s")
+    # Backend, policy and context are unknown here, so this never feeds plans.
+    telemetry.record(
+        {
+            # The key alone: no disk probe for an event no plan reads.
+            "hardware": profiler.hardware_key(_ami_folder(None, check=False)),
+            "model": result.model,
+            "decode_tps": result.decode_tps,
+            "ttft_s": result.ttft_s,
+            "outcome": "ok",
+        }
+    )
+
+
+def _ami_folder(model_dir: Path | None, check: bool = True) -> Path:
+    """The folder models live in; `check` creates the default or exits."""
+    from relaylm.config.loader import load_config
+
+    named = model_dir or (load_config().get("ami") or {}).get("model_dir")
+    folder = Path(named or Path.home() / ".cache" / "huggingface").expanduser()
+    if not check:
+        return folder
+    if not named:
+        folder.mkdir(parents=True, exist_ok=True)
+    elif not folder.is_dir():
+        # A typo must not leave an empty folder behind.
+        typer.echo(f"No folder at {folder}.", err=True)
+        raise typer.Exit(code=1)
+    return folder
+
+
+def _ami_topology(model_dir: Path | None) -> "MemoryTopology":
+    """This machine's topology, measured on the folder models live in."""
+    from relaylm.ami import profiler
+
+    return profiler.profile_topology(_ami_folder(model_dir))
+
+
+telemetry_app = typer.Typer(help="The local log of measured speeds")
+app.add_typer(telemetry_app, name="telemetry")
+
+
+@telemetry_app.command("clear")
+def telemetry_clear() -> None:
+    """Delete the telemetry log and its rotated copy."""
+    from relaylm.ami import telemetry
+
+    telemetry.clear()
+    typer.echo("Telemetry log deleted.")
+
+
+_START_ATTEMPTS = 3
+
+
+def _pick_backend(
+    arch: "ModelArchitecture",
+    topo: "MemoryTopology",
+    context: int,
+    tried: set[tuple[str, str]],
+) -> tuple[tuple[Any, "Plan", "Estimate"] | None, list[str]]:
+    """The backend and plan with the best low speed not yet tried, or reasons."""
+    from relaylm.ami import backends, telemetry
     from relaylm.ami.estimator import estimate
     from relaylm.ami.planner import plan_policies
 
@@ -1190,11 +1257,14 @@ def _start_on_best_backend(
     choices, reasons = [], []
     for name in ("vllm", "llamacpp", "colibri"):  # order breaks ties
         backend = backends.get_backend(name)
+        history = telemetry.TelemetryHistory(name)
         best, why = None, set()
         for plan in plans:
-            if reason := backend.can_run(arch, plan):
+            if (name, plan.policy) in tried:
+                why.add(f"{plan.policy} already tried")
+            elif reason := backend.can_run(arch, plan):
                 why.add(reason)
-            elif (est := estimate(plan, arch, topo)) and (
+            elif (est := estimate(plan, arch, topo, history)) and (
                 best is None or est.decode_tps[0] > best[1].decode_tps[0]
             ):
                 best = (plan, est)
@@ -1202,23 +1272,73 @@ def _start_on_best_backend(
             choices.append((backend, *best))
         else:
             reasons.append(f"  {name}: {'; '.join(sorted(why)) or 'no plan fits'}")
-    if not choices:
-        typer.echo(f"No backend can run {arch.name}:", err=True)
-        typer.echo("\n".join(reasons), err=True)
-        if any("coli was not found" in r for r in reasons):
-            typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
-        raise typer.Exit(code=1)
     # max() keeps the first of equal speeds, so the order above breaks ties.
-    backend, plan, est = max(choices, key=lambda c: c[2].decode_tps[0])
-    typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
-    try:
-        backend.start(backend.configure(arch, plan))
-    except (RuntimeError, OSError, ValueError) as exc:
-        typer.echo(f"{backend.name} did not start: {exc}", err=True)
-        raise typer.Exit(code=1) from None
-    typer.echo(f"OpenAI URL: {backend.endpoint()}")
-    if refusal := agent_refusal(backend):
-        typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
+    pick = max(choices, key=lambda c: c[2].decode_tps[0]) if choices else None
+    return pick, reasons
+
+
+def _start_on_best_backend(
+    arch: "ModelArchitecture", model_dir: Path | None, context: int
+) -> None:
+    """Start `arch` on the fastest backend; on a failed or slow start, stop it
+    and try the next best plan, up to `_START_ATTEMPTS` in all."""
+    from relaylm.ami import bench as ami_bench
+    from relaylm.ami import telemetry
+    from relaylm.ami.backends import colibri
+    from relaylm.ami.backends.base import agent_refusal
+
+    tried: set[tuple[str, str]] = set()
+    attempts: list[str] = []
+    for _ in range(_START_ATTEMPTS):
+        # Read free RAM, VRAM and disk again: other programs may have changed them.
+        topo = _ami_topology(model_dir)
+        pick, reasons = _pick_backend(arch, topo, context, tried)
+        if pick is None:
+            if attempts:
+                break
+            typer.echo(f"No backend can run {arch.name}:", err=True)
+            typer.echo("\n".join(reasons), err=True)
+            if any("coli was not found" in r for r in reasons):
+                typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
+            raise typer.Exit(code=1)
+        backend, plan, est = pick
+        tried.add((backend.name, plan.policy))
+        typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
+        outcome, tps, ttft = "failed_start", None, None
+        try:
+            backend.start(backend.configure(arch, plan))
+            typer.echo("Measuring speed...")
+            result = ami_bench.run(backend.endpoint())
+            tps, ttft = result.decode_tps, result.ttft_s
+            outcome = "too_slow" if tps < est.decode_tps[0] / 2 else "ok"
+        except (RuntimeError, OSError, ValueError) as exc:
+            typer.echo(f"{backend.name} did not start: {exc}", err=True)
+        telemetry.record(
+            {
+                "hardware": topo.key,
+                "model": arch.name,
+                "backend": backend.name,
+                "policy": plan.policy,
+                "context": plan.context,
+                "decode_tps": tps,
+                "ttft_s": ttft,
+                "outcome": outcome,
+            }
+        )
+        speed = f" at {tps:.1f} tok/s" if tps is not None else ""
+        if outcome == "ok":
+            typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
+            if refusal := agent_refusal(backend):
+                typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
+            return
+        if outcome == "too_slow":
+            low = est.decode_tps[0]
+            typer.echo(f"Too slow{speed} (expected at least {low:.1f}); stopping it.")
+        backend.stop()
+        attempts.append(f"  {backend.name} ({plan.policy}): {outcome}{speed}")
+    typer.echo(f"No start of {arch.name} worked:", err=True)
+    typer.echo("\n".join(attempts), err=True)
+    raise typer.Exit(code=1)
 
 
 @app.command()

@@ -475,6 +475,29 @@ After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use
 it. The server's output goes to `~/.config/relaylm/colibri.log`.
 
+#### Measured speed
+
+After `fit --start` starts a model, RelayLM measures it with three fixed
+prompts (none of your data) and keeps the median. If the model runs at under
+half the slowest predicted speed, or never becomes ready, RelayLM stops it and
+tries the next best backend and policy, up to three starts in all. It reads
+free memory again before each start.
+
+Measure any running OpenAI-compatible server yourself:
+
+```bash
+relaylm bench                                  # the local server
+relaylm bench --url http://host:8000/v1 --tokens 256
+```
+
+Each result goes to `~/.config/relaylm/telemetry.jsonl` (readable only by
+you, never sent anywhere): the hardware, model, backend, policy, context,
+time to first token, tokens per second and whether the start worked. It never
+holds prompts, replies, keys or paths (a local model is logged by its folder
+name). `fit` uses these speeds in place of its
+estimate and marks them `(measured)`. The log keeps one 10 MiB backup;
+`relaylm telemetry clear` deletes both files.
+
 ### Advanced Tuning
 
 You should not normally need these flags. If auto-sizing failed (rare —

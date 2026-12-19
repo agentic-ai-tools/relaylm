@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from relaylm.ami import backends, profiler
+from relaylm.ami import backends, bench, profiler, telemetry
 from relaylm.ami.backends import base, colibri
 from relaylm.ami.backends import vllm as vllm_backend
 from relaylm.ami.planner import Plan
@@ -17,6 +17,7 @@ from relaylm.container.vllm import (
     _tool_args,
     build_llamacpp_args,
 )
+from relaylm.hardware.detector import HardwareProfile
 from relaylm.models.registry import find
 
 from .test_ami_planner import arch, topo
@@ -99,6 +100,26 @@ def test_start_never_replaces_setups_server(podman, monkeypatch):
     assert calls == []
 
 
+# FS-007.6.5
+@pytest.mark.parametrize("reused", [True, False])
+def test_stop_removes_only_a_container_it_created(podman, monkeypatch, reused):
+    spec = find("Qwen/Qwen3-8B-AWQ")
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", spec.weights_gb),))
+    b = backends.get_backend("vllm")
+    launch = b.configure(arch(spec.name, total=spec.params_b), plan)
+    monkeypatch.setattr(vllm_backend, "detect", lambda: HardwareProfile(32.0, 8))
+    monkeypatch.setattr(VLLMManager, "find_existing", lambda self: [])
+    monkeypatch.setattr(
+        VLLMManager, "reconcile", lambda self, *a, **k: ("c1", reused, None)
+    )
+    monkeypatch.setattr(VLLMManager, "wait_until_ready", lambda self, **k: True)
+    removed = []
+    monkeypatch.setattr(VLLMManager, "shutdown", lambda self, cid: removed.append(cid))
+    b.start(launch)
+    b.stop()
+    assert removed == ([] if reused else ["c1"])
+
+
 # FS-006.6.2
 def test_container_adapters_refuse_what_setup_cannot_run(podman, monkeypatch):
     plan = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),), gpu_layers=10)
@@ -167,6 +188,11 @@ def machine(monkeypatch, tmp_path):
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: {})
     small = arch("org/Small-7B", total=7.0)
     monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: small)
+    # FS-007 benchmarks every start: fast enough here, logged to tmp.
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(
+        bench, "run", lambda url, tokens=128: bench.BenchResult("m", 0.1, 1e6)
+    )
     return tmp_path
 
 

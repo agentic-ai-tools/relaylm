@@ -1,0 +1,198 @@
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from relaylm.ami import backends, bench, estimator, profiler, telemetry
+from relaylm.ami.backends import base
+from relaylm.ami.planner import plan_policies
+from relaylm.cli.app import app
+
+from .test_ami_bench import streaming_server
+from .test_ami_planner import arch, topo
+
+runner = CliRunner()
+CTX = 16384
+
+
+class Stub:
+    """A backend that runs `policies`; `fail` makes its start raise."""
+
+    def __init__(self, name, policies, url="http://127.0.0.1:1/v1", fail=False):
+        self.name, self.policies, self.url, self.fail = name, policies, url, fail
+        self.started, self.stopped, self.plan = False, False, None
+
+    def capabilities(self):
+        return base.Capabilities(tuple(self.policies), False, True, 0)
+
+    def can_run(self, arch, plan):
+        return None if plan.policy in self.policies else "no"
+
+    def configure(self, arch, plan):
+        self.plan = plan
+        return base.LaunchSpec([self.name], {}, 1)
+
+    def start(self, launch):
+        if self.fail or not base.answers(self.url):
+            raise RuntimeError(f"{self.name} did not become healthy")
+        self.started = True
+
+    def health(self):
+        return self.started
+
+    def stop(self):
+        self.stopped = True
+
+    def endpoint(self):
+        return self.url
+
+
+@pytest.fixture
+def machine(monkeypatch, tmp_path):
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(
+        profiler, "profile_topology", lambda d, refresh=False: topo(vram=24, ram=64)
+    )
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: {})
+    small = arch("org/Small-7B", total=7.0)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: small)
+    return tmp_path
+
+
+def _use(monkeypatch, *stubs):
+    by_name = {s.name: s for s in stubs}
+    for name in ("vllm", "llamacpp", "colibri"):
+        by_name.setdefault(name, Stub(name, []))
+    monkeypatch.setattr(backends, "get_backend", lambda n: by_name[n])
+
+
+def _fit_start(machine):
+    return runner.invoke(
+        app, ["fit", "org/Small-7B", "--start", "--model-dir", str(machine)]
+    )
+
+
+def _outcomes(machine):
+    lines = (machine / "telemetry.jsonl").read_text().splitlines()
+    return [json.loads(line)["outcome"] for line in lines]
+
+
+def _fixed_estimate(monkeypatch, low):
+    est = estimator.Estimate((low, low * 1.5), 10.0, "modeled")
+    monkeypatch.setattr(estimator, "estimate", lambda *a, **k: est)
+
+
+# FS-007.6.4
+def test_slow_server_is_too_slow(machine, monkeypatch):
+    srv = streaming_server(tokens=32, first_s=0.1, decode_s=1.0)  # ~31 tok/s
+    try:
+        url = f"http://127.0.0.1:{srv.server_port}/v1"
+        _use(monkeypatch, Stub("vllm", ["all-gpu"], url))
+        _fixed_estimate(monkeypatch, 80.0)  # 31 is under 40% of 80
+        result = _fit_start(machine)
+    finally:
+        srv.shutdown()
+    assert result.exit_code == 1, result.output
+    assert _outcomes(machine) == ["too_slow"]
+
+
+# FS-007.6.4
+def test_server_that_never_answers_is_failed_start(machine, monkeypatch):
+    srv = streaming_server(models=False)
+    try:
+        url = f"http://127.0.0.1:{srv.server_port}/v1"
+        _use(monkeypatch, Stub("vllm", ["all-gpu"], url))
+        result = _fit_start(machine)
+    finally:
+        srv.shutdown()
+    assert result.exit_code == 1
+    assert _outcomes(machine) == ["failed_start"]
+    assert "Traceback" not in result.output
+
+
+def _speeds(monkeypatch, by_url):
+    def run(url, tokens=128, timeout=600):
+        return bench.BenchResult("m", 0.2, by_url[url])
+
+    monkeypatch.setattr(bench, "run", run)
+
+
+# FS-007.6.5
+def test_falls_back_to_the_third_plan(machine, monkeypatch):
+    slow = Stub("vllm", ["all-gpu"], "http://slow/v1")
+    # Equal estimates: the tie order (vllm, llamacpp, colibri) sets the attempts.
+    broken = Stub("llamacpp", ["all-gpu"], "http://broken/v1", fail=True)
+    good = Stub("colibri", ["ram-resident"], "http://good/v1")
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, slow, broken, good)
+    _fixed_estimate(monkeypatch, 20.0)
+    _speeds(monkeypatch, {"http://slow/v1": 5.0, "http://good/v1": 25.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert good.started and not good.stopped
+    assert slow.stopped and broken.stopped
+    assert _outcomes(machine) == ["too_slow", "failed_start", "ok"]
+    assert "http://good/v1" in result.output
+
+
+# FS-007.6.5
+def test_all_attempts_fail(machine, monkeypatch):
+    stubs = [
+        Stub("vllm", ["all-gpu"], "http://a/v1"),
+        Stub("llamacpp", ["all-gpu", "ram-resident"], "http://b/v1", fail=True),
+    ]
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, *stubs)
+    _fixed_estimate(monkeypatch, 20.0)
+    _speeds(monkeypatch, {"http://a/v1": 1.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 1
+    assert _outcomes(machine) == ["too_slow", "failed_start", "failed_start"]
+    assert "vllm (all-gpu): too_slow at 1.0 tok/s" in result.output
+    assert "llamacpp (all-gpu): failed_start" in result.output
+    assert "llamacpp (ram-resident): failed_start" in result.output
+
+
+# FS-007.6.6
+def test_start_plans_from_a_fresh_read(machine, monkeypatch):
+    moe = arch("org/MoE-30B", total=30.0, resident=3.0, experts=128, per_token=8)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: moe)
+    reads = iter([topo(vram=0, ram=64), topo(vram=0, ram=12)])
+    monkeypatch.setattr(
+        profiler, "profile_topology", lambda d, refresh=False: next(reads)
+    )
+    every = ["all-gpu", "gpu-layers", "ram-resident", "stream-experts"]
+    stub = Stub("vllm", every)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, stub)
+    _speeds(monkeypatch, {stub.url: 1000.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    fresh = plan_policies(moe, topo(vram=0, ram=12), CTX)
+    assert stub.plan == fresh[stub.plan.policy]
+    assert stub.plan != plan_policies(moe, topo(vram=0, ram=64), CTX)[stub.plan.policy]
+
+
+# FS-007.6.7
+def test_unwritable_log_still_starts(machine, monkeypatch, capsys):
+    blocker = machine / "file"
+    blocker.write_text("")
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", blocker / "sub")
+    stub = Stub("vllm", ["all-gpu"])
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, stub)
+    _speeds(monkeypatch, {stub.url: 1000.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert stub.started
+    assert result.output.count("telemetry not saved") == 1
+
+
+# FS-007.6.7
+def test_telemetry_clear_command(machine):
+    (machine / "telemetry.jsonl").write_text("{}\n")
+    (machine / "telemetry.jsonl.1").write_text("{}\n")
+    result = runner.invoke(app, ["telemetry", "clear"])
+    assert result.exit_code == 0, result.output
+    assert not (machine / "telemetry.jsonl").exists()
+    assert not (machine / "telemetry.jsonl.1").exists()
