@@ -4,7 +4,7 @@ title: "Memory-aware out-of-core inference (AMI)"
 description: "Lets RelayLM work out, from a machine's CPU, GPU, RAM and NVMe, the largest useful model it can run and how fast, then load it with a placement plan on an interchangeable inference engine such as Colibrì."
 tags: [feature-spec]
 x-fs-id: FS-002
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: ""
@@ -109,3 +109,4 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-19: implemented.

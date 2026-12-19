@@ -4,7 +4,7 @@ title: "AMI hardware profiler"
 description: "Measures a machine's memory topology (RAM bandwidth, GPUs, PCIe, NVMe sequential and random reads, free disk) so RelayLM can plan how a model is loaded."
 tags: [feature-spec]
 x-fs-id: FS-003
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
@@ -114,3 +114,4 @@ None.
 - 2026-12-18: FS-003.6.8 replaced by FS-003.6.11: Follows the FS-003.3.9 amendment.
 - 2026-12-18: FS-003.3.11 replaced by FS-003.3.12: Review: cloud cards are named 'Tesla ...', so an NVIDIA prefix test missed them.
 - 2026-12-18: FS-003.6.11 replaced by FS-003.6.12: Follows the FS-003.3.11 amendment.
+- 2026-12-19: implemented.

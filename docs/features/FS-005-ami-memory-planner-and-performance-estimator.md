@@ -4,7 +4,7 @@ title: "AMI memory planner and performance estimator"
 description: "Chooses where each part of a model lives (GPU, RAM, NVMe) under a named placement policy, predicts the decode speed, and reports the largest useful model for a machine with `relaylm fit`."
 tags: [feature-spec]
 x-fs-id: FS-005
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
@@ -97,3 +97,4 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-19: implemented.

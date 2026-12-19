@@ -4,7 +4,7 @@ title: "Router consumes AMI predictions"
 description: "Lets the prompt router decide which complexity tiers stay local from the local model's size and its predicted or measured speed, so a large out-of-core model serves the tiers it is fast enough for."
 tags: [feature-spec]
 x-fs-id: FS-008
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
@@ -105,3 +105,4 @@ None.
 - 2026-12-19: added FS-008.3.8 and FS-008.6.8: User decision 2026-12-19: setup and providers add reuse the logged speed, so a later run does not silently drop the speed-based tiers.
 - 2026-12-19: FS-008.3.8 replaced by FS-008.3.9: Review 2026-12-19: a CPU llama.cpp speed must not decide the tiers of a GPU vLLM server.
 - 2026-12-19: FS-008.6.8 replaced by FS-008.6.9: Follows the FS-008.3.9 amendment.
+- 2026-12-19: implemented.

@@ -4,7 +4,7 @@ title: "Adaptive execution, telemetry and benchmarking"
 description: "Records what each plan actually achieved, benchmarks a running engine, feeds measured speed back into predictions, and falls back to the next plan when a start is too slow or fails."
 tags: [feature-spec]
 x-fs-id: FS-007
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
@@ -89,3 +89,4 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-19: implemented.

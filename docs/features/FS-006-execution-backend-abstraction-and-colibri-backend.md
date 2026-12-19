@@ -4,7 +4,7 @@ title: "Execution backend abstraction and Colibri backend"
 description: "Puts vLLM, llama.cpp, cloud providers and the Colibrì out-of-core engine behind one backend interface that AMI plans for, configures and monitors."
 tags: [feature-spec]
 x-fs-id: FS-006
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
@@ -97,3 +97,4 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-19: implemented.

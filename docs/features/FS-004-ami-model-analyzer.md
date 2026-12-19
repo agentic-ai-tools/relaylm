@@ -4,7 +4,7 @@ title: "AMI model analyzer"
 description: "Reads a model's card and files to report whether it is dense or mixture-of-experts, its total and active parameters, expert counts, shared weights, KV cache cost and quantization."
 tags: [feature-spec]
 x-fs-id: FS-004
-x-fs-status: approved
+x-fs-status: implemented
 x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
@@ -85,3 +85,4 @@ None.
 
 - 2026-12-17: created.
 - 2026-12-17: approved.
+- 2026-12-19: implemented.
