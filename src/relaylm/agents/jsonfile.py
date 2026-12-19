@@ -67,9 +67,7 @@ def wsl_windows_home(bin_name: str, config_dir: str) -> Path | None:
     from relaylm.agents.detector import _wsl2_windows_home  # detector imports us
 
     found = shutil.which(bin_name)
-    if (Path.home() / config_dir).exists() or (
-        found and not found.startswith("/mnt/")
-    ):
+    if (Path.home() / config_dir).exists() or (found and not found.startswith("/mnt/")):
         return None
     win_home = _wsl2_windows_home()
     if win_home is None:

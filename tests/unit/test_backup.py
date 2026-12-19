@@ -88,6 +88,7 @@ class TestListBackups:
         assert len(kept) == KEEP_BACKUPS
         assert newest in kept
 
+
 class TestRestoreBackup:
     def test_returns_none_for_missing(self) -> None:
         assert restore_backup("nonexistent") is None
