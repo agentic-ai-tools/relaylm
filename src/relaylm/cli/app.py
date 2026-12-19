@@ -12,6 +12,8 @@ import typer
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from relaylm.ami.analyzer import ModelArchitecture
+    from relaylm.ami.profiler import MemoryTopology
     from relaylm.cloud.log import CallLog
     from relaylm.container.vllm import ResolvedVLLMArgs
     from relaylm.hardware.detector import HardwareProfile
@@ -1051,9 +1053,16 @@ def fit(
     model_dir: Path | None = typer.Option(
         None, "--model-dir", help="Where models live (default: ami.model_dir)"
     ),
+    start: bool = typer.Option(
+        False, "--start", help="Start the largest useful model on the fastest backend"
+    ),
 ) -> None:
     """The largest useful model this machine can run, and how fast."""
     import json
+
+    if start and as_json:
+        typer.echo("Use --start or --json, not both.", err=True)
+        raise typer.Exit(code=2)
 
     from relaylm.ami import analyzer, catalog, profiler
     from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
@@ -1161,6 +1170,55 @@ def fit(
         f"Context {MIN_CONTEXT_TOKENS} tokens. "
         "Prompt processing speed is not estimated."
     )
+    if start:
+        if not winner:
+            raise typer.Exit(code=1)
+        _start_on_best_backend(winner[0], topo, MIN_CONTEXT_TOKENS)
+
+
+def _start_on_best_backend(
+    arch: "ModelArchitecture", topo: "MemoryTopology", context: int
+) -> None:
+    """Start `arch` on the backend with the best low speed it can reach."""
+    from relaylm.ami import backends
+    from relaylm.ami.backends import colibri
+    from relaylm.ami.backends.base import agent_refusal
+    from relaylm.ami.estimator import estimate
+    from relaylm.ami.planner import plan_policies
+
+    plans = [p for p in plan_policies(arch, topo, context).values() if p]
+    choices, reasons = [], []
+    for name in ("vllm", "llamacpp", "colibri"):  # order breaks ties
+        backend = backends.get_backend(name)
+        best, why = None, set()
+        for plan in plans:
+            if reason := backend.can_run(arch, plan):
+                why.add(reason)
+            elif (est := estimate(plan, arch, topo)) and (
+                best is None or est.decode_tps[0] > best[1].decode_tps[0]
+            ):
+                best = (plan, est)
+        if best:
+            choices.append((backend, *best))
+        else:
+            reasons.append(f"  {name}: {'; '.join(sorted(why)) or 'no plan fits'}")
+    if not choices:
+        typer.echo(f"No backend can run {arch.name}:", err=True)
+        typer.echo("\n".join(reasons), err=True)
+        if any("coli was not found" in r for r in reasons):
+            typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
+        raise typer.Exit(code=1)
+    # max() keeps the first of equal speeds, so the order above breaks ties.
+    backend, plan, est = max(choices, key=lambda c: c[2].decode_tps[0])
+    typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
+    try:
+        backend.start(backend.configure(arch, plan))
+    except (RuntimeError, OSError, ValueError) as exc:
+        typer.echo(f"{backend.name} did not start: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"OpenAI URL: {backend.endpoint()}")
+    if refusal := agent_refusal(backend):
+        typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
 
 
 @app.command()

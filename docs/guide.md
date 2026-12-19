@@ -445,6 +445,36 @@ from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
 under `/mnt/c` in WSL2. Native Windows is not supported yet.
 
+`relaylm fit --start` then starts the largest useful model on whichever
+backend predicts it fastest (vLLM, llama.cpp or Colibrì; on a tie, in that
+order) and prints its OpenAI URL. It does not change the router: `relaylm
+setup` stays in charge of what your agents use, and `--start` refuses to
+replace a model server that runs with another config.
+
+#### Colibrì
+
+[Colibrì](https://github.com/JustVugg/colibri) runs large mixture-of-experts
+models from disk with little RAM. RelayLM follows its `v2.4.0` release and
+runs `coli serve` as a host process on `127.0.0.1:8001`, with the RAM budget
+and context from the plan. RelayLM never installs Colibrì or downloads its
+models. Install it yourself:
+
+```bash
+git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh
+```
+
+RelayLM finds `coli` at `ami.colibri.path`, then on `PATH`, then in
+`~/colibri/c/coli`. Colibrì runs its own model folders (by default in
+`~/colibri-models`), so pass the folder to fit:
+
+```bash
+relaylm fit ~/colibri-models/qwen36-35b --start
+```
+
+After it starts, RelayLM sends one request with a tool to check that the model
+can make tool calls; if it cannot, `fit` warns that coding agents cannot use
+it. The server's output goes to `~/.config/relaylm/colibri.log`.
+
 ### Advanced Tuning
 
 You should not normally need these flags. If auto-sizing failed (rare —

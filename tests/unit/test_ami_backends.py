@@ -1,0 +1,235 @@
+import ast
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from relaylm.ami import backends, profiler
+from relaylm.ami.backends import base, colibri
+from relaylm.ami.backends import vllm as vllm_backend
+from relaylm.ami.planner import Plan
+from relaylm.cli.app import app
+from relaylm.container.vllm import (
+    ManagedContainer,
+    VLLMManager,
+    VLLMOverrides,
+    _tool_args,
+    build_llamacpp_args,
+)
+from relaylm.models.registry import find
+
+from .test_ami_planner import arch, topo
+
+runner = CliRunner()
+CTX = 16384
+
+
+# FS-006.6.1
+def test_registry_lists_four_backends_with_full_interface():
+    assert backends.list_backends() == ["vllm", "llamacpp", "colibri", "cloud"]
+    members = ["capabilities", "can_run", "configure", "start", "health", "stop"]
+    for name in backends.list_backends():
+        b = backends.get_backend(name)
+        assert b.name == name
+        for member in [*members, "endpoint"]:
+            assert callable(getattr(b, member))
+        assert isinstance(b.capabilities(), base.Capabilities)
+
+
+# FS-006.6.1
+def test_unknown_backend_names_the_known_ones():
+    with pytest.raises(ValueError) as err:
+        backends.get_backend("nope")
+    for name in ("vllm", "llamacpp", "colibri", "cloud"):
+        assert name in str(err.value)
+
+
+# FS-006.6.1
+def test_cloud_runs_no_local_plan():
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", 4.0),))
+    assert "cloud" in backends.get_backend("cloud").can_run(arch(), plan)
+
+
+@pytest.fixture
+def podman(monkeypatch):
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: "podman")
+
+
+# FS-006.6.2
+def test_vllm_adapter_matches_setup(podman):
+    spec = find("Qwen/Qwen3-8B-AWQ")
+    model = arch(spec.name, total=spec.params_b)
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", spec.weights_gb),))
+    b = backends.get_backend("vllm")
+    assert b.can_run(model, plan) is None
+    launch = b.configure(model, plan)
+    assert launch.args == _tool_args(spec.name)
+    manager = VLLMManager(runtime="podman", backend="vllm", gpu=True)
+    assert launch.signature == manager._signature([spec], True, VLLMOverrides())
+
+
+# FS-006.6.2
+@pytest.mark.parametrize("policy,gpu", [("all-gpu", True), ("ram-resident", False)])
+def test_llamacpp_adapter_matches_setup(podman, policy, gpu):
+    spec = find("Qwen/Qwen3-8B")
+    model = arch(f"{spec.name} {spec.gguf_quant}", total=spec.params_b)
+    plan = Plan(policy, CTX, (("resident", "gpu" if gpu else "ram", 4.7),))
+    b = backends.get_backend("llamacpp")
+    assert b.can_run(model, plan) is None
+    launch = b.configure(model, plan)
+    overrides = VLLMOverrides(max_model_len=CTX)
+    assert launch.args == build_llamacpp_args([spec], gpu=gpu, overrides=overrides).args
+    manager = VLLMManager(runtime="podman", backend="llamacpp", gpu=gpu)
+    assert launch.signature == manager._signature([spec], gpu, overrides)
+
+
+# FS-006.6.2
+def test_start_never_replaces_setups_server(podman, monkeypatch):
+    spec = find("Qwen/Qwen3-8B-AWQ")
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", spec.weights_gb),))
+    b = backends.get_backend("vllm")
+    launch = b.configure(arch(spec.name, total=spec.params_b), plan)
+    setups = ManagedContainer(id="c1", status="running", signature="other")
+    monkeypatch.setattr(VLLMManager, "find_existing", lambda self: [setups])
+    calls = []
+    monkeypatch.setattr(VLLMManager, "reconcile", lambda *a, **k: calls.append(a))
+    with pytest.raises(RuntimeError, match="stop it first"):
+        b.start(launch)
+    assert calls == []
+
+
+# FS-006.6.2
+def test_container_adapters_refuse_what_setup_cannot_run(podman, monkeypatch):
+    plan = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),), gpu_layers=10)
+    llama = backends.get_backend("llamacpp")
+    assert "gpu-layers" in llama.can_run(arch("Qwen/Qwen3-8B Q4_K_M"), plan)
+    ok = Plan("all-gpu", CTX, (("resident", "gpu", 6.1),))
+    assert "registry" in llama.can_run(arch("org/Unknown"), ok)
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: None)
+    vllm = backends.get_backend("vllm")
+    assert "Podman or Docker" in vllm.can_run(arch("Qwen/Qwen3-8B-AWQ"), ok)
+
+
+# FS-006.6.8
+def test_only_backends_control_engines():
+    src = Path(backends.__file__).parents[1]
+    for name in ("planner.py", "estimator.py", "analyzer.py"):
+        tree = ast.parse((src / name).read_text(encoding="utf-8"))
+        imported = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import | ast.ImportFrom)
+            for alias in node.names
+        } | {
+            node.module
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module
+        }
+        assert "subprocess" not in imported, name
+    # The profiler runs nvidia-smi and waits for it; it never starts an engine.
+    tree = ast.parse((src / "profiler.py").read_text(encoding="utf-8"))
+    calls = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    assert "Popen" not in calls
+
+
+class StubBackend:
+    def __init__(self, name, policies):
+        self.name, self.policies, self.started = name, policies, False
+
+    def capabilities(self):
+        return base.Capabilities(tuple(self.policies), False, True, 0)
+
+    def can_run(self, arch, plan):
+        return None if plan.policy in self.policies else "no"
+
+    def configure(self, arch, plan):
+        return base.LaunchSpec([self.name], {}, 1)
+
+    def start(self, launch):
+        self.started = True
+
+    def health(self):
+        return True
+
+    def stop(self):
+        pass
+
+    def endpoint(self):
+        return f"http://127.0.0.1:1/{self.name}/v1"
+
+
+@pytest.fixture
+def machine(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        profiler, "profile_topology", lambda d, refresh=False: topo(vram=24, ram=64)
+    )
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: {})
+    small = arch("org/Small-7B", total=7.0)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: small)
+    return tmp_path
+
+
+def _stubs(monkeypatch, **policies):
+    stubs = {n: StubBackend(n, p) for n, p in policies.items()}
+    monkeypatch.setattr(backends, "get_backend", lambda n: stubs[n])
+    return stubs
+
+
+# FS-006.6.9
+def test_fit_start_picks_the_fastest_backend(machine, monkeypatch):
+    stubs = _stubs(
+        monkeypatch,
+        vllm=["ram-resident"],
+        llamacpp=["all-gpu"],
+        colibri=["ram-resident"],
+    )
+    result = runner.invoke(
+        app, ["fit", "org/Small-7B", "--start", "--model-dir", str(machine)]
+    )
+    assert result.exit_code == 0, result.output
+    assert stubs["llamacpp"].started and not stubs["vllm"].started
+    assert "http://127.0.0.1:1/llamacpp/v1" in result.output
+
+
+# FS-006.6.9
+def test_fit_start_tie_goes_to_vllm(machine, monkeypatch):
+    every = ["all-gpu", "gpu-layers", "ram-resident", "stream-experts"]
+    stubs = _stubs(monkeypatch, vllm=every, llamacpp=every, colibri=every)
+    result = runner.invoke(
+        app, ["fit", "org/Small-7B", "--start", "--model-dir", str(machine)]
+    )
+    assert result.exit_code == 0, result.output
+    assert stubs["vllm"].started
+    assert not stubs["llamacpp"].started and not stubs["colibri"].started
+
+
+# FS-006.6.7
+def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
+    model_dir = tmp_path / "qwen3 moe"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+    big = arch(str(model_dir), total=700.0, resident=20.0, experts=256, per_token=8)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: big)
+    monkeypatch.setattr(
+        profiler, "profile_topology", lambda d, refresh=False: topo(vram=0, ram=32)
+    )
+    slow_ok = {"ami": {"min_tokens_per_s": 0.01}}
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: slow_ok)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: None)
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: "podman")
+    touched = []
+    for fn in ("run_container", "remove_container"):
+        monkeypatch.setattr(
+            f"relaylm.container.vllm.{fn}", lambda *a, **k: touched.append(fn)
+        )
+    result = runner.invoke(
+        app,
+        ["fit", str(model_dir), "--start", "--model-dir", str(machine)],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 1
+    assert "coli was not found" in result.output
+    assert colibri.INSTALL_COMMAND in result.output
+    assert "Traceback" not in result.output
+    assert touched == []
