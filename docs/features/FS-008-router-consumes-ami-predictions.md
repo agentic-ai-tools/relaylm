@@ -106,3 +106,4 @@ None.
 - 2026-12-19: FS-008.3.8 replaced by FS-008.3.9: Review 2026-12-19: a CPU llama.cpp speed must not decide the tiers of a GPU vLLM server.
 - 2026-12-19: FS-008.6.8 replaced by FS-008.6.9: Follows the FS-008.3.9 amendment.
 - 2026-12-19: implemented.
+- 2026-12-20: FS-007.3.21 narrows the speed FS-008.3.9 passes to events of the backend's current version and at most 90 days old.
