@@ -307,3 +307,25 @@ def _run_idempotent(cmd: list[str]) -> None:
 
 def ensure_network(runtime: str, name: str) -> None:
     _run_idempotent([runtime, "network", "create", name])
+
+
+def network_gateway(runtime: str, name: str) -> str | None:
+    """The first IPv4 gateway of a container network: the host's own address
+    on that bridge (FS-010.3.4). None when there is no such network."""
+    fmt = (
+        "{{range .Subnets}}{{.Gateway}} {{end}}"
+        if os.path.basename(runtime).startswith("podman")
+        else "{{range .IPAM.Config}}{{.Gateway}} {{end}}"
+    )
+    try:
+        result = subprocess.run(
+            [runtime, "network", "inspect", "--format", fmt, name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    return next((g for g in result.stdout.split() if g.count(".") == 3), None)

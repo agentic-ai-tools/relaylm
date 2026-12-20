@@ -13,6 +13,14 @@ from relaylm.hardware.detector import HardwareProfile
 from relaylm.providers.keychain import store_key
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _no_model_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No server answers in these tests; a refused probe costs 2 s on Windows."""
+    monkeypatch.setattr("relaylm.ami.endpoints.served_id", lambda url: None)
+
+
 HW = HardwareProfile(
     ram_gb=32.0,
     cpu_cores=8,
@@ -567,6 +575,8 @@ def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
     overrides = manager.reconcile.call_args.kwargs["overrides"]
     assert overrides.team is True
     assert overrides.tensor_parallel_size == 2
+    fresh = start.call_args.kwargs.pop("fresh")  # FS-010.3.6: setup registers
+    assert (fresh.backend, fresh.router_url) == ("vllm", "http://relaylm-vllm:8000/v1")
     assert start.call_args.kwargs == {
         "host": "0.0.0.0",
         "workers": 8,
@@ -801,7 +811,7 @@ def test_setup_reuses_only_a_matching_logged_speed(
     with _router_inputs_spy() as spy:
         _run([], _manager(), hw=LAPTOP, router=_router(), cloud=True)
     # LAPTOP has no GPU: setup serves its model with llama.cpp on the CPU.
-    _log_speed(**{"model": spy.call_args.args[0], **change})
+    _log_speed(**{"model": spy.call_args.kwargs["local_model"], **change})
     with _router_inputs_spy() as spy:
         result, _ = _run([], _manager(), hw=LAPTOP, router=_router(), cloud=True)
     assert result.exit_code == 0, result.output

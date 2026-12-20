@@ -4,12 +4,14 @@ it never installs Colibrì or downloads models."""
 
 import contextlib
 import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -26,8 +28,11 @@ from relaylm.ami.backends.base import (
     answers,
     probe_tool_calls,
 )
+from relaylm.ami.endpoints import InferenceEndpoint, served_id
 from relaylm.ami.planner import Plan
 from relaylm.config.loader import CONFIG_DIR
+from relaylm.container.runtime import network_gateway
+from relaylm.container.vllm import NETWORK
 
 # The oldest release whose `coli serve` flags this adapter follows (FS-006.3.21).
 MIN_VERSION = (2, 4, 0)
@@ -36,6 +41,7 @@ INSTALL_COMMAND = (
 )
 # Colibrì's own default is 8000, the port of RelayLM's vLLM/llama.cpp server.
 COLIBRI_PORT = 8001
+LOOPBACK = "127.0.0.1"
 POLICIES = ("stream-experts", "ram-resident")
 # config.json model_type values of the text models each tested release runs
 # (its c/family_registry.py); coli picks its engine from this field. A release
@@ -107,12 +113,58 @@ def _budget_args(plan: Plan) -> list[str]:
     return args + (["--gpu", "0", "--vram", f"{gpu:.1f}"] if gpu else ["--gpu", "none"])
 
 
-def colibri_args(plan: Plan, model_dir: Path, port: int) -> list[str]:
+def colibri_args(
+    plan: Plan, model_dir: Path, port: int, host: str = LOOPBACK
+) -> list[str]:
     """`coli serve` arguments for a plan; a list, never a shell string."""
     return [
-        "serve", "--model", str(model_dir), "--host", "127.0.0.1",
+        "serve", "--model", str(model_dir), "--host", host,
         "--port", str(port), *_budget_args(plan),
     ]  # fmt: skip
+
+
+def _bindable(address: str) -> bool:
+    """True when `address` is a private address of this host."""
+    try:
+        if not ipaddress.ip_address(address).is_private:
+            return False
+        with socket.socket() as s:
+            s.bind((address, 0))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def bind_host(config: Mapping[str, Any]) -> tuple[str, str | None]:
+    """Where `coli serve` listens, and why the router cannot reach it, if so.
+
+    A container router reaches the host on the gateway of RelayLM's own
+    container network, never on a LAN address (FS-010.3.4)."""
+    router = config.get("router") or {}
+    runtime = config.get("container_runtime")
+    if router.get("type") != "litellm" or config.get("install") == "native":
+        return LOOPBACK, None
+    gateway = network_gateway(runtime, NETWORK) if runtime else None
+    if gateway and _bindable(gateway):
+        return gateway, None
+    return LOOPBACK, (
+        f"this host cannot listen on the gateway of the {NETWORK} container "
+        f"network ({gateway or 'none found'}); run `relaylm setup` first"
+    )
+
+
+def is_ours(pid: int) -> bool:
+    """Whether `pid` is still a `coli serve`; without /proc (macOS), whether it runs.
+    shortcut: macOS cannot tell a recycled pid; the model id check still runs."""
+    if Path("/proc").is_dir():
+        return _is_coli_serve(pid)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _is_coli_serve(pid: int) -> bool:
@@ -138,8 +190,13 @@ class ColibriBackend:
             from relaylm.config.loader import load_config
 
             config = load_config()
+        self.config = config
         self.coli = find_coli(config)
         self.port = port
+        self.host = LOOPBACK
+        self.unroutable: str | None = None  # why the router cannot reach it
+        self._serving: tuple[str, int, float] | None = None  # model, context, size
+        self._served: InferenceEndpoint | None = None
         named = model_dir or (config.get("ami") or {}).get("model_dir")
         self.roots = artifacts.search_roots(Path(named) if named else None)
         self._tool_calls = False
@@ -273,7 +330,9 @@ class ColibriBackend:
                 raise ValueError(why)
         if why := self._doctor(model, plan):
             raise ValueError(f"Colibrì's doctor refuses {arch.name}: {why}")
-        args = colibri_args(plan, model, self.port)
+        self.host, self.unroutable = bind_host(self.config)
+        self._serving = (arch.name, plan.context, arch.total_params_b)
+        args = colibri_args(plan, model, self.port, self.host)
         return LaunchSpec([str(self.coli), *args], {}, self.port)
 
     def _doctor(self, model: Path, plan: Plan) -> str | None:
@@ -327,6 +386,7 @@ class ColibriBackend:
         while time.monotonic() < deadline and self._proc.poll() is None:
             if self.health():
                 self._tool_calls = probe_tool_calls(self.endpoint())
+                self._register(self._proc.pid)
                 return
             if on_tick is not None:
                 on_tick(self._last_log_line())
@@ -334,6 +394,19 @@ class ColibriBackend:
         last = self._last_log_line()
         self.stop()
         raise RuntimeError(f"coli did not start: {last or 'no output'}")
+
+    def _register(self, pid: int) -> None:
+        if self._serving is None or self.unroutable:
+            return
+        name, context, params_b = self._serving
+        url = self.endpoint()
+        self._served = InferenceEndpoint(
+            self.name, name, served_id(url) or name, url, url,
+            context, params_b, time.time(), pid,
+        )  # fmt: skip
+
+    def served(self) -> InferenceEndpoint | None:
+        return self._served
 
     def _last_log_line(self) -> str:
         try:
@@ -347,6 +420,7 @@ class ColibriBackend:
 
     def stop(self) -> None:
         """Stops the coli serve we started, and nothing else."""
+        self._served = None
         try:
             pid = int(self._pid_file.read_text())
         except (OSError, ValueError):
@@ -383,7 +457,7 @@ class ColibriBackend:
         return not self._alive(pid)
 
     def endpoint(self) -> str:
-        return f"http://127.0.0.1:{self.port}/v1"
+        return f"http://{self.host}:{self.port}/v1"
 
     def version(self, policy: str) -> str | None:
         """From `coli --version` ("colibri <version>") (FS-007.3.20)."""
@@ -416,7 +490,7 @@ class ColibriBackend:
     def turn_profile(self) -> dict[str, Any] | None:
         """Colibrì's per-turn timings (`GET /profile`), or None (FS-007.3.16)."""
         try:
-            doc = _json(f"http://127.0.0.1:{self.port}/profile", timeout=5)
+            doc = _json(f"http://{self.host}:{self.port}/profile", timeout=5)
         except (OSError, ValueError):
             return None
         return doc if isinstance(doc, dict) else None

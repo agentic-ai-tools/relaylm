@@ -29,6 +29,9 @@ class CloudBackend:
     def version(self, policy: str) -> str | None:
         return None
 
+    def served(self) -> None:
+        return None  # a cloud provider is no local endpoint for the router
+
     def endpoint(self) -> str:
         from relaylm.cloud.run import router_target
         from relaylm.config.loader import load_config

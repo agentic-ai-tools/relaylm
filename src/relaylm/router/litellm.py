@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from relaylm import netproxy
+from relaylm.ami.endpoints import InferenceEndpoint
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.container.runtime import (
     container_status,
@@ -57,11 +58,11 @@ DEFAULT_CLOUD_WINDOW = 128_000
 
 def cloud_models(litellm_config: dict[str, Any]) -> list[str]:
     """Names of the cloud providers in a config from build_litellm_config."""
-    ours = {LOCAL_MODEL, _LOCAL_AUTO, AUTO_MODEL}
+    ours = ("hosted_vllm/", "auto_router/")  # local servers and the auto router
     return [
         m["model_name"]
         for m in litellm_config["model_list"]
-        if m["model_name"] not in ours
+        if not m["litellm_params"]["model"].startswith(ours)
     ]
 
 
@@ -119,8 +120,12 @@ def build_litellm_config(
     api_base: str = CONTAINER_API_BASE,
     team: bool = False,
     local_tiers: Sequence[str] = ("SIMPLE", "MEDIUM"),
+    others: Sequence[InferenceEndpoint] = (),
 ) -> dict[str, Any]:
     """LiteLLM proxy config. `providers` holds only those with a usable key.
+
+    `others`: further local servers, each reachable by its model name
+    (FS-010.3.8); the local model above is the primary one.
 
     `local_tiers` stay on the local model; the rest go to the first cloud
     provider (all tiers stay local without one).
@@ -152,6 +157,11 @@ def build_litellm_config(
             params["api_base"] = base_url
         model_list.append({"model_name": name, "litellm_params": params})
         clouds.append(name)
+    for ep in others:
+        taken = {m["model_name"] for m in model_list} | {_LOCAL_AUTO, AUTO_MODEL}
+        if ep.model not in taken:
+            other = {"model": f"hosted_vllm/{ep.model_id}", "api_base": ep.router_url}
+            model_list.append({"model_name": ep.model, "litellm_params": other})
 
     cloud = clouds[0] if clouds else None
     easy = LOCAL_MODEL
@@ -162,6 +172,8 @@ def build_litellm_config(
             easy = _LOCAL_AUTO
             model_list.append({"model_name": _LOCAL_AUTO, **local})
             router_settings["context_window_fallbacks"] = [{_LOCAL_AUTO: clouds}]
+            # A dead local server must not break relaylm-auto (FS-010.3.9).
+            router_settings["fallbacks"] = [{_LOCAL_AUTO: list(clouds)}]
     tiers = {t: cloud if cloud and t not in local_tiers else easy for t in TIERS}
     router_config: dict[str, Any] = {"tiers": tiers}
     lowest_cloud = next((t for t in TIERS if cloud and tiers[t] == cloud), None)
@@ -230,6 +242,8 @@ def router_inputs(
     api_base: str = CONTAINER_API_BASE,
     on_gpu: bool = True,
     predicted_tok_s: float | None = None,
+    params_b: float | None = None,
+    others: Sequence[InferenceEndpoint] = (),
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """(litellm config, container env with API keys) from relaylm's config.
 
@@ -244,7 +258,8 @@ def router_inputs(
         env[f"{name.upper()}_API_KEY"] = key
     order = config.get("fallback", {}).get("order", [])
     keywords = complex_keywords(config)
-    params_b = resolve_specs([local_model])[0].params_b
+    if params_b is None:
+        params_b = resolve_specs([local_model])[0].params_b
     cfg = build_litellm_config(
         local_model,
         usable,
@@ -254,6 +269,7 @@ def router_inputs(
         api_base=api_base,
         team=config.get("mode") == "team",
         local_tiers=resolve_local_tiers(config, params_b, on_gpu, predicted_tok_s),
+        others=others,
     )
     return cfg, env
 

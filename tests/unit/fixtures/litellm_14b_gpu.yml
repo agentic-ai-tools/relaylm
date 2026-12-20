@@ -51,3 +51,6 @@ router_settings:
   - local-auto:
     - anthropic
   enable_pre_call_checks: true
+  fallbacks:
+  - local-auto:
+    - anthropic

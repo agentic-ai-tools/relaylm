@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
     from relaylm.ami.analyzer import ModelArchitecture
     from relaylm.ami.bench import BenchResult
+    from relaylm.ami.endpoints import InferenceEndpoint
     from relaylm.ami.estimator import Estimate
     from relaylm.ami.planner import Plan
     from relaylm.ami.profiler import MemoryTopology
@@ -172,31 +173,94 @@ def _check_routing(config: dict[str, Any]) -> None:
         raise typer.Exit(code=1) from exc
 
 
+def _router_endpoints(
+    config: dict[str, Any], fresh: "InferenceEndpoint | None" = None
+) -> list["InferenceEndpoint"]:
+    """The endpoints the router serves: live records, `fresh` (being registered
+    by this command, so not checked), and setup's model from config.yml when no
+    record holds it (an install from before FS-010.3.7)."""
+    from relaylm.ami import endpoints
+    from relaylm.ami.backends import colibri
+    from relaylm.container.vllm import running_context
+    from relaylm.router.litellm import CONTAINER_API_BASE
+
+    stored = [r for r in endpoints.load() if not fresh or r.host_url != fresh.host_url]
+    kept, dropped = endpoints.live(stored, colibri.is_ours)
+    for r in dropped:
+        typer.echo(f"Dropped {r.model} on {r.backend}: it no longer answers.")
+    if dropped:
+        endpoints.unregister(dropped)
+    if fresh:
+        endpoints.register(fresh)
+        kept.append(fresh)
+    models = config.get("models") or []
+    if models and not any(_is_setups(r) for r in kept):
+        port = (config.get("router") or {}).get("vllm_port", 8000)
+        local = f"http://127.0.0.1:{port}/v1"
+        native = config.get("install") == "native"
+        name = models[0]["name"]
+        rt = config.get("container_runtime", "docker")
+        context = None if native else running_context(rt)
+        kept.append(
+            endpoints.InferenceEndpoint(
+                "setup",
+                name,
+                name,
+                local,
+                local if native else CONTAINER_API_BASE,
+                context,
+                None,
+                0.0,
+            )  # fmt: skip
+        )
+    return kept
+
+
+def _is_setups(ep: "InferenceEndpoint") -> bool:
+    """`relaylm setup`'s server: one container_id-less record of a container backend."""
+    return ep.backend in ("vllm", "llamacpp", "setup") and ep.container_id is None
+
+
+def _router_args(eps: list["InferenceEndpoint"]) -> dict[str, Any]:
+    """`router_inputs` arguments: the latest started is `local` (FS-010.3.8)."""
+    from relaylm.ami import endpoints
+
+    main = endpoints.primary(eps)
+    return {
+        "local_model": main.model_id,
+        "context_tokens": main.context,
+        "api_base": main.router_url,
+        "params_b": main.params_b,
+        "others": [e for e in eps if e is not main],
+    }
+
+
 def _start_router(
     rt: str,
     router_port: int,
-    local_model: str,
     host: str = "127.0.0.1",
     workers: int | None = None,
     team: bool = False,
     on_gpu: bool = True,
     predicted_tok_s: float | None = None,
+    fresh: "InferenceEndpoint | None" = None,
 ) -> tuple[str, dict[str, float]] | None:
-    """Start or refresh the LiteLLM router. Return its URL and the context
-    windows to save under ``router`` (``context``: local model, ``auto_context``:
-    what relaylm-auto can take), or None on failure. A measured
-    `predicted_tok_s` picks the local tiers by speed."""
+    """Start or refresh the LiteLLM router for the live endpoints plus `fresh`.
+    Return its URL and the context windows to save under ``router``
+    (``context``: local model, ``auto_context``: what relaylm-auto can take),
+    or None on failure. A measured `predicted_tok_s` picks the local tiers by
+    speed."""
     from relaylm.config.loader import load_config
-    from relaylm.container.vllm import running_context
     from relaylm.router import litellm
 
     mgr = litellm.LiteLLMManager(rt, port=router_port, host=host, workers=workers)
     # The saved mode is from the last run; this run's flag decides.
     config = {**load_config(), "mode": "team" if team else None}
     try:
-        context = running_context(rt)
+        args = _router_args(_router_endpoints(config, fresh))
+        context = args["context_tokens"]
         litellm_config, env = litellm.router_inputs(
-            local_model, config, context, on_gpu=on_gpu, predicted_tok_s=predicted_tok_s
+            config=config, on_gpu=on_gpu, predicted_tok_s=predicted_tok_s, **args
         )
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
@@ -255,8 +319,13 @@ def _logged_speed(
     return None
 
 
-def _refresh_router(config: dict[str, Any], predicted_tok_s: float | None) -> bool:
-    """Rebuild the running router from `config`; False when it did not start.
+def _refresh_router(
+    config: dict[str, Any],
+    predicted_tok_s: float | None,
+    fresh: "InferenceEndpoint | None" = None,
+) -> bool:
+    """Rebuild the running router from `config` and the live endpoints, plus
+    `fresh`; False when it did not start.
 
     Routing settings are checked before the running router is removed.
     """
@@ -277,12 +346,12 @@ def _refresh_router(config: dict[str, Any], predicted_tok_s: float | None) -> bo
     started = _start_router(
         rt,
         router_port,
-        config["models"][0]["name"],
         host=host,
         workers=workers,
         team=config.get("mode") == "team",
         on_gpu=detect().has_nvidia_gpu,
         predicted_tok_s=predicted_tok_s,
+        fresh=fresh,
     )
     if started is None:
         return False
@@ -323,6 +392,19 @@ def _tuned(resolved: "ResolvedVLLMArgs") -> str:
     return flags
 
 
+def _setup_endpoint(
+    backend: str, spec: "ModelSpec", url: str, router_url: str, context: int | None
+) -> "InferenceEndpoint":
+    """The endpoint of the server `relaylm setup` runs (FS-010.3.6)."""
+    from relaylm.ami.endpoints import InferenceEndpoint, served_id
+
+    model_id = served_id(url) or spec.name
+    return InferenceEndpoint(
+        backend, spec.name, model_id, url, router_url, context, spec.params_b,
+        time.time(),
+    )  # fmt: skip
+
+
 def _install_native(
     specs: "list[ModelSpec]",
     hardware: "HardwareProfile",
@@ -347,11 +429,12 @@ def _install_native(
         overrides=overrides,
     )
     typer.echo(f"Auto-tuned: {_tuned(native_args)}")
+    config = {**load_config(), "mode": "team"}
+    local = f"http://127.0.0.1:{port}/v1"
+    # Registered before the service is up: the router is built first.
+    fresh = _setup_endpoint("vllm", specs[0], local, local, native_args.max_model_len)
     litellm_config, env = router_inputs(
-        specs[0].name,
-        {**load_config(), "mode": "team"},
-        native_args.max_model_len,
-        api_base=f"http://127.0.0.1:{port}/v1",
+        config=config, **_router_args(_router_endpoints(config, fresh))
     )
     # sudo drops HF_TOKEN from the environment: keep the one from last time.
     token = hf_token or native_mod.saved_env("HF_TOKEN")
@@ -916,10 +999,12 @@ def setup(
             LiteLLMManager(rt, port=router_port).remove()
         else:
             typer.echo("Starting prompt router (LiteLLM)...")
+            from relaylm.container.vllm import running_context
+            from relaylm.router.litellm import CONTAINER_API_BASE
+
             started = _start_router(
                 rt,
                 router_port,
-                selected_specs[0].name,
                 host=bind if team else "127.0.0.1",
                 workers=workers,
                 team=team,
@@ -929,6 +1014,13 @@ def setup(
                     backend,
                     use_gpu,
                     image_id(rt, manager.image),  # the engine version it runs
+                ),
+                fresh=_setup_endpoint(
+                    "llamacpp" if llamacpp else "vllm",
+                    selected_specs[0],
+                    manager.endpoint_url,
+                    CONTAINER_API_BASE,
+                    running_context(rt),
                 ),
             )
             if started is None:
@@ -1436,28 +1528,77 @@ def telemetry_clear() -> None:
     typer.echo("Telemetry log deleted.")
 
 
+@app.command()
+def stop(
+    backend: str | None = typer.Argument(
+        None, help="colibri, vllm or llamacpp; all by default"
+    ),
+) -> None:
+    """Stop the servers `relaylm fit --start` started, and route without them."""
+    from relaylm.ami import backends, endpoints
+    from relaylm.config.loader import load_config
+    from relaylm.container.runtime import remove_container, stop_container
+
+    config = load_config()
+    targets = [r for r in endpoints.load() if backend in (None, r.backend)]
+    if not targets:
+        typer.echo("Nothing that relaylm fit --start started is running.")
+        return
+    gone = []
+    for r in targets:
+        if r.backend == "colibri":
+            backends.get_backend("colibri").stop()
+        elif r.container_id:
+            rt = config.get("container_runtime", "docker")
+            stop_container(rt, r.container_id)
+            remove_container(rt, r.container_id)
+        else:
+            typer.echo(f"{r.model} was started by `relaylm setup`; it keeps running.")
+            continue
+        typer.echo(f"Stopped {r.model} on {r.backend}.")
+        gone.append(r)
+    if not gone:
+        return
+    endpoints.unregister(gone)
+    router = config.get("router") or {}
+    if router.get("type") != "litellm":
+        return
+    if config.get("install") == "native":
+        typer.echo(_NATIVE_ADVICE)
+    elif not _refresh_router(config, router.get("local_tok_s")):
+        typer.echo("The router was not updated.", err=True)
+        raise typer.Exit(code=1)
+
+
 _START_ATTEMPTS = 3
 
 
-def _route_by_speed(served: str | None, tok_s: float) -> None:
-    """Refresh the router's tiers when it serves the model just measured."""
+def _route_started(backend: Any, tok_s: float | None) -> None:
+    """Register what `backend` serves and rebuild the router around it, the
+    latest started being its local model (FS-010.3.5)."""
     from relaylm.config.loader import load_config
 
     config = load_config()
-    models = config.get("models") or []
-    if (config.get("router") or {}).get("type") != "litellm" or not models:
+    if (config.get("router") or {}).get("type") != "litellm":
         return
-    routed = models[0]["name"]
-    if served != routed:
-        # shortcut: the router only reaches setup's model; routing to another
-        # engine (Colibrì on the host) needs its own spec.
-        typer.echo(f"The router still serves {routed}; it was not changed.")
-    elif config.get("install") == "native":
-        typer.echo("Apply the speed to the router with `sudo relaylm setup --team "
-                   "--native --yes`.")  # fmt: skip
-    elif not _refresh_router(config, tok_s):
+    served = backend.served()
+    if served is None:
+        why = getattr(backend, "unroutable", None) or "it reports no endpoint"
+        typer.echo(f"The router cannot reach it: {why}.")
+        return
+    if config.get("install") == "native":
+        from relaylm.ami import endpoints
+
+        endpoints.register(served)
+        typer.echo(_NATIVE_ADVICE)
+    elif not _refresh_router(config, tok_s, fresh=served):
         typer.echo("The model runs, but the router was not updated.", err=True)
         raise typer.Exit(code=1)
+
+
+_NATIVE_ADVICE = (
+    "Apply it to the router with `sudo relaylm setup --team --native --yes`."
+)
 
 
 def _engines(model_dir: Path | None) -> list[tuple[Any, Any]]:
@@ -1595,8 +1736,7 @@ def _start_on_best_backend(
             typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
             if refusal := agent_refusal(backend):
                 typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
-            if tps is not None:
-                _route_by_speed(getattr(backend, "served_model", None), tps)
+            _route_started(backend, tps)
             return
         if outcome == "too_slow":
             low = est.decode_tps[0]
