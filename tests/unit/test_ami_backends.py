@@ -356,3 +356,25 @@ def test_llamacpp_finds_its_cached_gguf(podman, monkeypatch, tmp_path):
     cache.mkdir(parents=True)
     (cache / "Qwen_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf").write_text("")
     assert llama.can_run(model, plan) is None
+
+
+# FS-007.6.13
+def test_turn_profile_reads_colibri_profile(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_json(url, body=None, timeout=30):
+        seen.append((url, timeout))
+        return {"seq": 2, "turns": [{"completion_tokens": 4}]}
+
+    monkeypatch.setattr(colibri, "_json", fake_json)
+    b = colibri.ColibriBackend(config={}, port=8123)
+    assert b.turn_profile() == {"seq": 2, "turns": [{"completion_tokens": 4}]}
+    assert seen == [("http://127.0.0.1:8123/profile", 5)]
+
+    def down(url, body=None, timeout=30):
+        raise OSError("refused")
+
+    monkeypatch.setattr(colibri, "_json", down)
+    assert b.turn_profile() is None
+    monkeypatch.setattr(colibri, "_json", lambda *a, **k: ["not", "a", "dict"])
+    assert b.turn_profile() is None

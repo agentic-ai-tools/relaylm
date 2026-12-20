@@ -1240,6 +1240,7 @@ def fit(
                     "policy": plan.policy,
                     "decode_tps": list(est.decode_tps),
                     "basis": est.basis,
+                    "assumed": list(est.assumed),
                     "load_s": est.load_s,
                     "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
                     **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
@@ -1481,6 +1482,25 @@ def _no_backend(name: str, reasons: dict[str, str]) -> None:
         typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
 
 
+def _turn_costs(before: Any, after: Any) -> dict[str, float]:
+    """Disk-wait and compute seconds per token over the turns a benchmark
+    added to a `/profile` (FS-007.3.16); empty when they cannot be read.
+    shortcut: a turn's figures include its prompt; the benchmark's are short."""
+    try:
+        added = int(after["seq"]) - int(before["seq"])
+        turns = after["turns"][-added:] if added > 0 else []
+        tokens = sum(t["completion_tokens"] for t in turns)
+        if not tokens:
+            return {}
+        compute = ("expert_matmul_s", "attention_s", "lm_head_s")
+        return {
+            "io_s_per_token": sum(t["expert_wait_s"] for t in turns) / tokens,
+            "compute_s_per_token": sum(t[k] for t in turns for k in compute) / tokens,
+        }
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
 def _start_on_best_backend(
     arch: "ModelArchitecture",
     model_dir: Path | None,
@@ -1489,7 +1509,7 @@ def _start_on_best_backend(
 ) -> None:
     """Start `arch` on the fastest backend; on a failed or slow start, stop it
     and try the next best plan, up to `_START_ATTEMPTS` in all."""
-    from relaylm.ami import backends, telemetry
+    from relaylm.ami import backends, estimator, telemetry
     from relaylm.ami import bench as ami_bench
     from relaylm.ami.backends.base import agent_refusal
 
@@ -1509,10 +1529,14 @@ def _start_on_best_backend(
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
         outcome, tps, ttft = "failed_start", None, None
         result: ami_bench.BenchResult | None = None
+        costs: dict[str, float] = {}
+        profile = getattr(backend, "turn_profile", None)
         try:
             backend.start(backend.configure(arch, plan))
             typer.echo("Measuring speed...")
+            before = profile() if profile else None
             result = ami_bench.run(backend.endpoint())
+            costs = _turn_costs(before, profile() if profile else None)
             tps, ttft = result.decode_tps, result.ttft_s
             # An estimated speed may stop a start too; the output says so.
             outcome = "too_slow" if tps < est.decode_tps[0] / 2 else "ok"
@@ -1530,6 +1554,12 @@ def _start_on_best_backend(
                 "token_source": result and result.token_source,
                 "completion_tokens": result and result.completion_tokens,
                 "outcome": outcome,
+                # What the model predicted, so runs can calibrate it (FS-007.3.15).
+                "predicted_tps": est.modeled_tps and list(est.modeled_tps),
+                "modeled_io_s": est.io_s,
+                "active_params_b": arch.active_params_b,
+                "estimator_version": estimator.ESTIMATOR_VERSION,
+                **costs,
             }
         )
         speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""

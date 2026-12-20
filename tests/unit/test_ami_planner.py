@@ -1,4 +1,6 @@
 import builtins
+import math
+import random
 import socket
 import subprocess
 from dataclasses import replace
@@ -6,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from relaylm.ami.analyzer import ModelArchitecture
-from relaylm.ami.estimator import Estimate, estimate
+from relaylm.ami.estimator import Calibration, Estimate, estimate
 from relaylm.ami.planner import (
     POLICIES,
     Plan,
@@ -47,7 +49,7 @@ def arch(name="m", total=7.0, resident=None, experts=0, per_token=0, bits=4.0,
 
 
 def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
-         gpu_bw=448.0) -> MemoryTopology:  # fmt: skip
+         gpu_bw=448.0, blocks=None) -> MemoryTopology:  # fmt: skip
     gpus = []
     if vram:
         gpus.append(
@@ -55,6 +57,8 @@ def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
                     Measure(31.5, "nominal"))
         )  # fmt: skip
     seq_m = Measure(seq, "measured") if seq else Measure(None, "unknown")
+    if blocks is None:  # a profiled disk: block reads as fast as sequential
+        blocks = {(b, 8): seq_m for b in (256 << 10, 4 << 20, 16 << 20)} if seq else {}
     return MemoryTopology(
         cpu_model="cpu",
         cpu_cores=8,
@@ -62,7 +66,7 @@ def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
         ram_free_gb=ram,
         ram_bandwidth_gbs=Measure(ram_bw, "measured"),
         gpus=gpus,
-        storage=StorageInfo(kind, seq_m, Measure(1e5, "measured"), disk),
+        storage=StorageInfo(kind, seq_m, Measure(1e5, "measured"), disk, blocks),
     )
 
 
@@ -148,17 +152,148 @@ def test_load_time_skips_the_kv_cache():
     assert estimate(plan, model, t).load_s == pytest.approx(10.0 / 5.0)
 
 
-# FS-005.6.3
-def test_streaming_range_and_no_hit_low_bound():
-    t = topo(vram=0, ram=32, seq=5.0, ram_bw=50.0)
-    model = replace(MOE_700B, num_kv_heads=0)
-    plan = plan_policies(model, t, CTX)["stream-experts"]
-    est = estimate(plan, model, t)
-    low, high = est.decode_tps
-    assert low < high
-    resident_gb = model.weights_gb * 20 / 700
-    expert_read_gb = (model.weights_gb - resident_gb) * 8 / 256  # 10.6 GB
-    assert low == pytest.approx(1 / (resident_gb / 50 + expert_read_gb / 5.0))
+def blocks(gbs=2.0, small=None) -> dict:
+    """8-thread block reads at `gbs`, the 256 KiB one at `small` if given."""
+    sizes = {256 << 10: small or gbs, 4 << 20: gbs, 16 << 20: gbs}
+    return {(b, 8): Measure(v, "measured") for b, v in sizes.items()}
+
+
+STREAM = replace(MOE_700B, num_kv_heads=0)
+
+
+def streaming(model=STREAM, **kw):
+    t = topo(vram=0, **{"ram": 32, "seq": 5.0, "ram_bw": 50.0, **kw})
+    return plan_policies(model, t, CTX)["stream-experts"], t
+
+
+# FS-005.6.14
+def test_streaming_matches_a_hand_computation():
+    plan, t = streaming(blocks=blocks(2.0))
+    low, high = estimate(plan, STREAM, t).decode_tps
+    resident = STREAM.weights_gb * 20 / 700
+    experts = STREAM.weights_gb - resident
+    streamed = experts * 8 / 256
+    s = plan.cache_gb / experts
+    h = max(s, min(0.95, 2 * s))
+    assert 0 < s < 1
+    assert low == pytest.approx(1 / (resident / 50 + streamed * s / 50
+                                     + streamed * (1 - s) / 2.0))  # fmt: skip
+    assert high == pytest.approx(
+        1 / max(resident / 50 + streamed * h / 50, streamed * (1 - h) / 2.0)
+    )
+
+
+# FS-005.6.14
+def test_faster_block_reads_raise_both_bounds():
+    speeds = []
+    for gbs in (1.0, 2.0, 4.0):
+        plan, t = streaming(blocks=blocks(gbs))
+        speeds.append(estimate(plan, STREAM, t).decode_tps)
+    assert speeds[0][0] < speeds[1][0] < speeds[2][0]
+    assert speeds[0][1] < speeds[1][1] < speeds[2][1]
+
+
+# FS-005.6.14
+def test_small_reads_on_a_latency_bound_disk_are_slower_than_sequential():
+    small = arch("small-experts", total=30.0, resident=1.5, experts=512,
+                 per_token=8, layers=48, kv_heads=0)  # fmt: skip
+    assert small.expert_read_bytes(3) < 1 << 20
+    plan, slow = streaming(small, ram=8, blocks=blocks(5.0, small=1.0))
+    _, flat = streaming(small, ram=8, blocks=blocks(5.0))
+    assert (
+        estimate(plan, small, slow).decode_tps[0]
+        < estimate(plan, small, flat).decode_tps[0]
+    )
+
+
+# FS-005.6.14
+def test_a_bigger_cache_raises_both_bounds():
+    plan, t = streaming(blocks=blocks(2.0))
+    experts = plan.tier_gb("nvme")
+    ests = [
+        estimate(replace(plan, cache_gb=experts * f), STREAM, t)
+        for f in (0.0, 0.25, 1.0)
+    ]
+    assert ests[0].decode_tps[0] < ests[1].decode_tps[0] < ests[2].decode_tps[0]
+    assert ests[0].decode_tps[1] < ests[1].decode_tps[1] < ests[2].decode_tps[1]
+    full = ests[2]
+    assert full.io_s == 0 and full.decode_tps[0] == pytest.approx(full.decode_tps[1])
+
+
+# FS-005.6.14
+def test_low_never_exceeds_high():
+    rng = random.Random(7)
+    for _ in range(200):
+        nvme = rng.uniform(0.2, 12)
+        t_kw = {
+            "seq": nvme,
+            "ram_bw": rng.uniform(nvme, 200),
+            "ram": rng.uniform(16, 256),
+        }
+        sizes = {b: rng.uniform(0.1, nvme) for b in (256 << 10, 4 << 20, 16 << 20)}
+        t_kw["blocks"] = {(b, 8): Measure(v, "measured") for b, v in sizes.items()}
+        plan, t = streaming(**t_kw)
+        low, high = estimate(plan, STREAM, t).decode_tps
+        assert low <= high * (1 + 1e-9)
+
+
+# FS-005.6.14
+def test_without_block_figures_half_the_sequential_read_is_assumed():
+    plan, t = streaming(blocks={})
+    _, assumed_t = streaming(blocks=blocks(2.5))
+    est = estimate(plan, STREAM, t)
+    assert "block_read" in est.assumed and "hit_rate_skew" in est.assumed
+    assert est.decode_tps == pytest.approx(estimate(plan, STREAM, assumed_t).decode_tps)
+
+
+def test_dense_plans_assume_nothing():
+    plan = plan_policies(DENSE_7B, topo(), CTX)["all-gpu"]
+    est = estimate(plan, DENSE_7B, topo())
+    assert est.assumed == () and est.io_s == 0
+    assert est.decode_tps[0] == est.decode_tps[1]
+
+
+class Calibrated:
+    def __init__(self, cal):
+        self.cal = cal
+
+    def lookup(self, arch, plan, topology):
+        return None
+
+    def calibration(self, plan, topology):
+        return self.cal
+
+
+# FS-005.6.15
+def test_a_ratio_scales_both_bounds():
+    plan, t = streaming(blocks=blocks(2.0))
+    base = estimate(plan, STREAM, t)
+    est = estimate(plan, STREAM, t, Calibrated(Calibration(ratio=2.0)))
+    assert est.basis == "calibrated"
+    assert est.decode_tps == pytest.approx(tuple(2 * v for v in base.decode_tps))
+    assert est.io_s == base.io_s
+    assert est.modeled_tps == pytest.approx(base.decode_tps)
+
+
+# FS-005.6.15
+def test_measured_disk_and_compute_terms():
+    plan, t = streaming(blocks=blocks(2.0))
+    base = estimate(plan, STREAM, t)
+    cal = Calibration(io_scale=2.0, compute_s_per_b=0.01)
+    est = estimate(plan, STREAM, t, Calibrated(cal))
+    assert est.basis == "calibrated"
+    compute = STREAM.active_params_b * 0.01
+    other_low = 1 / base.decode_tps[0] - base.io_s
+    assert 1 / est.decode_tps[0] == pytest.approx(other_low + 2 * base.io_s + compute)
+    assert est.decode_tps[1] < base.decode_tps[1]
+
+
+# FS-005.6.15
+def test_no_calibration_stays_modeled():
+    plan, t = streaming(blocks=blocks(2.0))
+    est = estimate(plan, STREAM, t, Calibrated(None))
+    assert est.basis == "modeled"
+    assert math.isclose(est.decode_tps[0], estimate(plan, STREAM, t).decode_tps[0])
 
 
 # FS-005.6.3
@@ -183,10 +318,14 @@ def test_history_replaces_the_model():
         def lookup(self, arch, plan, topology):
             return 3.2
 
+        def calibration(self, plan, topology):
+            raise AssertionError("a measured speed needs no calibration")
+
     t = topo()
     plan = plan_policies(DENSE_7B, t, CTX)["all-gpu"]
     measured = estimate(plan, DENSE_7B, t, history=History())
     assert measured.decode_tps == (3.2, 3.2) and measured.basis == "measured"
+    assert measured.modeled_tps == estimate(plan, DENSE_7B, t).decode_tps
     assert estimate(plan, DENSE_7B, t).basis == "modeled"
 
 

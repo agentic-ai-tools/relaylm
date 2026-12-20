@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from relaylm.ami.analyzer import ModelArchitecture
+from relaylm.ami.estimator import ESTIMATOR_VERSION, Calibration
 from relaylm.ami.planner import Plan
 from relaylm.ami.profiler import MemoryTopology
 from relaylm.config.loader import CONFIG_DIR
@@ -26,6 +27,11 @@ MAX_BYTES = 10 * 1024 * 1024
 _FIELDS = (
     "hardware", "model", "backend", "policy", "context",
     "decode_tps", "ttft_s", "outcome", "token_source", "completion_tokens",
+)  # fmt: skip
+# Written only when known: what was predicted, and the backend's own timings.
+_OPTIONAL = (
+    "predicted_tps", "modeled_io_s", "active_params_b", "estimator_version",
+    "io_s_per_token", "compute_s_per_token",
 )  # fmt: skip
 # Speeds from counted tokens; others (and old lines) counted stream events.
 _EXACT = ("server_timings", "usage")
@@ -53,6 +59,7 @@ def record(event: Mapping[str, Any]) -> None:
         # No backend reports peak memory yet.
         "peak_ram_gb": event.get("peak_ram_gb"),
         "peak_vram_gb": event.get("peak_vram_gb"),
+        **{k: event[k] for k in _OPTIONAL if event.get(k) is not None},
     }
     line = (json.dumps(doc) + "\n").encode()
     path = CONFIG_DIR / LOG
@@ -113,11 +120,14 @@ class TelemetryHistory:
         self.backend = backend
         self._events: list[dict[str, Any]] | None = None
 
+    def _ok(self) -> list[dict[str, Any]]:
+        if self._events is None:  # read once: fit looks up every catalog row
+            self._events = [e for e in _events() if e.get("outcome") == "ok"]
+        return self._events
+
     def lookup(
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
     ) -> float | None:
-        if self._events is None:  # read once: fit looks up every catalog row
-            self._events = [e for e in _events() if e.get("outcome") == "ok"]
         want: dict[str, Any] = {
             "hardware": topology.key,
             "model": model_id(arch.name),
@@ -128,9 +138,51 @@ class TelemetryHistory:
             want["backend"] = self.backend
         matches = [
             e
-            for e in self._events
+            for e in self._ok()
             if all(e.get(k) == v for k, v in want.items())
             and isinstance(e.get("decode_tps"), int | float)
         ]
         speeds = [e["decode_tps"] for e in _exact_first(matches)]
         return float(statistics.median(speeds[-5:])) if speeds else None
+
+    def calibration(self, plan: Plan, topology: MemoryTopology) -> Calibration | None:
+        """Corrections from this hardware's last 5 runs of the policy, any model
+        (FS-007.3.15); None without one."""
+        want = {
+            "hardware": topology.key,
+            "policy": plan.policy,
+            "estimator_version": ESTIMATOR_VERSION,
+        }
+        if self.backend is not None:
+            want["backend"] = self.backend
+        runs = _exact_first(
+            [e for e in self._ok() if all(e.get(k) == v for k, v in want.items())]
+        )[-5:]
+
+        def median(num: str, den: str) -> float | None:
+            ratios = [
+                e[num] / e[den]
+                for e in runs
+                if _number(e.get(num)) and _number(e.get(den)) and e[den] > 0
+            ]
+            return float(statistics.median(ratios)) if ratios else None
+
+        io_scale = median("io_s_per_token", "modeled_io_s")
+        compute = median("compute_s_per_token", "active_params_b")
+        if io_scale or compute:
+            return Calibration(io_scale=io_scale, compute_s_per_b=compute)
+        ratios = [
+            e["decode_tps"] / (sum(p) / 2)
+            for e in runs
+            if _number(e.get("decode_tps"))
+            and isinstance(p := e.get("predicted_tps"), list)
+            and len(p) == 2
+            and all(map(_number, p))
+            and sum(p) > 0
+        ]
+        ratio = float(statistics.median(ratios)) if ratios else None
+        return Calibration(ratio=ratio) if ratio else None
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)

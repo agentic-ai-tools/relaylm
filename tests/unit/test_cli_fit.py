@@ -77,6 +77,7 @@ def test_fit_json(machine):
     assert {r["model"] for r in data["models"]} == {"dense-7b", "moe-700b"}
     row = next(r for r in data["models"] if r["model"] == "moe-700b")
     assert row["policy"] == "stream-experts" and row["basis"] == "modeled"
+    assert "hit_rate_skew" in row["assumed"]  # FS-005.6.15
     assert row["nvme_gb"] > 0 and row["decode_tps"][0] > 0
     assert data["context"] == MIN_CONTEXT_TOKENS
 

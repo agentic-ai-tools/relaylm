@@ -457,3 +457,33 @@ def test_index_smaller_than_the_experts_is_not_trusted(tmp_path):
     assert a.resident_params_b > 0
     assert a.total_params_b == pytest.approx(672, rel=0.02)  # counted instead
     assert a.approximate is True
+
+
+# FS-004.6.8
+def test_expert_read_size(tmp_path):
+    moe = analyze(str(model_dir(tmp_path, "mla_moe")))
+    dense = analyze(str(model_dir(tmp_path, "dense")))
+    assert moe.moe_layers == 61 - 3
+    one_expert = 3 * 7168 * 2048 * moe.quant[1] / 8
+    assert moe.expert_read_bytes(1) == pytest.approx(one_expert)
+    assert moe.expert_read_bytes(1) == pytest.approx(3 * moe.expert_read_bytes(3))
+    assert (dense.moe_layers, dense.expert_read_bytes()) == (0, 0)
+
+
+def test_gguf_moe_layers_skip_leading_dense_blocks(tmp_path):
+    h = 64
+    tensors = {"token_embd.weight": [h, 100]}
+    for i in range(3):
+        for part in ("up", "gate", "down"):
+            tensors[f"blk.{i}.ffn_{part}_exps.weight"] = [h, 16, 4]
+    meta = {
+        "deepseek2.block_count": 4,
+        "deepseek2.leading_dense_block_count": 1,
+        "deepseek2.embedding_length": h,
+        "deepseek2.expert_count": 4,
+        "deepseek2.expert_used_count": 2,
+        "tokenizer.ggml.tokens": ["a"],
+    }
+    path = tmp_path / "tiny.gguf"
+    path.write_bytes(gguf_bytes("deepseek2", meta, tensors))
+    assert analyze(str(path)).moe_layers == 3

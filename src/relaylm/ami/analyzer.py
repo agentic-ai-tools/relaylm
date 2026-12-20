@@ -68,6 +68,17 @@ class ModelArchitecture:
     approximate: bool
     # kv_lora_rank + qk_rope_head_dim for multi-head latent attention, else 0.
     kv_latent_dim: int = 0
+    moe_layers: int = 0  # layers holding routed experts
+
+    def expert_read_bytes(self, slices: int = 3) -> float:
+        """Bytes of one routed expert in one layer, over `slices`: one read
+        when an engine reads its gate, up and down matrices apart."""
+        # A MoE built without a layer split counts every layer as MoE.
+        layers = self.moe_layers or self.num_layers
+        if not self.is_moe or not self.num_experts or not layers:
+            return 0.0
+        one = self.expert_params_b * 1e9 / (self.num_experts * layers)
+        return one * self.quant[1] / 8 / slices
 
     def kv_bytes_per_token(self, cache_bits: int = 16) -> int:
         if self.kv_latent_dim:
@@ -377,6 +388,7 @@ def _parse_config(
         weights_gb=weights_gb,
         approximate=approximate,
         kv_latent_dim=latent_dim,
+        moe_layers=moe_layers,
     )
 
 
@@ -478,4 +490,7 @@ def _from_gguf(name: str, header: dict[str, Any], size: int) -> ModelArchitectur
         weights_gb=size / 1e9,
         approximate=split,
         kv_latent_dim=latent + rope if latent else 0,
+        moe_layers=key("block_count") - key("leading_dense_block_count")
+        if is_moe
+        else 0,
     )

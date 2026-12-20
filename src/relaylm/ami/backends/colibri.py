@@ -21,6 +21,7 @@ from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import (
     Capabilities,
     LaunchSpec,
+    _json,
     answers,
     probe_tool_calls,
 )
@@ -304,3 +305,11 @@ class ColibriBackend:
 
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1"
+
+    def turn_profile(self) -> dict[str, Any] | None:
+        """Colibrì's per-turn timings (`GET /profile`), or None (FS-007.3.16)."""
+        try:
+            doc = _json(f"http://127.0.0.1:{self.port}/profile", timeout=5)
+        except (OSError, ValueError):
+            return None
+        return doc if isinstance(doc, dict) else None

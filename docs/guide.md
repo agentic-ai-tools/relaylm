@@ -459,7 +459,13 @@ test file, the speed is read from the model's own file instead, without
 writing anything.
 
 The speeds are estimates from memory and disk bandwidth, shown as ranges and
-labelled `modeled`. Prompt processing speed is not estimated. Models streamed
+labelled `modeled`. Experts streamed from disk are timed with the disk's speed
+at the size the engine reads them in, not its sequential speed; the range runs
+from a pessimistic expert cache with no overlap of disk reads and compute to an
+optimistic one with full overlap. After `fit --start` has measured a model on
+this machine, other models' ranges are corrected from that run and labelled
+`calibrated`. `fit --json` lists under `assumed` what each estimate had to
+guess. Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
 under `/mnt/c` in WSL2. Native Windows is not supported yet.
@@ -551,7 +557,8 @@ the speed is shown as `(estimated from N stream events)`.
 
 Each result goes to `~/.config/relaylm/telemetry.jsonl` (readable only by
 you, never sent anywhere): the hardware, model, backend, policy, context,
-time to first token, tokens per second and whether the start worked. It never
+time to first token, tokens per second, the speed `fit` predicted, Colibrì's
+disk-wait and compute time per token, and whether the start worked. It never
 holds prompts, replies, keys or paths (a local model is logged by its folder
 name). `fit` uses these speeds in place of its
 estimate and marks them `(measured)`. When the model `fit --start` measured is

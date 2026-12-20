@@ -3,19 +3,37 @@
 Pure functions: every input is an argument, nothing is read or started here.
 """
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from relaylm.ami.analyzer import ModelArchitecture
-from relaylm.ami.profiler import MemoryTopology
+from relaylm.ami.profiler import MemoryTopology, StorageInfo
 
 if TYPE_CHECKING:
     from relaylm.ami.planner import Plan
 
-# Share of the active experts found in the RAM cache: none for the low bound,
-# up to half for the high one.
-LOW_HIT_RATE = 0.0
-HIGH_HIT_RATE = 0.5
+# Bump when the model below changes, so old runs stop calibrating it.
+ESTIMATOR_VERSION = 2
+# Routing is skewed, so a cache holding a share s of the experts hits more
+# often than s; until a run measures it, the high bound assumes twice as often.
+SKEW = 2.0
+MAX_HIT_RATE = 0.95
+READ_THREADS = 8  # Colibrì reads experts with 8 threads
+# shortcut: an expert read as 3 slices (gate, up, down), as Colibrì reads a GGUF
+# in link mode; pass the backend's slice count when another layout runs.
+READ_SLICES = 3
+# With no block figure, random block reads are taken as half the sequential.
+UNMEASURED_SHARE = 0.5
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Corrections measured on this hardware (FS-007.3.15)."""
+
+    ratio: float | None = None  # measured / modeled decode speed
+    io_scale: float | None = None  # measured / modeled disk wait
+    compute_s_per_b: float | None = None  # compute seconds per billion params
 
 
 class History(Protocol):
@@ -23,23 +41,29 @@ class History(Protocol):
         self, arch: ModelArchitecture, plan: "Plan", topology: MemoryTopology
     ) -> float | None: ...
 
+    def calibration(
+        self, plan: "Plan", topology: MemoryTopology
+    ) -> Calibration | None: ...
+
 
 @dataclass(frozen=True)
 class Estimate:
     decode_tps: tuple[float, float]  # (low, high) tokens per second
     load_s: float | None
-    basis: str  # "modeled" or "measured"
+    basis: str  # "modeled", "calibrated" or "measured"
+    assumed: tuple[str, ...] = ()  # inputs that fell back to a default
+    io_s: float = 0.0  # modeled disk seconds per token of `low`, uncalibrated
+    # The range before calibration or measurement: what telemetry compares with.
+    modeled_tps: tuple[float, float] | None = None
 
 
 def _bandwidth(topo: MemoryTopology, tier: str) -> float | None:
     if tier == "gpu":
         return topo.gpus[0].mem_bandwidth_gbs.value if topo.gpus else None
-    if tier == "ram":
-        return topo.ram_bandwidth_gbs.value
-    return topo.storage.seq_read_gbs.value
+    return topo.ram_bandwidth_gbs.value
 
 
-def _seconds_per_token(reads: dict[str, float], topo: MemoryTopology) -> float | None:
+def _seconds(reads: dict[str, float], topo: MemoryTopology) -> float | None:
     total = 0.0
     for tier, gb in reads.items():
         if gb <= 0:
@@ -48,7 +72,25 @@ def _seconds_per_token(reads: dict[str, float], topo: MemoryTopology) -> float |
         if not bw:
             return None
         total += gb / bw
-    return total or None
+    return total
+
+
+def block_read_gbs(storage: StorageInfo, read_bytes: float) -> float | None:
+    """The 8-thread block read at `read_bytes`, interpolated in log size
+    between measured sizes and held flat outside them."""
+    points = sorted(
+        (block, m.value)
+        for (block, threads), m in storage.block_read_gbs.items()
+        if threads == READ_THREADS and m.value
+    )
+    if not points:
+        return None
+    if read_bytes <= points[0][0]:
+        return points[0][1]
+    for (b0, g0), (b1, g1) in zip(points, points[1:], strict=False):
+        if read_bytes <= b1:
+            return g0 + (g1 - g0) * math.log(read_bytes / b0) / math.log(b1 / b0)
+    return points[-1][1]
 
 
 def estimate(
@@ -59,8 +101,8 @@ def estimate(
 ) -> Estimate | None:
     """Decode speed range and load time; None when a needed bandwidth is unknown.
 
-    shortcut: decode is modeled as memory-bound, with no compute or overlap
-    term, and fixed cache hit rates; measured runs (FS-007) correct it.
+    Low: uniform routing, no overlap of disk reads with the rest. High: skewed
+    routing, full overlap. Measured runs (FS-007) correct both.
     """
     # The KV cache starts empty, so only weights are read from disk at load.
     loaded = sum(
@@ -70,12 +112,31 @@ def estimate(
     )
     seq = topology.storage.seq_read_gbs.value
     load_s = loaded / seq if seq else None
-    if history is not None and (measured := history.lookup(arch, plan, topology)):
-        return Estimate((measured, measured), load_s, "measured")
+    measured = history.lookup(arch, plan, topology) if history is not None else None
+    # A measured speed needs no calibration; the model is still kept for telemetry.
+    modeled = _model(plan, arch, topology, None if measured else history)
+    if measured:
+        return Estimate(
+            (measured, measured),
+            load_s,
+            "measured",
+            modeled.assumed if modeled else (),
+            modeled.io_s if modeled else 0.0,
+            modeled.modeled_tps if modeled else None,
+        )
+    return replace(modeled, load_s=load_s) if modeled else None
 
+
+def _model(
+    plan: "Plan",
+    arch: ModelArchitecture,
+    topology: MemoryTopology,
+    history: History | None,
+) -> Estimate | None:
+    seq = topology.storage.seq_read_gbs.value
     # Each token reads every resident weight, the KV cache, and its experts.
     expert_share = arch.experts_per_token / arch.num_experts if arch.is_moe else 1.0
-    reads = {"gpu": 0.0, "ram": 0.0, "nvme": 0.0}
+    reads = {"gpu": 0.0, "ram": 0.0}
     streamed = 0.0
     for part, tier, gb in plan.placements:
         read = gb * (expert_share if part == "experts" else 1.0)
@@ -83,18 +144,73 @@ def estimate(
             streamed += read
         else:
             reads[tier] += read
-    expert_gb = sum(
-        gb for p, t, gb in plan.placements if p == "experts" and t == "nvme"
-    )
-    # The cache can only hit as often as the share of experts it holds.
-    best_hit = min(HIGH_HIT_RATE, plan.cache_gb / expert_gb) if expert_gb else 0.0
-    speeds = []
-    for hit in (LOW_HIT_RATE, best_hit):
-        tier_reads = {**reads}
-        tier_reads["ram"] += streamed * hit
-        tier_reads["nvme"] += streamed * (1 - hit)
-        secs = _seconds_per_token(tier_reads, topology)
-        if secs is None:
+    other = _seconds(reads, topology)
+    if other is None:
+        return None
+    assumed: list[str] = []
+    hits = (0.0, 0.0)
+    disk_gbs = 1.0
+    if streamed:
+        expert_gb = sum(
+            gb for p, t, gb in plan.placements if p == "experts" and t == "nvme"
+        )
+        share = min(1.0, plan.cache_gb / expert_gb)
+        hits = (share, max(share, min(MAX_HIT_RATE, SKEW * share)))
+        assumed.append("hit_rate_skew")
+        found = block_read_gbs(topology.storage, arch.expert_read_bytes(READ_SLICES))
+        if found is None:
+            if not seq:
+                return None
+            found = seq * UNMEASURED_SHARE
+            assumed.append("block_read")
+        disk_gbs = found
+    ram_bw = topology.ram_bandwidth_gbs.value
+    if streamed and any(hits) and not ram_bw:
+        return None
+
+    terms = terms_of(other, streamed, hits, disk_gbs, ram_bw)
+    raw = _speeds(terms, 1.0, 0.0)
+    if raw is None:
+        return None
+    io_low = terms[0][1]
+    cal = history.calibration(plan, topology) if history is not None else None
+    basis, speeds = "modeled", raw
+    if cal and (cal.io_scale or cal.compute_s_per_b):
+        compute = arch.active_params_b * (cal.compute_s_per_b or 0.0)
+        calibrated = _speeds(terms, cal.io_scale or 1.0, compute)
+        if calibrated is None:
             return None
-        speeds.append(1 / secs)
-    return Estimate((speeds[0], speeds[1]), load_s, "modeled")
+        basis, speeds = "calibrated", calibrated
+    elif cal and cal.ratio:
+        basis, speeds = "calibrated", (raw[0] * cal.ratio, raw[1] * cal.ratio)
+    return Estimate(speeds, None, basis, tuple(assumed), io_low, raw)
+
+
+Terms = tuple[tuple[float, float], tuple[float, float]]  # (rest, io) low, high
+
+
+def terms_of(
+    other: float,
+    streamed: float,
+    hits: tuple[float, float],
+    disk_gbs: float,
+    ram_bw: float | None,
+) -> Terms:
+    """Seconds a token reading memory and reading disk, at the low and high
+    hit rates; cached experts are read from RAM."""
+
+    def at(hit: float) -> tuple[float, float]:
+        cached = streamed * hit / ram_bw if hit and ram_bw else 0.0
+        return other + cached, streamed * (1 - hit) / disk_gbs
+
+    return at(hits[0]), at(hits[1])
+
+
+def _speeds(
+    terms: Terms, io_scale: float, compute: float
+) -> tuple[float, float] | None:
+    """Low: no overlap of disk reads with the rest. High: full overlap."""
+    (rest_low, io_low), (rest_high, io_high) = terms
+    low_s = rest_low + compute + io_low * io_scale
+    high_s = max(rest_high + compute, io_high * io_scale)
+    return (1 / low_s, 1 / high_s) if low_s and high_s else None

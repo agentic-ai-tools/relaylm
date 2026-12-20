@@ -125,3 +125,65 @@ def test_clear_removes_both_files(log_dir):
     (log_dir / "telemetry.jsonl.1").write_text("{}\n")
     telemetry.clear()
     assert not os.listdir(log_dir)
+
+
+def _run(model="org/A", tps=4.0, predicted=(1.0, 3.0), version=None, **extra):
+    from relaylm.ami.estimator import ESTIMATOR_VERSION
+
+    return (
+        _event(tps)
+        | {
+            "model": model,
+            "predicted_tps": list(predicted),
+            "modeled_io_s": 0.5,
+            "active_params_b": 10.0,
+            "estimator_version": version or ESTIMATOR_VERSION,
+        }
+        | extra
+    )
+
+
+def _cal(hardware="hw", backend="llamacpp"):
+    plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
+    machine = replace(topo(), key=hardware)
+    return telemetry.TelemetryHistory(backend).calibration(plan, machine)
+
+
+# FS-007.6.11
+def test_record_keeps_the_prediction_and_no_text(log_dir):
+    telemetry.record(_run(io_s_per_token=0.2, compute_s_per_token=0.1))
+    line = json.loads((log_dir / "telemetry.jsonl").read_text())
+    assert line["predicted_tps"] == [1.0, 3.0]
+    assert (line["modeled_io_s"], line["active_params_b"]) == (0.5, 10.0)
+    assert (line["io_s_per_token"], line["compute_s_per_token"]) == (0.2, 0.1)
+    assert set(line) - KEYS == {
+        "predicted_tps", "modeled_io_s", "active_params_b", "estimator_version",
+        "io_s_per_token", "compute_s_per_token",
+    }  # fmt: skip
+
+
+# FS-007.6.12
+def test_calibration_ratio_from_another_model(log_dir):
+    telemetry.record(_run(tps=4.0, predicted=(1.0, 3.0)))  # twice the midpoint
+    cal = _cal()
+    assert cal.ratio == pytest.approx(2.0)
+    assert cal.io_scale is None and cal.compute_s_per_b is None
+
+
+# FS-007.6.12
+def test_calibration_from_measured_disk_and_compute(log_dir):
+    telemetry.record(_run(io_s_per_token=1.0, compute_s_per_token=0.2))
+    cal = _cal()
+    assert cal.io_scale == pytest.approx(2.0)  # 1.0 measured / 0.5 modeled
+    assert cal.compute_s_per_b == pytest.approx(0.02)
+    assert cal.ratio is None
+
+
+# FS-007.6.12
+def test_calibration_ignores_other_hardware_and_estimators(log_dir):
+    telemetry.record(_run(version=1))
+    telemetry.record(_run() | {"hardware": "other"})
+    telemetry.record(_run() | {"outcome": "too_slow"})
+    telemetry.record(_event(4.0))  # a line from before predictions were kept
+    assert _cal() is None
+    assert _cal(backend="colibri") is None

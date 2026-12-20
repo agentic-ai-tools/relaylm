@@ -27,6 +27,7 @@ def _moe(
     quant: tuple[str, float],
     weights_gb: float,
     kv_latent_dim: int = 0,
+    dense_layers: int = 0,
 ) -> ModelArchitecture:
     return ModelArchitecture(
         name=name,
@@ -47,6 +48,7 @@ def _moe(
         weights_gb=weights_gb,
         approximate=False,
         kv_latent_dim=kv_latent_dim,
+        moe_layers=layers - dense_layers,
     )
 
 
@@ -60,9 +62,10 @@ OUT_OF_CORE: tuple[ModelArchitecture, ...] = (
     _moe("unsloth/Qwen3-235B-A22B-GGUF Q4_K_M", 235.1, 22.2, 8.0, 128, 8, 0,
          94, 4096, 4, 128, 40960, Q4, 142.5),
     _moe("unsloth/GLM-4.5-GGUF Q4_K_M", 352.8, 33.6, 16.8, 160, 8, 1,
-         92, 5120, 8, 128, 131072, Q4, 213.9),
+         92, 5120, 8, 128, 131072, Q4, 213.9, dense_layers=3),
     _moe("unsloth/DeepSeek-V3-GGUF Q4_K_M", 672.1, 38.7, 18.2, 256, 8, 1,
-         61, 7168, 128, 56, 163840, Q4, 407.5, kv_latent_dim=576),
+         61, 7168, 128, 56, 163840, Q4, 407.5, kv_latent_dim=576,
+         dense_layers=3),
 )  # fmt: skip
 
 
