@@ -81,9 +81,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Set up WSL2 (Ubuntu 22.04)
-        uses: Vampire/setup-wsl@6c400b755bcd0583e60c2e7aa0cdc61794355c9b
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           distribution: Ubuntu-22.04
+          wsl-version: 2
           additional-packages: python3 python3-pip python3-venv git curl ca-certificates
       - name: Install uv and run unit tests inside WSL2
         shell: wsl-bash {0}
