@@ -49,11 +49,11 @@ def arch(name="m", total=7.0, resident=None, experts=0, per_token=0, bits=4.0,
 
 
 def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
-         gpu_bw=448.0, blocks=None) -> MemoryTopology:  # fmt: skip
+         gpu_bw=448.0, blocks=None, gpu_src="nominal") -> MemoryTopology:  # fmt: skip
     gpus = []
     if vram:
         gpus.append(
-            GpuInfo("GPU", vram, vram, 8.6, Measure(gpu_bw, "nominal"), 4, 16,
+            GpuInfo("GPU", vram, vram, 8.6, Measure(gpu_bw, gpu_src), 4, 16,
                     Measure(31.5, "nominal"))
         )  # fmt: skip
     seq_m = Measure(seq, "measured") if seq else Measure(None, "unknown")
@@ -249,8 +249,9 @@ def test_without_block_figures_half_the_sequential_read_is_assumed():
 
 
 def test_dense_plans_assume_nothing():
-    plan = plan_policies(DENSE_7B, topo(), CTX)["all-gpu"]
-    est = estimate(plan, DENSE_7B, topo())
+    t = topo(gpu_src="measured")
+    plan = plan_policies(DENSE_7B, t, CTX)["all-gpu"]
+    est = estimate(plan, DENSE_7B, t)
     assert est.assumed == () and est.io_s == 0
     assert est.decode_tps[0] == est.decode_tps[1]
 
@@ -322,7 +323,7 @@ def test_best_plan_wins_and_ties_go_to_earlier_policy():
     best = plan_best(DENSE_7B, topo(), CTX)
     assert best is not None and best[0].policy == "all-gpu"
     # Same bandwidth everywhere: equal speeds, so the first policy wins.
-    t = topo(gpu_bw=50.0, ram_bw=50.0)
+    t = topo(gpu_bw=50.0, ram_bw=50.0, gpu_src="measured")
     assert plan_best(DENSE_7B, t, CTX)[0].policy == POLICIES[0]
 
 
@@ -411,3 +412,25 @@ def test_a_measured_zero_disk_wait_removes_the_disk_term():
     est = estimate(plan, STREAM, t, Calibrated(Calibration(io_scale=0.0)))
     assert est.basis == "calibrated"
     assert 1 / est.decode_tps[0] == pytest.approx(1 / base.decode_tps[0] - base.io_s)
+
+
+# FS-005.6.17
+def test_a_spec_sheet_gpu_is_read_at_decode_efficiency():
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", 10.0),))
+    model = arch(total=20.0, bits=4.0)  # 10 GB
+    est = estimate(plan, model, topo(gpu_bw=1008.0))
+    assert est.decode_tps == pytest.approx((60.48, 85.68))
+    assert "nominal_gpu_bandwidth" in est.assumed
+    est = estimate(plan, model, topo(gpu_bw=1008.0, gpu_src="measured"))
+    assert est.decode_tps == pytest.approx((100.8, 100.8))
+    assert est.assumed == ()
+    guessed = topo(gpu_bw=250.0, gpu_src="assumed")
+    assert "gpu_bandwidth" in estimate(plan, model, guessed).assumed
+
+
+# FS-005.6.17
+def test_assumed_bits_are_named():
+    plan = Plan("ram-resident", CTX, (("resident", "ram", 3.5),))
+    model = replace(DENSE_7B, bits_source="assumed")
+    assert "quant_bits" in estimate(plan, model, topo()).assumed
+    assert "quant_bits" not in estimate(plan, DENSE_7B, topo()).assumed

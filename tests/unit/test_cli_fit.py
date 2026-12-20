@@ -255,3 +255,14 @@ def test_a_model_no_backend_runs_is_modeled_despite_logged_speeds(
     data = json.loads(_fit(machine, "--json").output)
     row = next(r for r in data["models"] if r["model"] == "dense-7b")
     assert row["basis"] == "modeled"
+
+
+# FS-005.6.18
+def test_fit_names_what_a_range_rests_on(machine, monkeypatch):
+    from dataclasses import replace
+
+    guessed = replace(DENSE_7B, bits_source="assumed")
+    monkeypatch.setattr(catalog, "candidates", lambda: [guessed])
+    out = _fit(machine).output
+    row = next(ln for ln in out.splitlines() if "dense-7b" in ln)
+    assert "(modeled, GPU spec sheet, size estimated)" in row

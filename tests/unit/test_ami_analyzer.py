@@ -146,8 +146,9 @@ def test_quantization_changes_param_count(tmp_path):
     del cfg["quantization_config"], cfg["torch_dtype"]
     (d / "config.json").write_text(json.dumps(cfg))
     b = analyze(str(d))
-    assert b.total_params_b == pytest.approx(2.0, rel=0.01)
-    assert b.quant[1] == 16.0
+    assert b.total_params_b == pytest.approx(8.03, abs=0.02)  # the config count
+    assert b.quant[1] == pytest.approx(4.0, rel=0.01)
+    assert b.bits_source == "derived"
 
 
 # FS-004.6.3
@@ -364,7 +365,6 @@ def test_gguf_moe_file(tmp_path):
             },
             4.0,
         ),
-        ({"quant_method": "compressed-tensors"}, 8.0),
     ],
 )
 def test_other_quantization_methods(tmp_path, qcfg, bits):
@@ -487,3 +487,87 @@ def test_gguf_moe_layers_skip_leading_dense_blocks(tmp_path):
     path = tmp_path / "tiny.gguf"
     path.write_bytes(gguf_bytes("deepseek2", meta, tensors))
     assert analyze(str(path)).moe_layers == 3
+
+
+def _counted_16bit_bytes() -> float:
+    """The dense fixture's config-counted parameters at 16 bits."""
+    return 8.03e9 * 2
+
+
+# FS-004.6.9
+@pytest.mark.parametrize(
+    ("qcfg", "index_bytes", "bits", "source"),
+    [
+        ({"quant_method": "mystery"}, _counted_16bit_bytes() / 4, 4.0, "derived"),
+        ({"quant_method": "mystery"}, None, 16.0, "assumed"),
+        (None, None, 16.0, "assumed"),  # no quantization_config, no dtype
+        ({"quant_method": "compressed-tensors",
+          "config_groups": {"a": {"weights": {"num_bits": 4}},
+                            "b": {"weights": {"num_bits": 4}}}}, None, 4.0, "exact"),
+        ({"quant_method": "compressed-tensors",
+          "config_groups": {"a": {"weights": {"num_bits": 4}},
+                            "b": {"weights": {"num_bits": 8}}}}, None, 8.0, "assumed"),
+        ({"quant_method": "compressed-tensors",
+          "config_groups": {"a": {"weights": {"num_bits": 4}},
+                            "b": {"weights": {"num_bits": 8}}}},
+         _counted_16bit_bytes() * 5 / 16, 5.0, "derived"),
+    ],
+)  # fmt: skip
+def test_unknown_bits_are_derived_or_assumed_never_8(
+    tmp_path, qcfg, index_bytes, bits, source
+):
+    cfg = config("dense", quantization_config=qcfg, torch_dtype=None)
+    d = model_dir(tmp_path, "dense", cfg)
+    index = d / "model.safetensors.index.json"
+    if index_bytes is None:
+        index.unlink()
+    else:
+        index.write_text(json.dumps({"metadata": {"total_size": index_bytes}}))
+    a = analyze(str(d))
+    assert a.quant[1] == pytest.approx(bits, rel=0.01)
+    assert a.bits_source == source
+    assert a.total_params_b == pytest.approx(8.03, abs=0.02)
+    assert a.weights_gb == pytest.approx(8.03 * bits / 8, rel=0.01)
+
+
+# FS-004.6.9
+def test_single_file_size_derives_bits_locally(tmp_path, monkeypatch):
+    cfg = config("dense", quantization_config={"quant_method": "mystery"})
+    d = model_dir(tmp_path, "dense", cfg)
+    (d / "model.safetensors.index.json").unlink()
+    (d / "model.safetensors").write_bytes(b"")
+    size = int(_counted_16bit_bytes() / 4)  # stubbed: a real file would be 4 GB
+    monkeypatch.setattr(analyzer.os.path, "getsize", lambda path: size)
+    a = analyze(str(d))
+    assert a.bits_source == "derived"
+    assert a.quant[1] == pytest.approx(4.0, rel=0.01)
+
+
+# FS-004.6.9
+def test_single_file_size_derives_bits_from_the_hub(hub, monkeypatch):
+    files, calls = hub
+    publish(files, "org/Single", "dense", quantization_config={"quant_method": "x"})
+    del files["org/Single/model.safetensors.index.json"]
+    real = analyzer.urllib.request.urlopen
+    size = int(_counted_16bit_bytes() / 4)
+
+    def ranged(req, timeout=None):
+        if not req.full_url.endswith("/model.safetensors"):
+            return real(req, timeout)
+        calls.append(req.full_url)
+        assert req.get_header("Range") == "bytes=0-0"
+        resp = io.BytesIO(b"\0")
+        resp.headers = {"Content-Range": f"bytes 0-0/{size}"}
+        return resp
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", ranged)
+    a = analyze("org/Single")
+    assert a.bits_source == "derived"
+    assert a.weights_gb == pytest.approx(size / 1e9)
+    assert sum(u.endswith("/model.safetensors") for u in calls) == 1
+
+
+# FS-004.6.9
+def test_gguf_and_declared_bits_sources(tmp_path):
+    awq = config("dense", quantization_config={"quant_method": "awq", "bits": 4})
+    assert analyze(str(model_dir(tmp_path, "dense", awq))).bits_source == "exact"

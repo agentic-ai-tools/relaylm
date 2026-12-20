@@ -58,7 +58,8 @@ _PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 @dataclass(frozen=True)
 class Measure:
     value: float | None
-    source: str  # "measured", "nominal" or "unknown"
+    # "measured", "nominal" (a published figure), "assumed" (a guess) or "unknown"
+    source: str
 
 
 UNKNOWN = Measure(None, "unknown")
@@ -157,11 +158,10 @@ def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
 
 
 def gpu_bandwidth(name: str) -> Measure:
-    value = GPU_BANDWIDTH_GBS.get(name)
+    if value := GPU_BANDWIDTH_GBS.get(name):
+        return Measure(value, "nominal")
     # Every named GPU comes from nvidia-smi; old cards are named "Tesla ...".
-    if value is None and name != "unknown":
-        value = UNLISTED_NVIDIA_GBS
-    return Measure(value, "nominal") if value else UNKNOWN
+    return UNKNOWN if name == "unknown" else Measure(UNLISTED_NVIDIA_GBS, "assumed")
 
 
 def _gpu_links() -> list[tuple[str, int | None, int | None]]:

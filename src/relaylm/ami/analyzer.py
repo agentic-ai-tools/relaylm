@@ -69,6 +69,9 @@ class ModelArchitecture:
     # kv_lora_rank + qk_rope_head_dim for multi-head latent attention, else 0.
     kv_latent_dim: int = 0
     moe_layers: int = 0  # layers holding routed experts
+    # Where quant's bits come from: "exact" (declared), "derived" (bytes over
+    # parameters) or "assumed" (a fallback, FS-004.3.10).
+    bits_source: str = "exact"
 
     def expert_read_bytes(self, slices: int = 3) -> float:
         """Bytes of one routed expert in one layer, over `slices`: one read
@@ -109,6 +112,7 @@ class ModelArchitecture:
             quant=(spec.quant or spec.dtype, spec.weights_gb * 8 / spec.params_b),
             weights_gb=spec.weights_gb,
             approximate=approximate,
+            bits_source="derived",
         )
 
 
@@ -141,6 +145,9 @@ def _local_card(d: Path) -> dict[str, Any] | None:
         card = {"config": json.loads((d / "config.json").read_text())}
         index = d / "model.safetensors.index.json"
         card["index"] = json.loads(index.read_text()) if index.exists() else None
+        single = d / "model.safetensors"
+        if card["index"] is None and single.exists():
+            card["index"] = _sized(os.path.getsize(single))
         return card if _valid(card) else None
     except (OSError, ValueError):
         return None
@@ -199,6 +206,11 @@ def _fetch_card(model: str) -> dict[str, Any] | None:
         card: dict[str, Any] = {"config": json.loads(got[0])}
         index = _get(model, "model.safetensors.index.json", MAX_CARD_BYTES)
         card["index"] = json.loads(index[0]) if index else None
+        if card["index"] is None:
+            # One byte of a single-file checkpoint: its Content-Range holds the size.
+            got = _get(model, "model.safetensors", 1, byte_range=1)
+            total = got[1].rpartition("/")[2] if got else ""
+            card["index"] = _sized(int(total)) if total.isdigit() else None
     except ValueError:
         return None
     return card if _valid(card) else None
@@ -225,6 +237,11 @@ def _fetch_gguf(model: str) -> dict[str, Any] | None:
         total = content_range.rpartition("/")[2]
         return {"gguf": header, "size": int(total) if total.isdigit() else len(body)}
     return None
+
+
+def _sized(total_size: int) -> dict[str, Any]:
+    """The index of a checkpoint with no index: only its size."""
+    return {"metadata": {"total_size": total_size}}
 
 
 def _valid(card: Any) -> bool:
@@ -276,25 +293,30 @@ def _cached_card(model: str, offline: bool) -> dict[str, Any] | None:
 # ---- config.json ----------------------------------------------------------
 
 
-def _quant(cfg: dict[str, Any]) -> tuple[str, float]:
+def _quant(cfg: dict[str, Any]) -> tuple[str, float | None, float]:
+    """(method, declared bits or None, bits to assume when none can be derived)."""
     q = cfg.get("quantization_config") or {}
     method = str(q.get("quant_method", "")).lower()
     if method in ("awq", "gptq"):
-        return method, float(q.get("bits", 4))
+        return method, float(q.get("bits", 4)), 16.0
     if method == "fp8":
-        return "fp8", 8.0
+        return "fp8", 8.0, 16.0
     if method == "bitsandbytes":
-        return method, 4.0 if q.get("load_in_4bit") else 8.0
+        return method, 4.0 if q.get("load_in_4bit") else 8.0, 16.0
     if method == "mxfp4":
-        return method, 4.25  # 4-bit values plus one 8-bit scale per 32
+        return method, 4.25, 16.0  # 4-bit values plus one 8-bit scale per 32
     groups = q.get("config_groups") or {}
     bits = [g.get("weights", {}).get("num_bits") for g in groups.values()]
-    if bits and all(isinstance(b, int) for b in bits):
-        return method, float(min(bits))  # compressed-tensors
+    if bits and all(isinstance(b, int) for b in bits):  # compressed-tensors
+        if len(set(bits)) == 1:
+            return method, float(bits[0]), 16.0
+        return method, None, float(max(bits))  # mixed: never sized smaller
     if method:
-        return method, 8.0  # unknown methods: most ship 8-bit weights
-    dtype = str(cfg.get("torch_dtype") or cfg.get("dtype"))
-    return _DTYPE_NAMES.get(dtype, "fp16"), _DTYPE_BITS.get(dtype, 16.0)
+        return method, None, 16.0  # unrecognized: never taken as 8 bits
+    dtype = str(cfg.get("torch_dtype") or cfg.get("dtype") or "")
+    if dtype in _DTYPE_BITS:
+        return _DTYPE_NAMES[dtype], _DTYPE_BITS[dtype], 16.0
+    return dtype or "unknown", None, 16.0
 
 
 def _from_card(name: str, card: dict[str, Any] | None) -> ModelArchitecture:
@@ -340,7 +362,7 @@ def _parse_config(
     one_expert = 3 * hidden * expert_inter
     expert_params = one_expert * experts * moe_layers
 
-    quant = _quant(cfg)
+    method, declared, fallback = _quant(cfg)
     attn = 2 * hidden * heads * head_dim + 2 * hidden * kv_heads * head_dim
     shared_inter = int(cfg.get("shared_expert_intermediate_size") or 0)
     moe_mlp = expert_params / max(moe_layers, 1) + hidden * experts
@@ -350,6 +372,12 @@ def _parse_config(
     counted = layers * attn + mlp + embed
 
     total_size = ((index or {}).get("metadata") or {}).get("total_size")
+    bits_source = "exact"
+    if declared is None:
+        derived = float(total_size) * 8 / counted if total_size and counted else 0
+        bits_source = "derived" if 1 <= derived <= 32 else "assumed"
+        declared = derived if bits_source == "derived" else fallback
+    quant = (method, declared)
     total = 0.0
     if total_size:
         # shortcut: one bit width for every tensor; AWQ and GPTQ keep embeddings
@@ -389,6 +417,7 @@ def _parse_config(
         approximate=approximate,
         kv_latent_dim=latent_dim,
         moe_layers=moe_layers,
+        bits_source=bits_source,
     )
 
 
@@ -493,4 +522,5 @@ def _from_gguf(name: str, header: dict[str, Any], size: int) -> ModelArchitectur
         moe_layers=key("block_count") - key("leading_dense_block_count")
         if is_moe
         else 0,
+        bits_source="derived",
     )

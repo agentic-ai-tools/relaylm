@@ -465,7 +465,11 @@ from a cold expert cache with no overlap of disk reads and compute (a fresh
 start) to a warm one with full overlap. After `fit --start` has measured a model on
 this machine, other models' ranges are corrected from that run and labelled
 `calibrated`. `fit --json` lists under `assumed` what each estimate had to
-guess. Prompt processing speed is not estimated. Models streamed
+guess, and the label names it: `GPU spec sheet` when the GPU's published
+bandwidth was used (read at 60-85% of it, as decode reaches), `GPU bandwidth
+guessed` for a GPU not in RelayLM's table, and `size estimated` when the model's
+quantization is unknown and no file size gives it, so it is sized at 16 bits.
+Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
 under `/mnt/c` in WSL2. Native Windows is not supported yet.

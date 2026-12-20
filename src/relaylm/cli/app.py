@@ -219,6 +219,20 @@ def _start_router(
     return mgr.endpoint_url, saved
 
 
+_RESTS_ON = {
+    "quant_bits": "size estimated",
+    "gpu_bandwidth": "GPU bandwidth guessed",
+    "nominal_gpu_bandwidth": "GPU spec sheet",
+}
+
+
+def _rests_on(est: "Estimate") -> list[str]:
+    """What a modeled range rests on, for the fit row (FS-005.3.21)."""
+    if est.basis == "measured":
+        return []
+    return [_RESTS_ON[a] for a in est.assumed if a in _RESTS_ON]
+
+
 def _logged_speed(
     model: str, backend: str, gpu: bool, version: str | None = None
 ) -> float | None:
@@ -1284,10 +1298,11 @@ def fit(
             tiers = "  ".join(
                 f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
             )
+            basis = ", ".join([est.basis, *_rests_on(est)])
             typer.echo(
                 f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
                 f"{backend.name:<8}  "
-                f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
+                f"{low:.1f}-{high:.1f} tok/s ({basis})  {load}  {tiers}"
             )
         on_disk, free = space[arch.name]
         if not on_disk and arch.weights_gb > free:

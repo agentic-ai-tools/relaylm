@@ -8,13 +8,13 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from relaylm.ami.analyzer import ModelArchitecture
-from relaylm.ami.profiler import MemoryTopology, StorageInfo
+from relaylm.ami.profiler import Measure, MemoryTopology, StorageInfo
 
 if TYPE_CHECKING:
     from relaylm.ami.planner import Plan
 
 # Bump when the model below changes, so old runs stop calibrating it.
-ESTIMATOR_VERSION = 2
+ESTIMATOR_VERSION = 3
 # The low bound has a cold cache, as when `fit --start` measures a fresh start.
 # Routing is skewed, so a warm cache holding a share s of the experts hits more
 # often than s; until a run measures it, the high bound assumes twice as often.
@@ -26,6 +26,9 @@ READ_THREADS = 8  # Colibrì reads experts with 8 threads
 READ_SLICES = 3
 # With no block figure, random block reads are taken as half the sequential.
 UNMEASURED_SHARE = 0.5
+# A published GPU bandwidth is a peak; decode reads at this share of it,
+# low and high (FS-005.3.20). A measured figure is used as is.
+GPU_EFFICIENCY = (0.6, 0.85)
 
 
 @dataclass(frozen=True)
@@ -58,21 +61,24 @@ class Estimate:
     modeled_tps: tuple[float, float] | None = None
 
 
-def _bandwidth(topo: MemoryTopology, tier: str) -> float | None:
+def _bandwidth(topo: MemoryTopology, tier: str) -> Measure:
     if tier == "gpu":
-        return topo.gpus[0].mem_bandwidth_gbs.value if topo.gpus else None
-    return topo.ram_bandwidth_gbs.value
+        return topo.gpus[0].mem_bandwidth_gbs if topo.gpus else Measure(None, "unknown")
+    return topo.ram_bandwidth_gbs
 
 
-def _seconds(reads: dict[str, float], topo: MemoryTopology) -> float | None:
+def _seconds(
+    reads: dict[str, float], topo: MemoryTopology, efficiency: float
+) -> float | None:
     total = 0.0
     for tier, gb in reads.items():
         if gb <= 0:
             continue
         bw = _bandwidth(topo, tier)
-        if not bw:
+        if not bw.value:
             return None
-        total += gb / bw
+        share = efficiency if tier == "gpu" and bw.source != "measured" else 1.0
+        total += gb / (bw.value * share)
     return total
 
 
@@ -145,10 +151,16 @@ def _model(
             streamed += read
         else:
             reads[tier] += read
-    other = _seconds(reads, topology)
-    if other is None:
+    low_s, high_s = (_seconds(reads, topology, e) for e in GPU_EFFICIENCY)
+    if low_s is None or high_s is None:
         return None
+    other = (low_s, high_s)
     assumed: list[str] = []
+    gpu_tag = {"nominal": "nominal_gpu_bandwidth", "assumed": "gpu_bandwidth"}
+    if reads["gpu"] > 0 and (tag := gpu_tag.get(_bandwidth(topology, "gpu").source)):
+        assumed.append(tag)
+    if arch.bits_source == "assumed":
+        assumed.append("quant_bits")
     hits = (0.0, 0.0)
     disk_gbs = 1.0
     if streamed:
@@ -193,7 +205,7 @@ Terms = tuple[tuple[float, float], tuple[float, float]]  # (rest, io) low, high
 
 
 def terms_of(
-    other: float,
+    other: tuple[float, float],
     streamed: float,
     hits: tuple[float, float],
     disk_gbs: float,
@@ -202,11 +214,11 @@ def terms_of(
     """Seconds a token reading memory and reading disk, at the low and high
     hit rates; cached experts are read from RAM."""
 
-    def at(hit: float) -> tuple[float, float]:
+    def at(rest: float, hit: float) -> tuple[float, float]:
         cached = streamed * hit / ram_bw if hit and ram_bw else 0.0
-        return other + cached, streamed * (1 - hit) / disk_gbs
+        return rest + cached, streamed * (1 - hit) / disk_gbs
 
-    return at(hits[0]), at(hits[1])
+    return at(other[0], hits[0]), at(other[1], hits[1])
 
 
 def _speeds(
