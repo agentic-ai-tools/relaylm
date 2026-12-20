@@ -1,8 +1,9 @@
 """Colibrì (github.com/JustVugg/colibri): out-of-core MoE engine, run as a
-host process. RelayLM finds an installed `coli`; it never installs Colibrì
-or downloads its models."""
+host process. RelayLM finds an installed `coli` and models already on disk;
+it never installs Colibrì or downloads models."""
 
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from relaylm.ami import artifacts
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import (
     Capabilities,
@@ -44,6 +46,7 @@ MODEL_TYPES = frozenset({
     "deepseek_v4", "deepseek_v41", "deepseek_v41_text", "mimo_v2",
 })  # fmt: skip
 _READY_TIMEOUT_S = 600.0
+_IMPORT_TIMEOUT_S = 600.0
 _STOP_WAIT_S = 10.0
 
 
@@ -64,6 +67,20 @@ def _model_type(model_dir: Path) -> str | None:
         return str(config["model_type"]).lower()
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def _download_hint(name: str) -> str:
+    """The `hf download` command for a Hub name, or a plain hint for a path."""
+    repo, _, quant = name.partition(" ")
+    parts = repo.split("/")
+    if len(parts) < 2 or name.startswith(("/", ".", "~")):
+        return "Colibrì's `coli setup`"
+    repo_id, file = "/".join(parts[:2]), "/".join(parts[2:])
+    if file:
+        return f"hf download {repo_id} {file}"
+    if quant:
+        return f'hf download {repo_id} --include "*{quant}*"'
+    return f"hf download {repo_id}"
 
 
 def colibri_args(plan: Plan, model_dir: Path, port: int) -> list[str]:
@@ -93,7 +110,10 @@ class ColibriBackend:
     name = "colibri"
 
     def __init__(
-        self, config: Mapping[str, Any] | None = None, port: int = COLIBRI_PORT
+        self,
+        config: Mapping[str, Any] | None = None,
+        port: int = COLIBRI_PORT,
+        model_dir: Path | None = None,
     ) -> None:
         if config is None:
             from relaylm.config.loader import load_config
@@ -101,6 +121,8 @@ class ColibriBackend:
             config = load_config()
         self.coli = find_coli(config)
         self.port = port
+        named = model_dir or (config.get("ami") or {}).get("model_dir")
+        self.roots = artifacts.search_roots(Path(named) if named else None)
         self._tool_calls = False
         self._proc: subprocess.Popen[bytes] | None = None
 
@@ -120,17 +142,79 @@ class ColibriBackend:
             return "coli was not found (set ami.colibri.path or install Colibrì)"
         if plan.policy not in POLICIES:
             return f"colibri does not run the {plan.policy} policy"
-        if _model_type(Path(arch.name)) not in MODEL_TYPES:
-            return (
-                "Colibrì needs a local model folder it supports "
-                "(`coli import <file.gguf>` or Colibrì's setup)"
+        return self._model(arch.name)[1]
+
+    def _model(self, name: str) -> tuple[Path | None, str | None]:
+        """(the folder, or a GGUF still to import, to run; why not)."""
+        found = artifacts.local_artifact(name, self.roots)
+        if found is None:
+            return None, (
+                f"no copy of {name} on this machine (looked in "
+                f"{', '.join(map(str, self.roots))}); get it with "
+                f"`{_download_hint(name)}`, or pass its folder or GGUF file"
             )
-        return None
+        if found.is_file():
+            if found.suffix != ".gguf":
+                return None, f"Colibrì runs a model folder or a GGUF file, not {found}"
+            imported = next((d for d in self._imports(found) if d.is_dir()), None)
+            if imported is None:
+                return found, None  # configure imports it
+            found = imported
+        model_type = _model_type(found)
+        if model_type is None:
+            return None, f"{found} has no config.json with a model_type"
+        if model_type not in MODEL_TYPES:
+            return None, (
+                f"Colibrì {COLIBRI_VERSION} does not run model type {model_type!r} "
+                f"({name})"
+            )
+        return found, None
+
+    def _imports(self, gguf: Path) -> tuple[Path, Path]:
+        """Where `coli import` puts its folder by default, then where we do."""
+        tag = hashlib.sha256(str(gguf.resolve()).encode()).hexdigest()[:8]
+        return gguf.with_suffix(".colibri"), (
+            CONFIG_DIR / "colibri" / f"{gguf.stem}-{tag}.colibri"
+        )
+
+    def _import(self, gguf: Path) -> Path:
+        """`coli import` the GGUF into our folder; the weights stay in the GGUF."""
+        out = self._imports(gguf)[1]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            done = subprocess.run(
+                [str(self.coli), "import", str(gguf), "--out", str(out)],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=_IMPORT_TIMEOUT_S,
+                check=False,
+            )
+            lines = (done.stdout + done.stderr).strip().splitlines()
+            why = lines[-1] if lines else f"exit code {done.returncode}"
+            ok = done.returncode == 0 and out.is_dir()
+        except subprocess.TimeoutExpired:
+            ok, why = False, f"no result after {_IMPORT_TIMEOUT_S:.0f} s"
+        if not ok:
+            shutil.rmtree(out, ignore_errors=True)  # a partial import is ours
+            raise RuntimeError(f"coli import of {gguf.name} failed: {why}")
+        return out
 
     def configure(self, arch: ModelArchitecture, plan: Plan) -> LaunchSpec:
-        if self.coli is None:
-            raise ValueError(self.can_run(arch, plan))
-        args = colibri_args(plan, Path(arch.name), self.port)
+        if reason := self.can_run(arch, plan):
+            raise ValueError(reason)
+        model, why = self._model(arch.name)
+        if model is None:  # removed since can_run looked
+            raise ValueError(why)
+        if model.is_file():
+            model = self._import(model)
+            # The import names the model type; refuse one Colibrì cannot run.
+            if (model_type := _model_type(model)) not in MODEL_TYPES:
+                raise ValueError(
+                    f"Colibrì {COLIBRI_VERSION} does not run model type "
+                    f"{model_type!r} ({arch.name})"
+                )
+        args = colibri_args(plan, model, self.port)
         return LaunchSpec([str(self.coli), *args], {}, self.port)
 
     def start(

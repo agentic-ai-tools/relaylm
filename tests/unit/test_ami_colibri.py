@@ -97,9 +97,92 @@ def test_can_run_reasons(monkeypatch, tmp_path):
     assert b.can_run(model, STREAM) is None
     layers = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),), gpu_layers=4)
     assert "gpu-layers" in b.can_run(model, layers)
-    assert "local model folder" in b.can_run(arch("org/Hub-Model"), STREAM)
-    other = arch(str(_model_dir(tmp_path / "x", "llama")))
-    assert "local model folder" in b.can_run(other, STREAM)
+
+
+def _backend(monkeypatch, tmp_path, coli=None):
+    monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path / "config")
+    coli = coli or tmp_path / "coli"
+    monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.setattr(colibri.Path, "home", lambda: tmp_path / "home")
+    return colibri.ColibriBackend(config={}, port=_free_port())
+
+
+def _model_arg(launch):
+    return launch.args[launch.args.index("--model") + 1]
+
+
+# FS-006.6.11
+def test_hub_id_runs_from_its_cached_snapshot(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+    snap = tmp_path / "hub" / "models--Qwen--Qwen3-30B-A3B" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
+    model = arch("Qwen/Qwen3-30B-A3B")
+    assert b.can_run(model, STREAM) is None
+    assert _model_arg(b.configure(model, STREAM)) == str(snap)
+
+
+# FS-006.6.12, FS-006.6.15
+def test_unrunnable_models_name_why(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+    missing = b.can_run(arch("org/Hub-Model"), STREAM)
+    assert "org/Hub-Model" in missing and "hf download org/Hub-Model" in missing
+    assert str(tmp_path / "hub") in missing
+    llama = arch(str(_model_dir(tmp_path / "x", "llama")))
+    assert "'llama'" in b.can_run(llama, STREAM)
+    (tmp_path / "w.safetensors").write_text("")
+    assert "w.safetensors" in b.can_run(arch(str(tmp_path / "w.safetensors")), STREAM)
+    with pytest.raises(ValueError, match="llama"):
+        b.configure(llama, STREAM)
+
+
+FAKE_IMPORT = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["IMPORT_LOG"], "a") as f:
+    f.write(" ".join(args) + "\\n")
+if os.environ.get("IMPORT_FAIL"):
+    os.makedirs(args[args.index("--out") + 1])
+    print("unknown GGUF architecture: foo", file=sys.stderr)
+    sys.exit(1)
+out = args[args.index("--out") + 1]
+os.makedirs(out)
+with open(os.path.join(out, "config.json"), "w") as f:
+    json.dump({"model_type": "qwen3_moe"}, f)
+"""
+
+
+# FS-006.6.13
+def test_gguf_is_imported_once(monkeypatch, tmp_path):
+    coli = _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)
+    monkeypatch.setenv("IMPORT_LOG", str(tmp_path / "imports.log"))
+    b = _backend(monkeypatch, tmp_path, coli)
+    gguf = tmp_path / "m-Q4_K_M.gguf"
+    gguf.write_text("")
+    model = arch(str(gguf))
+    assert b.can_run(model, STREAM) is None
+    folder = _model_arg(b.configure(model, STREAM))
+    assert folder.startswith(str(tmp_path / "config" / "colibri"))
+    assert folder.endswith(".colibri")
+    assert _model_arg(b.configure(model, STREAM)) == folder
+    log = (tmp_path / "imports.log").read_text().splitlines()
+    assert log == [f"import {gguf} --out {folder}"]
+
+
+# FS-006.6.14
+def test_failed_import_leaves_nothing(monkeypatch, tmp_path):
+    coli = _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)
+    monkeypatch.setenv("IMPORT_LOG", str(tmp_path / "imports.log"))
+    monkeypatch.setenv("IMPORT_FAIL", "1")
+    b = _backend(monkeypatch, tmp_path, coli)
+    gguf = tmp_path / "m.gguf"
+    gguf.write_text("")
+    with pytest.raises(RuntimeError, match="unknown GGUF architecture"):
+        b.configure(arch(str(gguf)), STREAM)
+    assert list((tmp_path / "config" / "colibri").iterdir()) == []
+    assert not (tmp_path / "config" / "colibri.pid").exists()
 
 
 # FS-006.6.4

@@ -1353,6 +1353,7 @@ def _pick_backend(
     topo: "MemoryTopology",
     context: int,
     tried: set[tuple[str, str]],
+    model_dir: Path | None = None,
 ) -> tuple[tuple[Any, "Plan", "Estimate"] | None, list[str]]:
     """The backend and plan with the best low speed not yet tried, or reasons."""
     from relaylm.ami import backends, telemetry
@@ -1362,7 +1363,7 @@ def _pick_backend(
     plans = [p for p in plan_policies(arch, topo, context).values() if p]
     choices, reasons = [], []
     for name in ("vllm", "llamacpp", "colibri"):  # order breaks ties
-        backend = backends.get_backend(name)
+        backend = backends.get_backend(name, model_dir)
         history = telemetry.TelemetryHistory(name)
         best, why = None, set()
         for plan in plans:
@@ -1398,7 +1399,7 @@ def _start_on_best_backend(
     for _ in range(_START_ATTEMPTS):
         # Read free RAM, VRAM and disk again: other programs may have changed them.
         topo = _ami_topology(model_dir)
-        pick, reasons = _pick_backend(arch, topo, context, tried)
+        pick, reasons = _pick_backend(arch, topo, context, tried, model_dir)
         if pick is None:
             if attempts:
                 break

@@ -198,7 +198,7 @@ def machine(monkeypatch, tmp_path):
 
 def _stubs(monkeypatch, **policies):
     stubs = {n: StubBackend(n, p) for n, p in policies.items()}
-    monkeypatch.setattr(backends, "get_backend", lambda n: stubs[n])
+    monkeypatch.setattr(backends, "get_backend", lambda n, model_dir=None: stubs[n])
     return stubs
 
 

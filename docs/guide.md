@@ -468,23 +468,31 @@ NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
 experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
 then on `PATH`, then in `~/colibri/c/coli`.
 
-Colibrì runs its own model folders, not Hugging Face ids. Get one of two ways:
+Colibrì runs model files already on your disk; RelayLM never downloads them.
+`fit --start` finds them in this order:
 
-- `coli setup` picks a model for your hardware and downloads it to
-  `~/colibri-models`. It also starts serving on port 8000, the port of
-  RelayLM's model server, so stop it with `coli stop --port 8000` before you
-  run `relaylm setup` or `fit --start`.
-- `coli import model.gguf` turns a GGUF you already have into a folder,
-  `model.colibri`, next to the file. The weights stay in the GGUF; pass
-  `--out <folder>` to write the folder elsewhere.
+- A folder or GGUF file you pass, such as `relaylm fit ~/colibri-models/qwen36-35b --start`.
+  `coli setup` downloads a model for your hardware to `~/colibri-models`. It
+  also starts serving on port 8000, the port of RelayLM's model server, so stop
+  it with `coli stop --port 8000` before you run `relaylm setup` or
+  `fit --start`.
+- A Hugging Face id, such as `Qwen/Qwen3-30B-A3B`, or a catalog GGUF entry,
+  found in `ami.model_dir` (or `--model-dir`), `HF_HUB_CACHE`, `HF_HOME/hub`,
+  `~/.cache/huggingface/hub` or `~/.cache/huggingface/llama.cpp`. Download
+  one with `hf download Qwen/Qwen3-30B-A3B`, or
+  `hf download unsloth/Qwen3-235B-A22B-GGUF --include "*Q4_K_M*"` for a GGUF.
+  A download that has not finished is not used.
+
+A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
+`model.colibri` next to the file when you made one, and otherwise runs
+`coli import` itself the first time, into `~/.config/relaylm/colibri/`. The
+weights stay in the GGUF. If the import fails, `fit` shows coli's error and
+tries the next plan.
 
 Colibrì `v2.4.0` runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
-DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the folder's
-`config.json` and says when Colibrì cannot run it. Pass the folder to fit:
-
-```bash
-relaylm fit ~/colibri-models/qwen36-35b --start
-```
+DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the model's
+`config.json` and says when Colibrì cannot run it, or where it looked when it
+found no copy.
 
 After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use

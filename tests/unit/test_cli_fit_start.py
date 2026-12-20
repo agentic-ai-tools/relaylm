@@ -64,7 +64,7 @@ def _use(monkeypatch, *stubs):
     by_name = {s.name: s for s in stubs}
     for name in ("vllm", "llamacpp", "colibri"):
         by_name.setdefault(name, Stub(name, []))
-    monkeypatch.setattr(backends, "get_backend", lambda n: by_name[n])
+    monkeypatch.setattr(backends, "get_backend", lambda n, model_dir=None: by_name[n])
 
 
 def _fit_start(machine):
