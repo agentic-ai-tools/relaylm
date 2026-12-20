@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -50,7 +51,10 @@ def restore_backup(timestamp: str) -> Path | None:
     backup_path = BACKUP_DIR / f"config-{timestamp}.yml"
     if not backup_path.exists():
         return None
+    content = backup_path.read_bytes()  # before create_backup, which may prune it
+    create_backup()  # so restoring the wrong timestamp can be undone
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    content = backup_path.read_bytes()
-    CONFIG_PATH.write_bytes(content)
+    tmp = CONFIG_PATH.with_suffix(".yml.tmp")
+    tmp.write_bytes(content)
+    os.replace(tmp, CONFIG_PATH)
     return CONFIG_PATH

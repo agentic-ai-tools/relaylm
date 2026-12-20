@@ -267,6 +267,27 @@ def test_providers_add_recreates_router_so_new_key_applies() -> None:
     assert tiers["COMPLEX"] == "anthropic"
 
 
+def test_providers_remove_drops_it_from_config_and_router() -> None:
+    save_config(
+        {
+            "container_runtime": "podman",
+            "models": [{"name": "Qwen/Qwen3-8B"}],
+            "router": {"type": "litellm", "port": 4100, "vllm_port": 8000},
+        }
+    )
+    router = _router()
+    router.reconcile.return_value = ("rid", True)
+    with patch("relaylm.router.litellm.LiteLLMManager", return_value=router):
+        runner.invoke(app, ["providers", "add", "openai", "--key", "sk-o", "--yes"])
+        result = runner.invoke(app, ["providers", "remove", "openai"])
+    assert result.exit_code == 0, result.output
+    assert "openai" not in load_config().get("providers", {})
+    assert "openai" not in load_config()["fallback"]["order"]
+    _, env = router.reconcile.call_args.args
+    assert "OPENAI_API_KEY" not in env
+    assert runner.invoke(app, ["providers", "remove", "nope"]).exit_code == 2
+
+
 def test_setup_explains_why_container_exited() -> None:
     manager = _manager()
     manager.wait_until_ready.return_value = False

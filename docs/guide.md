@@ -701,6 +701,15 @@ anthropic: enabled=True, key set
 openai: enabled=True, no key
 ```
 
+### Removing a Provider
+
+```bash
+relaylm providers remove openai
+```
+
+This deletes the provider's key and settings. A running router stops sending
+prompts to it right away.
+
 ### Prompt Routing
 
 `relaylm setup` starts a [LiteLLM](https://docs.litellm.ai/docs/proxy/auto_routing)

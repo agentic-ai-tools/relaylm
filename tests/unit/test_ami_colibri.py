@@ -168,6 +168,15 @@ def test_start_refuses_a_port_held_by_another_server(monkeypatch, tmp_path):
         srv.shutdown()
 
 
+def test_stop_ends_our_own_server_without_proc(fake, tmp_path, monkeypatch):
+    """macOS has no /proc to identify the process: our own child is still ours."""
+    fake.start(fake.configure(arch(str(_model_dir(tmp_path))), STREAM), poll=0.2)
+    monkeypatch.setattr(colibri, "_is_coli_serve", lambda pid: False)
+    fake.stop()
+    assert not fake.health()
+    assert not (tmp_path / "config" / "colibri.pid").exists()
+
+
 # FS-006.6.5
 def test_stop_ignores_a_pid_that_is_not_coli(fake, tmp_path):
     other = subprocess.Popen(["sleep", "30"])

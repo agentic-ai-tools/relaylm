@@ -184,7 +184,7 @@ class ColibriBackend:
             pid = int(self._pid_file.read_text())
         except (OSError, ValueError):
             return
-        if _is_coli_serve(pid) and self.coli is not None:
+        if self._alive(pid) and self.coli is not None:
             # coli's own stop also ends its engine, which a plain kill orphans.
             try:
                 subprocess.run(
@@ -204,13 +204,16 @@ class ColibriBackend:
             self._proc = None
         self._pid_file.unlink(missing_ok=True)
 
+    def _alive(self, pid: int) -> bool:
+        if self._proc is not None and self._proc.pid == pid:
+            return self._proc.poll() is None  # our child: no /proc needed (macOS)
+        return _is_coli_serve(pid)
+
     def _wait_gone(self, pid: int) -> bool:
         deadline = time.monotonic() + _STOP_WAIT_S
-        while _is_coli_serve(pid) and time.monotonic() < deadline:
-            if self._proc is not None and self._proc.poll() is not None:
-                return True
+        while self._alive(pid) and time.monotonic() < deadline:
             time.sleep(0.2)
-        return not _is_coli_serve(pid)
+        return not self._alive(pid)
 
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1"

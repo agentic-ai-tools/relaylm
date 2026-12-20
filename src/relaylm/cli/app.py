@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from relaylm.ami.planner import Plan
     from relaylm.ami.profiler import MemoryTopology
     from relaylm.cloud.log import CallLog
-    from relaylm.container.vllm import ResolvedVLLMArgs
+    from relaylm.container.vllm import ResolvedVLLMArgs, VLLMOverrides
     from relaylm.hardware.detector import HardwareProfile
     from relaylm.models.registry import ModelSpec
     from relaylm.models.selector import Backend
@@ -300,6 +300,63 @@ def _tuned(resolved: "ResolvedVLLMArgs") -> str:
     return flags
 
 
+def _install_native(
+    specs: "list[ModelSpec]",
+    hardware: "HardwareProfile",
+    overrides: "VLLMOverrides",
+    hf_token: str | None,
+    *,
+    port: int,
+    router_port: int,
+    bind: str,
+) -> tuple[str, dict[str, float]]:
+    """Install vLLM and LiteLLM as systemd services (team mode, --native).
+    Return the router URL and the context windows to save under ``router``."""
+    from relaylm import native as native_mod
+    from relaylm.config.loader import load_config
+    from relaylm.container.vllm import build_vllm_args
+    from relaylm.router.litellm import local_host, num_workers, router_inputs
+
+    native_args = build_vllm_args(
+        specs,
+        total_vram_gb=hardware.primary_gpu_vram_gb,
+        free_vram_gb=hardware.primary_gpu_vram_free_gb,
+        overrides=overrides,
+    )
+    typer.echo(f"Auto-tuned: {_tuned(native_args)}")
+    litellm_config, env = router_inputs(
+        specs[0].name,
+        {**load_config(), "mode": "team"},
+        native_args.max_model_len,
+        api_base=f"http://127.0.0.1:{port}/v1",
+    )
+    # sudo drops HF_TOKEN from the environment: keep the one from last time.
+    token = hf_token or native_mod.saved_env("HF_TOKEN")
+    if token:
+        env["HF_TOKEN"] = token
+    typer.echo(
+        "Installing vLLM and LiteLLM as systemd services; the first run "
+        "downloads packages and the model, which can take 15-30 minutes..."
+    )
+    try:
+        native_mod.install(
+            native_args.args,
+            litellm_config,
+            env,
+            bind=bind,
+            router_port=router_port,
+            vllm_port=port,
+            workers=num_workers(hardware.cpu_cores),
+        )
+    except (RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    endpoint = f"http://{local_host(bind)}:{router_port}/v1"
+    return endpoint, {
+        **_windows(endpoint, litellm_config, env, native_args.max_model_len)
+    }
+
+
 providers_app = typer.Typer(help="Manage external AI providers")
 config_app = typer.Typer(help="Manage RelayLM configuration")
 app.add_typer(providers_app, name="providers")
@@ -388,7 +445,6 @@ def setup(
     from relaylm.router.litellm import (
         ROUTERS,
         has_cloud_provider,
-        local_host,
         num_workers,
     )
 
@@ -682,48 +738,17 @@ def setup(
     total_vram_gb = hardware.primary_gpu_vram_gb
     free_vram_gb = hardware.primary_gpu_vram_free_gb
 
+    windows: dict[str, float]
     if native:
-        from relaylm.container.vllm import build_vllm_args
-        from relaylm.router.litellm import router_inputs
-
-        native_args = build_vllm_args(
+        endpoint, windows = _install_native(
             selected_specs,
-            total_vram_gb=total_vram_gb,
-            free_vram_gb=free_vram_gb,
-            overrides=overrides,
+            hardware,
+            overrides,
+            hf_token,
+            port=port,
+            router_port=router_port,
+            bind=bind,
         )
-        typer.echo(f"Auto-tuned: {_tuned(native_args)}")
-        litellm_config, env = router_inputs(
-            primary.name,
-            {**load_config(), "mode": "team"},
-            native_args.max_model_len,
-            api_base=f"http://127.0.0.1:{port}/v1",
-        )
-        # sudo drops HF_TOKEN from the environment: keep the one from last time.
-        token = hf_token or native_mod.saved_env("HF_TOKEN")
-        if token:
-            env["HF_TOKEN"] = token
-        typer.echo(
-            "Installing vLLM and LiteLLM as systemd services; the first run "
-            "downloads packages and the model, which can take 15-30 minutes..."
-        )
-        try:
-            native_mod.install(
-                native_args.args,
-                litellm_config,
-                env,
-                bind=bind,
-                router_port=router_port,
-                vllm_port=port,
-                workers=num_workers(hardware.cpu_cores),
-            )
-        except (RuntimeError, ValueError) as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-        endpoint = f"http://{local_host(bind)}:{router_port}/v1"
-        windows: dict[str, float] = {
-            **_windows(endpoint, litellm_config, env, native_args.max_model_len)
-        }
     else:
         assert manager is not None and rt is not None
 
@@ -999,7 +1024,28 @@ def add(
             err=True,
         )
     _secrets_check()
+    _apply_providers()
 
+
+@providers_app.command("remove")
+def remove_cmd(
+    name: str = typer.Argument(help="Provider name: anthropic or openai"),
+) -> None:
+    """Remove a provider and its key; the router stops sending prompts to it."""
+    from relaylm.providers.manager import SUPPORTED_PROVIDERS, ProviderManager
+
+    if name not in SUPPORTED_PROVIDERS:
+        typer.echo(
+            f"Error: provider must be 'anthropic' or 'openai', got '{name}'", err=True
+        )
+        raise typer.Exit(code=2)
+    ProviderManager().remove_provider(name)
+    typer.echo(f"Provider '{name}' removed.")
+    _apply_providers()
+
+
+def _apply_providers() -> None:
+    """Rebuild the running router so a provider change takes effect."""
     from relaylm.config.loader import load_config
 
     config = load_config()

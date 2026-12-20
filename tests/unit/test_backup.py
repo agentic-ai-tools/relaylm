@@ -129,3 +129,21 @@ class TestRestoreBackup:
         restored = restore_backup("20260515T120000_001")
         assert restored is not None
         assert config_path.read_text() == "version: 1\n"
+
+    def test_backs_up_the_current_config_first(self) -> None:
+        config_path = _write_config("version: 1\n")
+        old = create_backup()
+        assert old is not None
+        config_path.write_text("version: 2\n")
+        restore_backup(old.stem.replace("config-", ""))
+        saved = [p.read_text() for p in backup_mod.BACKUP_DIR.glob("config-*.yml")]
+        assert "version: 2\n" in saved  # a wrong restore can be undone
+
+    def test_restores_the_oldest_backup_when_the_folder_is_full(self) -> None:
+        backup_dir = backup_mod.BACKUP_DIR
+        backup_dir.mkdir(parents=True)
+        for i in range(KEEP_BACKUPS):
+            (backup_dir / f"config-20000101T0000{i:02d}.yml").write_text(f"v: {i}\n")
+        config_path = _write_config("v: now\n")
+        assert restore_backup("20000101T000000") is not None
+        assert config_path.read_text() == "v: 0\n"

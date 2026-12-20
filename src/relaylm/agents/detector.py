@@ -417,7 +417,9 @@ def run_autoconfig(
         agents_config = config.setdefault("agents", {})
         previous = dict(agents_config)
         for change in changes:
-            agents_config[change.path.split(".", 1)[1]] = change.value
+            name = change.path.split(".", 1)[1]
+            # Merge: an agent not configured this run keeps its file and backup.
+            agents_config[name] = {**(agents_config.get(name) or {}), **change.value}
         for r in agent_results:
             if r.status == "manual":
                 continue
