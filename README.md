@@ -95,6 +95,7 @@ router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)
 | `relaylm setup` | Bootstrap the local AI routing environment |
 | `relaylm providers add` | Configure an external AI provider |
 | `relaylm providers list` | List configured providers |
+| `relaylm providers remove` | Remove a provider and its key |
 | `relaylm autoconfig` | Detect coding agents and record them in RelayLM's config |
 | `relaylm autoconfig revert` | Undo what autoconfig wrote, keeping your later edits |
 | `relaylm config show` | Print current configuration |

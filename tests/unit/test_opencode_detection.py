@@ -90,9 +90,7 @@ class TestDetectOpencode:
         assert agent.detected_via == "config"
         assert agent.install_path == str(cfg)
 
-    def test_detects_jsonc_config_in_dot_config_on_windows(
-        self, tmp_path, monkeypatch
-    ):
+    def test_detects_jsonc_config_in_dot_config_on_windows(self, tmp_path, monkeypatch):
         # Where OpenCode actually writes its config on Windows.
         monkeypatch.setattr(detector.sys, "platform", "win32")
         cfg = tmp_path / ".config" / "opencode" / "opencode.jsonc"
@@ -103,9 +101,7 @@ class TestDetectOpencode:
 
     def test_falls_back_to_path(self, tmp_path, monkeypatch):
         monkeypatch.setattr(detector.sys, "platform", "linux")
-        monkeypatch.setattr(
-            detector.shutil, "which", lambda name: "/usr/bin/opencode"
-        )
+        monkeypatch.setattr(detector.shutil, "which", lambda name: "/usr/bin/opencode")
         agent = _detect_opencode()
         assert agent.detected
         assert agent.detected_via == "path"

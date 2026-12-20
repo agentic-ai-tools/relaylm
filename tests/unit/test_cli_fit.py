@@ -1,0 +1,240 @@
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from relaylm.ami import analyzer, artifacts, backends, catalog, profiler
+from relaylm.cli.app import app
+from relaylm.models.selector import MIN_CONTEXT_TOKENS
+
+from .test_ami_backends import StubBackend
+from .test_ami_planner import DENSE_7B, MOE_700B, arch, topo
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def machine(monkeypatch, tmp_path):
+    """A stubbed machine and catalog; records the model dir it was asked for."""
+    seen = {}
+
+    def profile(model_dir, refresh=False):
+        seen["model_dir"] = Path(model_dir)
+        return seen.get("topo", topo())
+
+    monkeypatch.setattr(profiler, "profile_topology", profile)
+    monkeypatch.setattr(catalog, "candidates", lambda: [DENSE_7B, MOE_700B])
+    monkeypatch.setattr(
+        "relaylm.config.loader.load_config", lambda: seen.get("config", {})
+    )
+    # Backends that run the GPU and streaming plans; a test may replace them.
+    seen["backends"] = {"vllm": ["all-gpu"], "colibri": ["stream-experts"]}
+
+    def get_backend(name, model_dir=None):
+        return StubBackend(name, seen["backends"].get(name, []))
+
+    monkeypatch.setattr(backends, "get_backend", get_backend)
+    seen["dir"] = tmp_path
+    return seen
+
+
+def _fit(machine, *args):
+    return runner.invoke(app, ["fit", *args, "--model-dir", str(machine["dir"])])
+
+
+# FS-005.6.8
+# FS-002.6.1
+def test_fit_prints_rows_and_largest(machine):
+    # Streaming 10 GB of experts a token from a 5 GB/s disk is ~0.4 tok/s.
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "dense-7b" in out and "all-gpu" in out
+    assert "moe-700b" in out and "stream-experts" in out
+    assert "Largest useful model: moe-700b on colibri, stream-experts," in out
+    assert "tok/s" in out
+    assert "Prompt processing speed is not estimated" in out
+
+
+# FS-005.6.8
+def test_fit_with_nothing_useful(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": 10000}}
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert result.exit_code == 0
+    assert "No model is useful on this machine (minimum 10000 tok/s)" in result.output
+
+
+# FS-005.6.8
+def test_fit_json(machine):
+    # Streaming 10 GB of experts a token from a 5 GB/s disk is ~0.4 tok/s.
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    result = runner.invoke(app, ["fit", "--json", "--model-dir", str(machine["dir"])])
+    assert result.exit_code == 0
+    data = json.loads(result.output)
+    assert data["largest_useful"] == "moe-700b"
+    assert {r["model"] for r in data["models"]} == {"dense-7b", "moe-700b"}
+    row = next(r for r in data["models"] if r["model"] == "moe-700b")
+    assert row["policy"] == "stream-experts" and row["basis"] == "modeled"
+    assert row["nvme_gb"] > 0 and row["decode_tps"][0] > 0
+    assert data["context"] == MIN_CONTEXT_TOKENS
+
+
+# FS-005.6.8
+def test_fit_named_models_and_failures(machine, monkeypatch):
+    def fake_analyze(name, offline=False):
+        if name == "org/Gone":
+            raise analyzer.AnalyzerError("'org/Gone' was not found on Hugging Face")
+        return arch(name, total=7.0)
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+    result = runner.invoke(
+        app, ["fit", "org/Small-7B", "org/Gone", "--model-dir", str(machine["dir"])]
+    )
+    assert result.exit_code == 0, result.output
+    assert "org/Small-7B" in result.output
+    assert "org/Gone" in result.output and "not found" in result.output
+    assert "dense-7b" not in result.output  # the catalog is not used
+
+
+# FS-005.6.8
+def test_fit_lists_does_not_fit_and_not_enough_data(machine):
+    machine["topo"] = topo(vram=0, ram=8, seq=None)
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert "moe-700b" in result.output and "does not fit" in result.output
+    machine["topo"] = topo(vram=0, ram=64, ram_bw=0)
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert "not enough data" in result.output
+
+
+# FS-005.6.8
+def test_model_dir_default_and_config(machine, monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    runner.invoke(app, ["fit"])
+    assert machine["model_dir"] == tmp_path / ".cache" / "huggingface"
+    (tmp_path / "models").mkdir()
+    machine["config"] = {"ami": {"model_dir": str(tmp_path / "models")}}
+    runner.invoke(app, ["fit"])
+    assert machine["model_dir"] == tmp_path / "models"
+
+
+# FS-005.6.8
+def test_missing_model_dir_is_not_created(machine, tmp_path):
+    typo = tmp_path / "modles"
+    result = runner.invoke(app, ["fit", "--model-dir", str(typo)])
+    assert result.exit_code == 1
+    assert "No folder at" in result.output and not typo.exists()
+
+
+# FS-005.6.8
+def test_bad_min_tokens_setting(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": "fast"}}
+    result = runner.invoke(app, ["fit", "--model-dir", str(machine["dir"])])
+    assert result.exit_code != 0
+    assert "ami.min_tokens_per_s" in result.output
+
+
+# FS-005.6.9
+def test_catalog_works_offline(monkeypatch):
+    def no_network(*a, **k):
+        raise AssertionError("network used")
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", no_network)
+    models = catalog.candidates()
+    assert any(m.is_moe and m.total_params_b > 600 for m in models)
+    assert any(m.name == "Qwen/Qwen3-14B-AWQ" for m in models)
+    # Registry models with a GGUF build are judged at the size setup runs.
+    q8b = next(m for m in models if m.name.startswith("Qwen/Qwen3-8B "))
+    assert q8b.name == "Qwen/Qwen3-8B Q4_K_M" and q8b.weights_gb == 4.68
+    for m in models:
+        assert m.expert_params_b + m.resident_params_b == pytest.approx(
+            m.total_params_b, abs=0.2
+        )
+        assert 0 < m.active_params_b <= m.total_params_b
+
+
+# FS-006.6.16
+def test_hardware_fit_without_a_backend(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    machine["backends"] = {}
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    assert "fits, but no backend can run it" in result.output
+    assert "      colibri: no" in result.output
+    assert "No model is useful on this machine" in result.output
+    assert "Largest model this hardware fits: moe-700b, stream-experts" in result.output
+    data = json.loads(_fit(machine, "--json").output)
+    assert data["largest_useful"] is None and data["largest_fit"] == "moe-700b"
+    row = next(r for r in data["models"] if r["model"] == "moe-700b")
+    assert row["backend"] is None and row["useful"] is False
+    assert row["backend_problems"]["colibri"] == "no"
+
+
+# FS-006.6.17
+def test_each_row_takes_the_plan_a_backend_runs(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    # all-gpu is the dense model's fastest plan, but only ram-resident runs.
+    machine["backends"] = {"vllm": ["ram-resident"], "colibri": ["stream-experts"]}
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    dense = next(ln for ln in result.output.splitlines() if "dense-7b" in ln)
+    assert "ram-resident" in dense and "vllm" in dense and "all-gpu" not in dense
+    moe = next(ln for ln in result.output.splitlines() if "moe-700b" in ln)
+    assert "stream-experts" in moe and "colibri" in moe
+    data = json.loads(_fit(machine, "--json").output)
+    assert {r["model"]: r["backend"] for r in data["models"]} == {
+        "dense-7b": "vllm",
+        "moe-700b": "colibri",
+    }
+    assert data["largest_useful"] == data["largest_fit"] == "moe-700b"
+
+
+def _on_disk(monkeypatch, where):
+    """Model files found at `where[name]`; a path under 'other' is another disk."""
+    monkeypatch.setattr(artifacts, "local_artifact", lambda n, roots: where.get(n))
+    monkeypatch.setattr(profiler, "device", lambda p: 2 if "other" in str(p) else 1)
+
+
+# FS-005.6.12
+def test_a_model_is_planned_on_the_disk_it_is_on(machine, monkeypatch):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    other = machine["dir"] / "other"
+    _on_disk(monkeypatch, {"dense-7b": other / "dense", "moe-700b": other / "moe"})
+    for d in ("dense", "moe"):
+        (other / d).mkdir(parents=True)
+    profiled = []
+
+    def profile(model_dir, refresh=False):
+        profiled.append(Path(model_dir))
+        return topo(kind="windows-mount" if "other" in str(model_dir) else "nvme")
+
+    monkeypatch.setattr(profiler, "profile_topology", profile)
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    moe = next(ln for ln in result.output.splitlines() if "moe-700b" in ln)
+    assert "does not fit" in moe  # no streaming from a Windows drive
+    assert len([d for d in profiled if "other" in str(d)]) == 1  # one probe a disk
+
+
+# FS-005.6.13
+def test_download_space_is_judged_per_model(machine, monkeypatch):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    machine["topo"] = topo(disk=50.0)
+    need = MOE_700B.weights_gb
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    assert f"not on disk: download needs {need:.0f} GB, 50 GB free in" in result.output
+    data = json.loads(_fit(machine, "--json").output)
+    rows = {r["model"]: r for r in data["models"]}
+    assert rows["moe-700b"]["on_disk"] is False
+    assert rows["moe-700b"]["download_gb"] == need
+    # Each model is judged alone: the 7B does not use up the space.
+    assert rows["moe-700b"]["free_gb"] == rows["dense-7b"]["free_gb"] == 50.0
+    assert data["largest_fit"] == "moe-700b"  # still fits the hardware
+    _on_disk(monkeypatch, {"moe-700b": machine["dir"] / "moe"})
+    (machine["dir"] / "moe").mkdir()
+    result = _fit(machine)
+    assert "not on disk" not in result.output
+    rows = {r["model"]: r for r in json.loads(_fit(machine, "--json").output)["models"]}
+    assert rows["moe-700b"]["on_disk"] is True and "download_gb" not in rows["moe-700b"]

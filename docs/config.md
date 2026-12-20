@@ -63,6 +63,9 @@ providers:
 | `pre_autoconfig` | object | no | The `agents` section as the first `relaylm autoconfig` found it; `autoconfig revert` restores it and removes this key |
 | `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
 | `routing.local_tiers` | list of strings | no | Complexity tiers (`SIMPLE`, `MEDIUM`, `COMPLEX`, `REASONING`) the local model serves when a cloud provider is set up. Unset picks them from the local model's size and device; `[]` sends every tier to the cloud. See [Local Tiers](#local-tiers) |
+| `ami.model_dir` | string | no | Folder `relaylm fit` measures the disk of, and the first place `fit --start` looks for a Colibrì model's files before the Hugging Face caches. Default `~/.cache/huggingface`, where the model servers download models. A folder you set must already exist |
+| `ami.min_tokens_per_s` | number | no | Slowest predicted decode speed `relaylm fit` still counts as useful. Default `2.0` |
+| `ami.colibri.path` | string | no | Path of Colibrì's `coli` for `relaylm fit --start`. Default: `coli` on `PATH`, then `~/colibri/c/coli` |
 
 ### Routing Keywords
 
@@ -101,6 +104,21 @@ tiers stay on the local model from what the model can handle:
 | GPU, 30B parameters or more | SIMPLE, MEDIUM, COMPLEX |
 | GPU, 14B to under 30B | SIMPLE, MEDIUM |
 | CPU only, or GPU under 14B | SIMPLE |
+
+Once `relaylm fit --start` has measured the local model on this machine with
+the same backend and device setup uses, the measured speed decides instead:
+
+| Tier | Local when the model has | and decodes at least |
+|------|--------------------------|----------------------|
+| SIMPLE | any size | 2 tok/s |
+| MEDIUM | 14B parameters or more | 5 tok/s |
+| COMPLEX | 30B parameters or more | 5 tok/s |
+
+Under 2 tok/s every tier goes to the cloud. Setup then prints the speed
+first, for example `Local model: 6.0 tok/s (measured)`, and saves it as
+`router.local_tok_s` so `relaylm providers add` keeps the same split. A speed
+measured on the CPU never decides for a model setup runs on the GPU, and
+`relaylm bench` results are never used.
 
 The other tiers go to the first cloud provider in `fallback.order`. Without
 a cloud provider every tier stays local. Setup prints the split, for

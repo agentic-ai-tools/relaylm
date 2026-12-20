@@ -380,8 +380,7 @@ def run_autoconfig(
 
     if not detected and not claude_code:
         summary = (
-            "No supported coding agents detected.\n\n"
-            "RelayLM currently supports:\n"
+            "No supported coding agents detected.\n\nRelayLM currently supports:\n"
         )
         for a in agents:
             url = _AGENT_HELP_URLS.get(a.name, "")
@@ -418,7 +417,9 @@ def run_autoconfig(
         agents_config = config.setdefault("agents", {})
         previous = dict(agents_config)
         for change in changes:
-            agents_config[change.path.split(".", 1)[1]] = change.value
+            name = change.path.split(".", 1)[1]
+            # Merge: an agent not configured this run keeps its file and backup.
+            agents_config[name] = {**(agents_config.get(name) or {}), **change.value}
         for r in agent_results:
             if r.status == "manual":
                 continue
@@ -438,17 +439,13 @@ def run_autoconfig(
         + (f" \u2014  {a.install_path}" if a.install_path else "")
         for a in detected
     )
-    change_lines = "\n".join(
-        f"  + {c.path} = {c.value}" for c in changes
-    )
+    change_lines = "\n".join(f"  + {c.path} = {c.value}" for c in changes)
     if would_write:
         change_lines += "\n" + "\n".join(
             f"  ~ {f} (route through relaylm)" for f in would_write
         )
     if agent_results:
-        change_lines += "\n\nAgent config files:\n" + _agent_config_lines(
-            agent_results
-        )
+        change_lines += "\n\nAgent config files:\n" + _agent_config_lines(agent_results)
 
     if dry_run:
         header = "Dry run \u2014 no changes applied."
@@ -461,7 +458,8 @@ def run_autoconfig(
     else:
         header = "Autoconfig complete."
         backup_line = (
-            f"\nBackup saved: {backup_path}" if backup_path
+            f"\nBackup saved: {backup_path}"
+            if backup_path
             else "\nNo backup needed (new config created)."
         )
         changes_label = "Changes made to relaylm config:"

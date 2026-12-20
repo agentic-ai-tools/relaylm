@@ -1,0 +1,163 @@
+"""vLLM and llama.cpp, through the container code `relaylm setup` uses.
+
+Same arguments and signature as setup, so a running container is reused."""
+
+import functools
+import os
+import shutil
+from pathlib import Path
+
+from relaylm.ami import artifacts
+from relaylm.ami.analyzer import ModelArchitecture
+from relaylm.ami.backends.base import Capabilities, LaunchSpec, answers
+from relaylm.ami.planner import Plan
+from relaylm.container.runtime import detect_runtime
+from relaylm.container.vllm import (
+    _LLAMACPP_ENV,
+    _MAX_MODEL_LEN_CAP,
+    LOCAL_PORT,
+    VLLMManager,
+    VLLMOverrides,
+    _tool_args,
+    build_llamacpp_args,
+)
+from relaylm.hardware.detector import detect
+from relaylm.models.registry import REGISTRY, ModelSpec
+
+_READY_TIMEOUT_S = 900.0
+
+
+@functools.cache
+def _runtime() -> str | None:
+    # `podman info` can take its 10 s timeout: once per process, for both backends.
+    return detect_runtime()
+
+
+class ContainerBackend:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.llamacpp = name == "llamacpp"
+        self._manager: VLLMManager | None = None
+        self._start: tuple[ModelSpec, bool, VLLMOverrides] | None = None
+        self._created: str | None = None
+        # The registry model it serves: the router's model when it matches.
+        self.served_model: str | None = None
+
+    @property
+    def runtime(self) -> str | None:
+        return _runtime()
+
+    def capabilities(self) -> Capabilities:
+        if self.llamacpp:
+            return Capabilities(("all-gpu", "ram-resident"), False, True, 32768)
+        return Capabilities(("all-gpu",), False, True, _MAX_MODEL_LEN_CAP)
+
+    def _spec(self, arch: ModelArchitecture) -> ModelSpec | None:
+        for spec in REGISTRY:
+            if self.llamacpp and spec.gguf:
+                if arch.name in (spec.name, f"{spec.name} {spec.gguf_quant}"):
+                    return spec
+            elif not self.llamacpp and arch.name == spec.name:
+                return spec
+        return None
+
+    def can_run(self, arch: ModelArchitecture, plan: Plan) -> str | None:
+        if plan.policy not in self.capabilities().policies:
+            return f"{self.name} does not run the {plan.policy} policy"
+        if self._spec(arch) is None:
+            return f"{self.name} runs registry models only"
+        if self.runtime is None:
+            if installed := next(
+                (rt for rt in ("podman", "docker") if shutil.which(rt)), None
+            ):
+                return (
+                    f"{installed} is installed but not running "
+                    f"({installed} info failed)"
+                )
+            return "no container runtime (install Podman or Docker)"
+        return self._download_problem(self._spec(arch))
+
+    def _download_problem(self, spec: ModelSpec | None) -> str | None:
+        """Why the server cannot download the model: too little free space in
+        the cache the containers mount. None when cached (FS-006.3.20)."""
+        if spec is None:
+            return None
+        cache = Path.home() / ".cache" / "huggingface"
+        if self.llamacpp and spec.gguf:
+            name, need = f"{spec.name} {spec.gguf_quant}", spec.gguf_gb
+        else:
+            name, need = spec.name, spec.weights_gb
+        if artifacts.local_artifact(name, [cache / "hub", cache / "llama.cpp"]):
+            return None
+        # The cache may not exist yet: the download creates it on its disk.
+        existing = next(p for p in (cache, *cache.parents) if p.exists())
+        free = shutil.disk_usage(existing).free / 1e9
+        if free >= need:
+            return None
+        return (
+            f"{self.name} must download {need:.0f} GB into ~/.cache/huggingface; "
+            f"{free:.0f} GB is free"
+        )
+
+    def configure(self, arch: ModelArchitecture, plan: Plan) -> LaunchSpec:
+        spec = self._spec(arch)
+        runtime = self.runtime
+        if spec is None or runtime is None:
+            raise ValueError(self.can_run(arch, plan) or "cannot run")
+        gpu = plan.policy == "all-gpu"
+        self._manager = VLLMManager(
+            runtime=runtime, backend="llamacpp" if self.llamacpp else "vllm", gpu=gpu
+        )
+        if self.llamacpp:
+            overrides = VLLMOverrides(max_model_len=plan.context)
+            args = build_llamacpp_args([spec], gpu=gpu, overrides=overrides).args
+            env = dict(_LLAMACPP_ENV)
+        else:
+            # vLLM sizes its context from free VRAM, as setup leaves it.
+            overrides = VLLMOverrides()
+            args, env = _tool_args(spec.name), {}
+        self._start = (spec, gpu, overrides)
+        self.served_model = spec.name
+        signature = self._manager._signature([spec], gpu, overrides)
+        return LaunchSpec(args, env, LOCAL_PORT, signature)
+
+    def start(self, launch: LaunchSpec) -> None:
+        if self._manager is None or self._start is None:
+            raise RuntimeError("configure() first")
+        spec, gpu, overrides = self._start
+        # Never replace the server `relaylm setup` runs: agents depend on it.
+        if any(
+            c.status == "running" and c.signature != launch.signature
+            for c in self._manager.find_existing()
+        ):
+            raise RuntimeError(
+                f"a model server with another config runs on port {LOCAL_PORT} "
+                "(from `relaylm setup`); stop it first"
+            )
+        hw = detect()
+        total = hw.gpu_vram_gb[0] if hw.gpu_vram_gb else 0.0
+        container_id, reused, _ = self._manager.reconcile(
+            [spec],
+            gpu=gpu,
+            total_vram_gb=total,
+            free_vram_gb=lambda: detect().primary_gpu_vram_free_gb,
+            overrides=overrides,
+            hf_token=os.environ.get("HF_TOKEN"),
+        )
+        # A reused container is setup's server: stop() must leave it running.
+        self._created = None if reused else container_id
+        if not self._manager.wait_until_ready(
+            timeout=_READY_TIMEOUT_S, container_id=container_id
+        ):
+            raise RuntimeError(f"{self._manager.label} did not become ready")
+
+    def health(self) -> bool:
+        return answers(self.endpoint())
+
+    def stop(self) -> None:
+        if self._manager is not None and self._created:
+            self._manager.shutdown(self._created)
+            self._created = None
+
+    def endpoint(self) -> str:
+        return f"http://127.0.0.1:{LOCAL_PORT}/v1"

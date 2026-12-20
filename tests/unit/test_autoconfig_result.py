@@ -178,6 +178,24 @@ class TestAgentFiles:
         assert config["providers"] == {"anthropic": {"enabled": True}}
         assert not detector.revert_autoconfig().success  # nothing left to undo
 
+    def test_revert_after_a_plain_rerun_still_undoes_claude_code(
+        self, env, monkeypatch
+    ):
+        _router()
+        monkeypatch.setattr(
+            detector,
+            "detect_agents",
+            lambda: [
+                CodingAgent(name="opencode", display_name="OpenCode", detected=True),
+                CodingAgent(name="claude-code", display_name="CC", detected=True),
+            ],
+        )
+        detector.run_autoconfig(claude_code=True)
+        detector.run_autoconfig()  # what `relaylm setup` runs: no --claude-code
+        assert detector.revert_autoconfig().success
+        settings = json.loads((env / ".claude" / "settings.json").read_text())
+        assert settings["env"] == {}
+
     def test_revert_removes_keys_from_files_relaylm_created(self, env):
         _router()
         detector.run_autoconfig(claude_code=True)

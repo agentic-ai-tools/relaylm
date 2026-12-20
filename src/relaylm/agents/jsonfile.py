@@ -3,11 +3,13 @@
 import json
 import os
 import shutil
+import stat
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from relaylm.config import backup
+from relaylm.config.loader import load_config
 
 
 def has_comments(text: str) -> bool:
@@ -49,16 +51,32 @@ def write(path: Path, data: dict[str, Any], name: str) -> Path | None:
     """Back up ``path`` (if it exists), then write ``data`` atomically.
     Returns the backup path."""
     saved = None
+    # The file holds the router key: keep its mode, owner-only when new.
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     if path.exists():
         backup.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%dT%H%M%S")
         saved = backup._unique_path(backup.BACKUP_DIR / f"{name}-{ts}.json")
         shutil.copy2(path, saved)
+        _prune(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=2) + "\n")
+    os.chmod(tmp, mode)  # umask, or a tmp left by an earlier crash
     os.replace(tmp, path)
     return saved
+
+
+def _prune(name: str) -> None:
+    """Keep the newest backups of ``name``, and the one revert restores from."""
+    entry = (load_config().get("agents") or {}).get(name)
+    first = entry.get("backup_file") if isinstance(entry, dict) else None
+    old = sorted(backup.BACKUP_DIR.glob(f"{name}-*.json"))[: -backup.KEEP_BACKUPS]
+    for path in old:
+        if first is None or path != Path(first):
+            path.unlink()
 
 
 def wsl_windows_home(bin_name: str, config_dir: str) -> Path | None:
@@ -67,9 +85,7 @@ def wsl_windows_home(bin_name: str, config_dir: str) -> Path | None:
     from relaylm.agents.detector import _wsl2_windows_home  # detector imports us
 
     found = shutil.which(bin_name)
-    if (Path.home() / config_dir).exists() or (
-        found and not found.startswith("/mnt/")
-    ):
+    if (Path.home() / config_dir).exists() or (found and not found.startswith("/mnt/")):
         return None
     win_home = _wsl2_windows_home()
     if win_home is None:

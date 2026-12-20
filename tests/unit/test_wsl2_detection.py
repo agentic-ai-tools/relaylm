@@ -201,9 +201,7 @@ class TestClaudeCodeWsl2Detection:
 
 
 class TestOpencodeNpmShimDetection:
-    def test_detects_npm_shim_when_no_config(
-        self, tmp_path, linux_home, monkeypatch
-    ):
+    def test_detects_npm_shim_when_no_config(self, tmp_path, linux_home, monkeypatch):
         win_home_wsl = tmp_path / "mnt" / "c" / "Users" / "alice"
         shim = win_home_wsl / "AppData" / "Roaming" / "npm" / "opencode.cmd"
         shim.parent.mkdir(parents=True)
@@ -214,9 +212,7 @@ class TestOpencodeNpmShimDetection:
         assert agent.detected_via == "wsl-windows-host"
         assert agent.install_path == str(shim)
 
-    def test_config_preferred_over_npm_shim(
-        self, tmp_path, linux_home, monkeypatch
-    ):
+    def test_config_preferred_over_npm_shim(self, tmp_path, linux_home, monkeypatch):
         win_home_wsl = tmp_path / "mnt" / "c" / "Users" / "alice"
         cfg = win_home_wsl / "AppData" / "Roaming" / "opencode" / "opencode.json"
         cfg.parent.mkdir(parents=True)

@@ -1,8 +1,11 @@
 import json
+import stat
+import sys
 
 import pytest
 
-from relaylm.agents import claude_code
+from relaylm.agents import claude_code, jsonfile
+from relaylm.config.backup import KEEP_BACKUPS
 
 URL, KEY = "http://127.0.0.1:4000/v1", "sk-test"
 
@@ -37,3 +40,31 @@ def test_remove_deletes_only_relaylm_keys(settings):
     assert claude_code.remove() is True
     assert json.loads(settings.read_text()) == {"theme": "dark", "env": {"FOO": "1"}}
     assert claude_code.remove() is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_write_keeps_the_key_owner_only(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text("{}")
+    path.chmod(0o600)
+    jsonfile.write(path, {"env": {"ANTHROPIC_AUTH_TOKEN": KEY}}, claude_code.NAME)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    new = tmp_path / "new" / "settings.json"
+    jsonfile.write(new, {"env": {"ANTHROPIC_AUTH_TOKEN": KEY}}, claude_code.NAME)
+    assert stat.S_IMODE(new.stat().st_mode) == 0o600
+
+
+def test_write_prunes_old_backups_but_keeps_the_one_revert_needs(
+    settings, tmp_path, monkeypatch
+):
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    for i in range(15):
+        (backups / f"claude-code-20000101T0000{i:02d}.json").write_text("{}")
+    first = backups / "claude-code-20000101T000000.json"
+    agents = {"agents": {claude_code.NAME: {"backup_file": str(first)}}}
+    monkeypatch.setattr(jsonfile, "load_config", lambda: agents)
+    saved = jsonfile.write(settings, {"env": {}}, claude_code.NAME)
+    left = sorted(backups.glob("claude-code-*.json"))
+    assert first in left and saved in left
+    assert len(left) == KEEP_BACKUPS + 1

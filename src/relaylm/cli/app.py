@@ -12,8 +12,13 @@ import typer
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from relaylm.ami.analyzer import ModelArchitecture
+    from relaylm.ami.bench import BenchResult
+    from relaylm.ami.estimator import Estimate
+    from relaylm.ami.planner import Plan
+    from relaylm.ami.profiler import MemoryTopology
     from relaylm.cloud.log import CallLog
-    from relaylm.container.vllm import ResolvedVLLMArgs
+    from relaylm.container.vllm import ResolvedVLLMArgs, VLLMOverrides
     from relaylm.hardware.detector import HardwareProfile
     from relaylm.models.registry import ModelSpec
     from relaylm.models.selector import Backend
@@ -175,10 +180,12 @@ def _start_router(
     workers: int | None = None,
     team: bool = False,
     on_gpu: bool = True,
-) -> tuple[str, dict[str, int]] | None:
+    predicted_tok_s: float | None = None,
+) -> tuple[str, dict[str, float]] | None:
     """Start or refresh the LiteLLM router. Return its URL and the context
     windows to save under ``router`` (``context``: local model, ``auto_context``:
-    what relaylm-auto can take), or None on failure."""
+    what relaylm-auto can take), or None on failure. A measured
+    `predicted_tok_s` picks the local tiers by speed."""
     from relaylm.config.loader import load_config
     from relaylm.container.vllm import running_context
     from relaylm.router import litellm
@@ -189,7 +196,7 @@ def _start_router(
     try:
         context = running_context(rt)
         litellm_config, env = litellm.router_inputs(
-            local_model, config, context, on_gpu=on_gpu
+            local_model, config, context, on_gpu=on_gpu, predicted_tok_s=predicted_tok_s
         )
         container_id, reused = mgr.reconcile(litellm_config, env)
     except (RuntimeError, ValueError) as exc:
@@ -201,9 +208,77 @@ def _start_router(
             err=True,
         )
         return None
+    windows = _windows(mgr.endpoint_url, litellm_config, env, context)
+    saved: dict[str, float] = {**windows}
+    if predicted_tok_s is not None:
+        typer.echo(f"Local model: {predicted_tok_s:.1f} tok/s (measured)")
+        # `providers add` reuses it: it cannot tell which backend serves.
+        saved["local_tok_s"] = predicted_tok_s
     if line := litellm.routing_line(litellm_config):
         typer.echo(line)
-    return mgr.endpoint_url, _windows(mgr.endpoint_url, litellm_config, env, context)
+    return mgr.endpoint_url, saved
+
+
+def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
+    """The newest speed measured for `model` as setup serves it: same backend,
+    same policy, this machine. A CPU run never decides for a GPU server."""
+    from relaylm.ami import profiler, telemetry
+    from relaylm.models.registry import find
+
+    spec = find(model)
+    # fit names a llama.cpp model "<name> <quant>"; vLLM by its name.
+    names = [model, f"{spec.name} {spec.gguf_quant}"] if spec and spec.gguf else [model]
+    folder = _ami_folder(None, check=False)
+    policy = "all-gpu" if gpu else "ram-resident"
+    # fit --start logs a speed under the key of the disk the model is on.
+    for name in names:
+        key = profiler.hardware_key(_model_disk(name, folder)[0])
+        if (tps := telemetry.latest_speed([name], key, backend, policy)) is not None:
+            return tps
+    return None
+
+
+def _refresh_router(config: dict[str, Any], predicted_tok_s: float | None) -> bool:
+    """Rebuild the running router from `config`; False when it did not start.
+
+    Routing settings are checked before the running router is removed.
+    """
+    from relaylm.config.loader import load_config, save_config
+    from relaylm.hardware.detector import detect
+    from relaylm.router.litellm import LiteLLMManager
+
+    _check_routing(config)
+    typer.echo("Updating prompt router...")
+    router_cfg = config["router"]
+    rt = config.get("container_runtime", "docker")
+    router_port = router_cfg.get("port", 4000)
+    host = router_cfg.get("host", "127.0.0.1")
+    workers = router_cfg.get("workers")
+    # Keys are not in the reuse signature, so a rotated key needs a new
+    # container.
+    LiteLLMManager(rt, port=router_port, host=host, workers=workers).remove()
+    started = _start_router(
+        rt,
+        router_port,
+        config["models"][0]["name"],
+        host=host,
+        workers=workers,
+        team=config.get("mode") == "team",
+        on_gpu=detect().has_nvidia_gpu,
+        predicted_tok_s=predicted_tok_s,
+    )
+    if started is None:
+        return False
+    url, windows = started
+    config = load_config()
+    config["router"].update(windows)
+    save_config(config)
+    typer.echo(f"Router updated at {url}")
+    from relaylm.agents.detector import run_autoconfig
+
+    # relaylm-auto's window just changed; agents need the new limit.
+    typer.echo(run_autoconfig().summary)
+    return True
 
 
 def _windows(
@@ -229,6 +304,63 @@ def _tuned(resolved: "ResolvedVLLMArgs") -> str:
         i = resolved.args.index("--tensor-parallel-size")
         flags += f" --tensor-parallel-size {resolved.args[i + 1]}"
     return flags
+
+
+def _install_native(
+    specs: "list[ModelSpec]",
+    hardware: "HardwareProfile",
+    overrides: "VLLMOverrides",
+    hf_token: str | None,
+    *,
+    port: int,
+    router_port: int,
+    bind: str,
+) -> tuple[str, dict[str, float]]:
+    """Install vLLM and LiteLLM as systemd services (team mode, --native).
+    Return the router URL and the context windows to save under ``router``."""
+    from relaylm import native as native_mod
+    from relaylm.config.loader import load_config
+    from relaylm.container.vllm import build_vllm_args
+    from relaylm.router.litellm import local_host, num_workers, router_inputs
+
+    native_args = build_vllm_args(
+        specs,
+        total_vram_gb=hardware.primary_gpu_vram_gb,
+        free_vram_gb=hardware.primary_gpu_vram_free_gb,
+        overrides=overrides,
+    )
+    typer.echo(f"Auto-tuned: {_tuned(native_args)}")
+    litellm_config, env = router_inputs(
+        specs[0].name,
+        {**load_config(), "mode": "team"},
+        native_args.max_model_len,
+        api_base=f"http://127.0.0.1:{port}/v1",
+    )
+    # sudo drops HF_TOKEN from the environment: keep the one from last time.
+    token = hf_token or native_mod.saved_env("HF_TOKEN")
+    if token:
+        env["HF_TOKEN"] = token
+    typer.echo(
+        "Installing vLLM and LiteLLM as systemd services; the first run "
+        "downloads packages and the model, which can take 15-30 minutes..."
+    )
+    try:
+        native_mod.install(
+            native_args.args,
+            litellm_config,
+            env,
+            bind=bind,
+            router_port=router_port,
+            vllm_port=port,
+            workers=num_workers(hardware.cpu_cores),
+        )
+    except (RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    endpoint = f"http://{local_host(bind)}:{router_port}/v1"
+    return endpoint, {
+        **_windows(endpoint, litellm_config, env, native_args.max_model_len)
+    }
 
 
 providers_app = typer.Typer(help="Manage external AI providers")
@@ -319,7 +451,6 @@ def setup(
     from relaylm.router.litellm import (
         ROUTERS,
         has_cloud_provider,
-        local_host,
         num_workers,
     )
 
@@ -613,46 +744,17 @@ def setup(
     total_vram_gb = hardware.primary_gpu_vram_gb
     free_vram_gb = hardware.primary_gpu_vram_free_gb
 
+    windows: dict[str, float]
     if native:
-        from relaylm.container.vllm import build_vllm_args
-        from relaylm.router.litellm import router_inputs
-
-        native_args = build_vllm_args(
+        endpoint, windows = _install_native(
             selected_specs,
-            total_vram_gb=total_vram_gb,
-            free_vram_gb=free_vram_gb,
-            overrides=overrides,
+            hardware,
+            overrides,
+            hf_token,
+            port=port,
+            router_port=router_port,
+            bind=bind,
         )
-        typer.echo(f"Auto-tuned: {_tuned(native_args)}")
-        litellm_config, env = router_inputs(
-            primary.name,
-            {**load_config(), "mode": "team"},
-            native_args.max_model_len,
-            api_base=f"http://127.0.0.1:{port}/v1",
-        )
-        # sudo drops HF_TOKEN from the environment: keep the one from last time.
-        token = hf_token or native_mod.saved_env("HF_TOKEN")
-        if token:
-            env["HF_TOKEN"] = token
-        typer.echo(
-            "Installing vLLM and LiteLLM as systemd services; the first run "
-            "downloads packages and the model, which can take 15-30 minutes..."
-        )
-        try:
-            native_mod.install(
-                native_args.args,
-                litellm_config,
-                env,
-                bind=bind,
-                router_port=router_port,
-                vllm_port=port,
-                workers=num_workers(hardware.cpu_cores),
-            )
-        except (RuntimeError, ValueError) as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-        endpoint = f"http://{local_host(bind)}:{router_port}/v1"
-        windows = _windows(endpoint, litellm_config, env, native_args.max_model_len)
     else:
         assert manager is not None and rt is not None
 
@@ -805,6 +907,7 @@ def setup(
                 workers=workers,
                 team=team,
                 on_gpu=use_gpu,  # what the model server was started with
+                predicted_tok_s=_logged_speed(selected_specs[0].name, backend, use_gpu),
             )
             if started is None:
                 raise typer.Exit(code=1)
@@ -927,52 +1030,44 @@ def add(
             err=True,
         )
     _secrets_check()
+    _apply_providers()
 
-    from relaylm.config.loader import load_config, save_config
+
+@providers_app.command("remove")
+def remove_cmd(
+    name: str = typer.Argument(help="Provider name: anthropic or openai"),
+) -> None:
+    """Remove a provider and its key; the router stops sending prompts to it."""
+    from relaylm.providers.manager import SUPPORTED_PROVIDERS, ProviderManager
+
+    if name not in SUPPORTED_PROVIDERS:
+        typer.echo(
+            f"Error: provider must be 'anthropic' or 'openai', got '{name}'", err=True
+        )
+        raise typer.Exit(code=2)
+    ProviderManager().remove_provider(name)
+    typer.echo(f"Provider '{name}' removed.")
+    _apply_providers()
+
+
+def _apply_providers() -> None:
+    """Rebuild the running router so a provider change takes effect."""
+    from relaylm.config.loader import load_config
 
     config = load_config()
     router_cfg = config.get("router", {})
     models = config.get("models", [])
     if router_cfg.get("type") == "litellm" and models:
-        from relaylm.hardware.detector import detect
-        from relaylm.router.litellm import LiteLLMManager
-
         if config.get("install") == "native":
             typer.echo(
                 "Provider saved. Apply it with `sudo relaylm setup --team "
                 "--native --yes`."
             )
             return
-        _check_routing(config)
-        typer.echo("Updating prompt router...")
-        rt = config.get("container_runtime", "docker")
-        router_port = router_cfg.get("port", 4000)
-        host = router_cfg.get("host", "127.0.0.1")
-        workers = router_cfg.get("workers")
-        # Keys are not in the reuse signature, so a rotated key needs a new
-        # container.
-        LiteLLMManager(rt, port=router_port, host=host, workers=workers).remove()
-        started = _start_router(
-            rt,
-            router_port,
-            models[0]["name"],
-            host=host,
-            workers=workers,
-            team=config.get("mode") == "team",
-            on_gpu=detect().has_nvidia_gpu,
-        )
-        if started is None:
+        # The speed setup or fit --start last routed with, if any.
+        if not _refresh_router(config, router_cfg.get("local_tok_s")):
             typer.echo("Provider saved; re-run `relaylm setup` to apply.", err=True)
             raise typer.Exit(code=1)
-        url, windows = started
-        config = load_config()
-        config["router"].update(windows)
-        save_config(config)
-        typer.echo(f"Router updated at {url}")
-        from relaylm.agents.detector import run_autoconfig
-
-        # relaylm-auto's window just changed; agents need the new limit.
-        typer.echo(run_autoconfig().summary)
 
 
 @providers_app.command("list")
@@ -1039,6 +1134,420 @@ def restore(
         typer.echo(f"Backup '{timestamp}' not found.", err=True)
         raise typer.Exit(code=1)
     typer.echo(f"Configuration restored from backup '{timestamp}'.")
+
+
+@app.command()
+def fit(
+    models: list[str] = typer.Argument(
+        None,
+        help="Models to check (Hub ids, folders or GGUF files); default: the catalog",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print one JSON document"),
+    model_dir: Path | None = typer.Option(
+        None, "--model-dir", help="Where models live (default: ami.model_dir)"
+    ),
+    start: bool = typer.Option(
+        False, "--start", help="Start the largest useful model on the fastest backend"
+    ),
+) -> None:
+    """The largest useful model this machine can run, and how fast."""
+    import json
+
+    if start and as_json:
+        typer.echo("Use --start or --json, not both.", err=True)
+        raise typer.Exit(code=2)
+
+    from relaylm.ami import analyzer, backends, catalog
+    from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
+    from relaylm.ami.telemetry import TelemetryHistory
+    from relaylm.config.loader import load_config
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+
+    ami = load_config().get("ami") or {}
+    try:
+        min_tps = float(ami.get("min_tokens_per_s", 2.0))
+    except (TypeError, ValueError):
+        typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
+        raise typer.Exit(code=1) from None
+    from relaylm.ami import profiler
+
+    topo = _ami_topology(model_dir)
+    folder = _ami_folder(model_dir)
+    by_device = {profiler.device(folder): topo}  # one probe per disk
+    history = TelemetryHistory()  # measured speeds from any backend
+    engines = _engines(model_dir)
+
+    # (arch, hardware plan, its estimate, why none, backend's choice, reasons)
+    rows: list[
+        tuple[
+            ModelArchitecture,
+            Plan | None,
+            Estimate | None,
+            str,
+            backends.Choice | None,
+            dict[str, str],
+        ]
+    ] = []
+    failures: list[tuple[str, str]] = []
+    if models:
+        archs = []
+        for name in models:
+            try:
+                archs.append(analyzer.analyze(name))
+            except analyzer.AnalyzerError as exc:
+                failures.append((name, str(exc)))
+    else:
+        archs = catalog.candidates()
+    # Per model: whether its files are on disk, and the free GB where they are
+    # or would be downloaded. Judged per model, never summed (FS-005.3.15).
+    space: dict[str, tuple[bool, float]] = {}
+    for arch in archs:
+        here, on_disk = _model_topology(arch.name, folder, by_device)
+        space[arch.name] = (on_disk, here.storage.free_gb)
+        best = plan_best(arch, here, MIN_CONTEXT_TOKENS, history)
+        if best is None:
+            fits = any(plan_policies(arch, here, MIN_CONTEXT_TOKENS).values())
+            why = "not enough data" if fits else "does not fit"
+            rows.append((arch, None, None, why, None, {}))
+        else:
+            choice, reasons = backends.pick(arch, here, MIN_CONTEXT_TOKENS, engines)
+            rows.append((arch, best[0], best[1], "", choice, reasons))
+    # The largest model a backend here can run, and the largest the hardware fits.
+    runnable = {r[0].name: r[4] for r in rows if r[4]}
+    winner = largest_useful([(r[0], r[4][1], r[4][2]) for r in rows if r[4]], min_tps)
+    fit_winner = largest_useful([r[:3] for r in rows], min_tps)
+
+    if as_json:
+        out = []
+        for arch, plan, est, why, choice, reasons in rows:
+            on_disk, free = space[arch.name]
+            row: dict[str, Any] = {
+                "model": arch.name,
+                "total_params_b": arch.total_params_b,
+                "on_disk": on_disk,
+            }
+            if not on_disk:
+                row |= {"download_gb": arch.weights_gb, "free_gb": free}
+            if plan is None or est is None:
+                row["problem"] = why
+            else:
+                if choice:
+                    plan, est = choice[1], choice[2]
+                else:
+                    row["backend_problems"] = reasons
+                row |= {
+                    "backend": choice[0].name if choice else None,
+                    "policy": plan.policy,
+                    "decode_tps": list(est.decode_tps),
+                    "basis": est.basis,
+                    "load_s": est.load_s,
+                    "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
+                    **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
+                }
+            out.append(row)
+        out += [{"model": name, "problem": why} for name, why in failures]
+        doc = {
+            "context": MIN_CONTEXT_TOKENS,
+            "min_tokens_per_s": min_tps,
+            "models": out,
+            "largest_useful": winner[0].name if winner else None,
+            "largest_fit": fit_winner[0].name if fit_winner else None,
+        }
+        typer.echo(json.dumps(doc, indent=2))
+        return
+
+    width = max([len(r[0].name) for r in rows] + [len(n) for n, _ in failures] + [5])
+    for arch, plan, est, why, choice, reasons in rows:
+        size = f"{arch.total_params_b:.1f}B"
+        if plan is None or est is None:
+            typer.echo(f"  {arch.name:<{width}}  {size:>7}  {why}")
+            continue
+        if not choice:
+            typer.echo(
+                f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
+                "fits, but no backend can run it"
+            )
+            for name, reason in reasons.items():
+                typer.echo(f"      {name}: {reason}")
+        else:
+            backend, plan, est = choice
+            low, high = est.decode_tps
+            load = f"load {est.load_s:.0f}s" if est.load_s is not None else "load ?"
+            tiers = "  ".join(
+                f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
+            )
+            typer.echo(
+                f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
+                f"{backend.name:<8}  "
+                f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
+            )
+        on_disk, free = space[arch.name]
+        if not on_disk and arch.weights_gb > free:
+            typer.echo(
+                f"      not on disk: download needs {arch.weights_gb:.0f} GB, "
+                f"{free:.0f} GB free in {folder}"
+            )
+    for name, why in failures:
+        typer.echo(f"  {name:<{width}}  {why}")
+    typer.echo("")
+    if winner and winner[1] and winner[2]:
+        low, high = winner[2].decode_tps
+        typer.echo(
+            f"Largest useful model: {winner[0].name} on "
+            f"{runnable[winner[0].name][0].name}, {winner[1].policy}, "
+            f"{low:.1f}-{high:.1f} tok/s"
+        )
+    else:
+        typer.echo(f"No model is useful on this machine (minimum {min_tps:g} tok/s)")
+    if (
+        fit_winner
+        and fit_winner[1]
+        and (not winner or fit_winner[0].name != winner[0].name)
+    ):
+        if slow := runnable.get(fit_winner[0].name):
+            why = (
+                f"a backend here runs it only as {slow[1].policy}, "
+                f"{slow[2].decode_tps[0]:.1f} tok/s, under the minimum"
+            )
+        else:
+            why = "see its row for why it cannot run here"
+        typer.echo(
+            f"Largest model this hardware fits: {fit_winner[0].name}, "
+            f"{fit_winner[1].policy} ({why})"
+        )
+    typer.echo(
+        f"Context {MIN_CONTEXT_TOKENS} tokens. "
+        "Prompt processing speed is not estimated."
+    )
+    if start:
+        if not winner:
+            # A model a backend runs too slowly has no reasons to show.
+            if fit_winner and fit_winner[0].name not in runnable:
+                problems = next(r[5] for r in rows if r[0] is fit_winner[0])
+                _no_backend(fit_winner[0].name, problems)
+            raise typer.Exit(code=1)
+        _start_on_best_backend(winner[0], model_dir, MIN_CONTEXT_TOKENS, engines)
+
+
+@app.command()
+def bench(
+    url: str | None = typer.Option(
+        None, "--url", help="OpenAI URL to measure (default: the local server)"
+    ),
+    tokens: int = typer.Option(128, "--tokens", min=1, help="Tokens per reply"),
+) -> None:
+    """Measure time to first token and decode speed of a running server."""
+    from relaylm.ami import bench as ami_bench
+    from relaylm.ami import profiler, telemetry
+    from relaylm.container.vllm import LOCAL_PORT
+
+    target = (url or f"http://127.0.0.1:{LOCAL_PORT}/v1").rstrip("/")
+    try:
+        result = ami_bench.run(target, tokens)
+    except RuntimeError as exc:
+        typer.echo(f"{exc} ({target})", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"Model: {result.model}")
+    typer.echo(f"Time to first token: {result.ttft_s:.2f} s")
+    typer.echo(f"Decode: {result.decode_tps:.1f} tok/s{_estimated(result)}")
+    # Backend, policy and context are unknown here, so this never feeds plans.
+    telemetry.record(
+        {
+            # The key alone: no disk probe for an event no plan reads.
+            "hardware": profiler.hardware_key(_ami_folder(None, check=False)),
+            "model": result.model,
+            "decode_tps": result.decode_tps,
+            "ttft_s": result.ttft_s,
+            "token_source": result.token_source,
+            "completion_tokens": result.completion_tokens,
+            "outcome": "ok",
+        }
+    )
+
+
+def _estimated(result: "BenchResult | None") -> str:
+    """Says when a speed counted stream events because the server gave no count."""
+    if (
+        result is None
+        or result.token_source != "stream_events"
+        or result.completion_tokens is None
+    ):
+        return ""
+    return f" (estimated from {result.completion_tokens} stream events)"
+
+
+def _ami_folder(model_dir: Path | None, check: bool = True) -> Path:
+    """The folder models live in; `check` creates the default or exits."""
+    from relaylm.config.loader import load_config
+
+    named = model_dir or (load_config().get("ami") or {}).get("model_dir")
+    folder = Path(named or Path.home() / ".cache" / "huggingface").expanduser()
+    if not check:
+        return folder
+    if not named:
+        folder.mkdir(parents=True, exist_ok=True)
+    elif not folder.is_dir():
+        # A typo must not leave an empty folder behind.
+        typer.echo(f"No folder at {folder}.", err=True)
+        raise typer.Exit(code=1)
+    return folder
+
+
+def _ami_topology(model_dir: Path | None) -> "MemoryTopology":
+    """This machine's topology, measured on the folder models live in."""
+    from relaylm.ami import profiler
+
+    return profiler.profile_topology(_ami_folder(model_dir))
+
+
+telemetry_app = typer.Typer(help="The local log of measured speeds")
+app.add_typer(telemetry_app, name="telemetry")
+
+
+@telemetry_app.command("clear")
+def telemetry_clear() -> None:
+    """Delete the telemetry log and its rotated copy."""
+    from relaylm.ami import telemetry
+
+    telemetry.clear()
+    typer.echo("Telemetry log deleted.")
+
+
+_START_ATTEMPTS = 3
+
+
+def _route_by_speed(served: str | None, tok_s: float) -> None:
+    """Refresh the router's tiers when it serves the model just measured."""
+    from relaylm.config.loader import load_config
+
+    config = load_config()
+    models = config.get("models") or []
+    if (config.get("router") or {}).get("type") != "litellm" or not models:
+        return
+    routed = models[0]["name"]
+    if served != routed:
+        # shortcut: the router only reaches setup's model; routing to another
+        # engine (Colibrì on the host) needs its own spec.
+        typer.echo(f"The router still serves {routed}; it was not changed.")
+    elif config.get("install") == "native":
+        typer.echo("Apply the speed to the router with `sudo relaylm setup --team "
+                   "--native --yes`.")  # fmt: skip
+    elif not _refresh_router(config, tok_s):
+        typer.echo("The model runs, but the router was not updated.", err=True)
+        raise typer.Exit(code=1)
+
+
+def _engines(model_dir: Path | None) -> list[tuple[Any, Any]]:
+    """The local backends with their own measured speeds; the order breaks ties."""
+    from relaylm.ami import backends, telemetry
+
+    return [
+        (backends.get_backend(name, model_dir), telemetry.TelemetryHistory(name))
+        for name in ("vllm", "llamacpp", "colibri")
+    ]
+
+
+def _model_disk(name: str, folder: Path) -> tuple[Path, bool]:
+    """The folder holding `name`'s files, and whether they are there; a model
+    not on disk is placed where it would be downloaded (FS-005.3.14)."""
+    from relaylm.ami import artifacts
+
+    where = artifacts.local_artifact(name, artifacts.search_roots(folder))
+    if where is None:
+        return folder, False
+    return (where if where.is_dir() else where.parent), True
+
+
+def _model_topology(
+    name: str, folder: Path, by_device: dict[int, "MemoryTopology"]
+) -> tuple["MemoryTopology", bool]:
+    """The topology of the disk holding `name`'s files, and whether they are
+    there; one probe per disk."""
+    from relaylm.ami import profiler
+
+    disk, on_disk = _model_disk(name, folder)
+    dev = profiler.device(disk)
+    if dev not in by_device:
+        by_device[dev] = profiler.profile_topology(disk)
+    return by_device[dev], on_disk
+
+
+def _no_backend(name: str, reasons: dict[str, str]) -> None:
+    from relaylm.ami.backends import colibri
+
+    typer.echo(f"No backend can run {name}:", err=True)
+    typer.echo("\n".join(f"  {n}: {r}" for n, r in reasons.items()), err=True)
+    if any("coli was not found" in r for r in reasons.values()):
+        typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
+
+
+def _start_on_best_backend(
+    arch: "ModelArchitecture",
+    model_dir: Path | None,
+    context: int,
+    engines: list[tuple[Any, Any]],
+) -> None:
+    """Start `arch` on the fastest backend; on a failed or slow start, stop it
+    and try the next best plan, up to `_START_ATTEMPTS` in all."""
+    from relaylm.ami import backends, telemetry
+    from relaylm.ami import bench as ami_bench
+    from relaylm.ami.backends.base import agent_refusal
+
+    tried: set[tuple[str, str]] = set()
+    attempts: list[str] = []
+    for _ in range(_START_ATTEMPTS):
+        # Read free RAM, VRAM and disk again: other programs may have changed them.
+        topo, _ = _model_topology(arch.name, _ami_folder(model_dir), {})
+        pick, reasons = backends.pick(arch, topo, context, engines, tried)
+        if pick is None:
+            if attempts:
+                break
+            _no_backend(arch.name, reasons)
+            raise typer.Exit(code=1)
+        backend, plan, est = pick
+        tried.add((backend.name, plan.policy))
+        typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
+        outcome, tps, ttft = "failed_start", None, None
+        result: ami_bench.BenchResult | None = None
+        try:
+            backend.start(backend.configure(arch, plan))
+            typer.echo("Measuring speed...")
+            result = ami_bench.run(backend.endpoint())
+            tps, ttft = result.decode_tps, result.ttft_s
+            # An estimated speed may stop a start too; the output says so.
+            outcome = "too_slow" if tps < est.decode_tps[0] / 2 else "ok"
+        except (RuntimeError, OSError, ValueError) as exc:
+            typer.echo(f"{backend.name} did not start: {exc}", err=True)
+        telemetry.record(
+            {
+                "hardware": topo.key,
+                "model": arch.name,
+                "backend": backend.name,
+                "policy": plan.policy,
+                "context": plan.context,
+                "decode_tps": tps,
+                "ttft_s": ttft,
+                "token_source": result and result.token_source,
+                "completion_tokens": result and result.completion_tokens,
+                "outcome": outcome,
+            }
+        )
+        speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""
+        if outcome == "ok":
+            typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
+            if refusal := agent_refusal(backend):
+                typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
+            if tps is not None:
+                _route_by_speed(getattr(backend, "served_model", None), tps)
+            return
+        if outcome == "too_slow":
+            low = est.decode_tps[0]
+            typer.echo(f"Too slow{speed} (expected at least {low:.1f}); stopping it.")
+        backend.stop()
+        attempts.append(f"  {backend.name} ({plan.policy}): {outcome}{speed}")
+    typer.echo(f"No start of {arch.name} worked:", err=True)
+    typer.echo("\n".join(attempts), err=True)
+    raise typer.Exit(code=1)
 
 
 @app.command()

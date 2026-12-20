@@ -1,0 +1,101 @@
+---
+type: Capability
+title: "Adaptive execution, telemetry and benchmarking"
+description: "Records what each plan actually achieved, benchmarks a running engine, feeds measured speed back into predictions, and falls back to the next plan when a start is too slow or fails."
+tags: [feature-spec]
+x-fs-id: FS-007
+x-fs-status: implemented
+x-fs-repo: relaylm
+x-fs-requirement: ""
+x-fs-parent: "FS-002"
+x-fs-depends-on: ["FS-005", "FS-006"]
+x-fs-deprecates: []
+x-fs-created: "2026-12-17"
+---
+
+# FS-007 Adaptive execution, telemetry and benchmarking
+
+Original prompt: [FS-002 prompt](prompts/FS-002.md).
+
+## 1. Context
+
+The estimator (FS-005) models speed from bandwidths and cannot know a machine's real expert cache hit rate, disk queueing or thermal limits. For out-of-core inference, the gap between modeled and real speed can be large, because NVMe speed under mixed load differs from a clean sequential read. RelayLM needs to measure real runs, correct its predictions with them, and move to a different plan when a start disappoints. Today there is no benchmark and no record of speed: `relaylm setup` starts a server and checks that it answers. Parent: FS-002.
+
+## 2. Scope
+
+### In scope
+
+- A local telemetry log of benchmark results and start outcomes.
+- A `relaylm bench` command against a running endpoint.
+- A `PerformanceHistory` backed by that log, for FS-005's estimator.
+- Fallback to the next-best plan when a start fails or the benchmark is far below the estimate.
+- A replan that uses live free memory.
+
+### Out of scope
+
+- Continuous monitoring of a running server, and automatic restarts while users are mid-session.
+- Sending telemetry off the machine.
+- Per-request tracing of prompts or responses.
+
+## 3. Requirements
+
+- **FS-007.3.1** `record(event)` in `src/relaylm/ami/telemetry.py` appends one JSON line to `telemetry.jsonl` under the config directory with: a schema version, a timestamp, a hardware signature (the same key as the profiler's cache), model name, backend, policy, context length, measured decode tokens per second, time to first token in seconds, peak RAM and VRAM in GB when the backend can report them, how the tokens were counted (`token_source`, FS-007.3.9) and the generated token count (`completion_tokens`), and the outcome (`ok`, `failed_start` or `too_slow`). No prompt or response text is recorded. Lines written before `token_source` existed read as `stream_events`; the schema version stays 1 because the fields are additive.
+- **FS-007.3.2** The log is capped at 10 MiB: when a write would exceed it, the file is renamed to `telemetry.jsonl.1`, replacing the previous copy, and a new file starts.
+- **FS-007.3.3** `TelemetryHistory.lookup(arch, plan, topology)` returns the median measured decode speed of the last 5 `ok` events with the same hardware signature, model, backend, policy and context, and `None` when there are none. It satisfies the `history` argument of `estimate` and `plan_best` (FS-005.3.6).
+- **FS-007.3.4** `relaylm bench [--url URL] [--tokens N]` sends a fixed prompt set at temperature 0 to an OpenAI-compatible URL (default: the local server's), asks for N tokens (default 128), measures time to first token and decode tokens per second from the streamed reply as defined in FS-007.3.9 to FS-007.3.12, prints both, and records an event. It sends no user data. Each figure is the median over the prompts; the event's `token_source` is the least exact source among them, and `completion_tokens` the median count.
+- **FS-007.3.5** After `relaylm fit --start`, the benchmark of FS-007.3.4 runs once. When the measured speed is under half the plan's `low` estimate, the event outcome is `too_slow`; when the server does not become healthy, it is `failed_start`.
+- **FS-007.3.6** On `failed_start` or `too_slow`, RelayLM stops the engine it started, then replans excluding that `(backend, policy)` pair and tries the next best plan, up to 2 further attempts. When all attempts fail, it prints each attempt with its outcome and exits non-zero.
+- **FS-007.3.7** Before every start, `fit --start` re-reads free RAM, free VRAM and free disk, and plans again with them, so a plan made while other programs held memory is not reused.
+- **FS-007.3.8** Telemetry writes never block or fail a start: a write error is printed as one warning and ignored. `relaylm telemetry clear` deletes both log files.
+- **FS-007.3.9** Token count. An SSE event is never assumed to hold one token: engines put several tokens in one event (speculative decoding, stream intervals) and proxies can split one token across events. The benchmark asks for `stream_options: {"include_usage": true}` and counts the generated tokens from, in order: the server's own decode timings (`timings.predicted_n` and `predicted_ms`, as llama.cpp sends them), then `usage.completion_tokens` from any chunk, then, when the server gives neither as a positive number, the count of events that carry generated text. The result's `token_source` is `server_timings`, `usage` or `stream_events`. Reasoning tokens count as generated tokens; they are part of `completion_tokens`. When no reasoning was streamed, `completion_tokens_details.reasoning_tokens` is subtracted: a server that thinks without streaming it (such as a cloud reasoning model behind the router) did that work before the timed window. A `usage` or `timings` value that is not an object is ignored.
+- **FS-007.3.10** Time to first token runs from sending the request to the first event whose delta has non-empty `content`, `reasoning_content` or `reasoning`. Role-only and usage-only chunks do not end it. It includes network, queueing and prefill time.
+- **FS-007.3.11** Decode speed is `predicted_n / predicted_ms × 1000` when the server gives its timings. Otherwise, with N tokens counted per FS-007.3.9 over m text-bearing events, it is `N × (m − 1) / m / (t_last − t_first)`, where t_first and t_last are when the first and last of those events arrived: the first event's tokens were generated before the window opened, and N / m estimates them. With one token per event this is `(m − 1) / (t_last − t_first)`.
+- **FS-007.3.12** A stream that ends without `data: [DONE]`, that is cut off mid-read, or that has fewer than two text-bearing events (or no time between them) fails the benchmark with a one-line error and no traceback, and no speed is recorded for it.
+- **FS-007.3.13** The `too_slow` check of FS-007.3.5 uses the measured speed whatever its `token_source`; when it is `stream_events`, the printed speed says `(estimated from N stream events)`. `TelemetryHistory.lookup` and the newest-speed lookup used for routing (FS-008.3.9) use only events with an exact source (`server_timings` or `usage`) when any match, and fall back to the others, including lines without `token_source`, only when none do.
+
+## 4. Design
+
+Files changed:
+
+- `src/relaylm/ami/telemetry.py`: `record`, `TelemetryHistory`, rotation.
+- `src/relaylm/ami/bench.py`: the benchmark prompts and the streaming timer.
+- `src/relaylm/cli/app.py`: `bench`, `telemetry clear`, and the post-start benchmark and fallback loop in `fit --start`.
+- `docs/guide.md`: a section on benchmarking and what is stored; `tests/unit/test_ami_telemetry.py`, `tests/unit/test_ami_bench.py`, `tests/unit/test_cli_fit_start.py`.
+
+Peak memory comes from the backend's `stats()` when it has one; otherwise those two fields are `null`. `shortcut: the benchmark is one short run at start, not a continuous monitor; add a periodic probe if drift after hours matters.`
+
+## 5. Security and reliability
+
+The log holds hardware identifiers (CPU and GPU names) and speeds, and never prompts, replies, keys or paths. It stays on disk with mode 0600 and nothing sends it. The fixed benchmark prompts are in the source, not user files. The fallback loop stops only engines it started (FS-006.3.6), and each attempt is bounded by the start timeout, so a bad machine ends with a clear failure, not a loop.
+
+## 6. Acceptance criteria
+
+- **FS-007.6.1** Verifies FS-007.3.1, FS-007.3.2. `record` writes a line that parses as JSON with the listed keys and no text field; with the file at 10 MiB, the next write creates `telemetry.jsonl.1` and a small new `telemetry.jsonl`.
+- **FS-007.6.2** Verifies FS-007.3.3. With six `ok` events at speeds 1, 2, 3, 4, 5, 6 for one plan, `lookup` returns 4 (the median of the last five); with events for a different policy only, it returns `None`; `failed_start` events are ignored.
+- **FS-007.6.3** Verifies FS-007.3.4. Against a fake streaming server that emits 128 tokens over 4 seconds after 0.5 seconds, `relaylm bench` reports about 32 tok/s and 0.5 s to first token and records one event.
+- **FS-007.6.4** Verifies FS-007.3.5. With a fake server running at 40% of the plan's `low` estimate, the recorded outcome is `too_slow`; with a server that never answers `/v1/models`, it is `failed_start`.
+- **FS-007.6.5** Verifies FS-007.3.6. With the first two plans stubbed `too_slow` and `failed_start` and the third `ok`, `fit --start` ends with the third running and the first two engines stopped; with all three failing it exits non-zero and prints three attempts.
+- **FS-007.6.6** Verifies FS-007.3.7. With free RAM stubbed lower on the second read than the first, the plan used for the start is the one made from the second read.
+- **FS-007.6.7** Verifies FS-007.3.8. With the log directory read-only, `fit --start` still starts the engine and prints one warning; `telemetry clear` removes both files.
+- **FS-007.6.8** Verifies FS-007.3.9 to FS-007.3.11. Against a fake streaming server: the request carries `stream_options.include_usage`; 32 events holding 128 tokens by usage over 1 s give about 128 tok/s from `usage`, and about 32 tok/s from `stream_events` without usage; 64 events splitting 32 tokens over 2 s give about 16 tok/s, not 32; usage of 64 over 32 events wins, while usage of 0, a non-integer, or a `usage` that is not an object falls back to `stream_events`; usage of 96 with 64 unstreamed reasoning tokens counts 32, and the same usage with streamed reasoning counts 96; llama.cpp timings of 64 tokens in 500 ms give exactly 128 tok/s from `server_timings`; after a 0.5 s delay the time to first token is 0.45 to 0.8 s; a role-only first chunk does not end it, and reasoning deltas start it and count as tokens; the median of runs from three sources is labelled with the least exact.
+- **FS-007.6.9** Verifies FS-007.3.12. With no text events, one text event, no `[DONE]`, or a chunked body cut mid-chunk, `relaylm bench` exits 1 with `benchmark failed`, no traceback, and no telemetry line.
+- **FS-007.6.10** Verifies FS-007.3.1 and FS-007.3.13. An old line without `token_source` is used when it is the only match; after a `usage` event at 30 tok/s and a newer `stream_events` event at 12 tok/s, `lookup` and the newest-speed lookup return 30. `relaylm bench` against a server without usage prints `(estimated from 128 stream events)` and logs `token_source: stream_events` with `completion_tokens: 128`.
+
+## 7. Decomposition and dependencies
+
+None.
+
+## 8. Open questions
+
+None.
+
+## 9. Deprecations
+
+None.
+
+## 10. Changelog
+
+- 2026-12-17: created.
+- 2026-12-17: approved.
+- 2026-12-19: implemented.
+- 2026-12-20: amended: tokens are counted from server timings or usage, not stream events (FS-007.3.9 to FS-007.3.13); a cut-off stream fails the benchmark.

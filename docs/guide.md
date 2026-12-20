@@ -420,6 +420,148 @@ RelayLM falls back to heuristic estimates (parameter count parsed from
 the name, FP16 assumed) and prints a warning. Auto-sizing will still
 work but may be conservative — `--max-model-len` lets you tune.
 
+### What Can This Machine Run?
+
+`relaylm fit` answers: given this machine's GPU, RAM, disk speed and free
+memory, what is the largest useful model it can run, and how fast?
+
+```bash
+relaylm fit                      # the built-in catalog
+relaylm fit Qwen/Qwen3-30B-A3B   # any Hub model, model folder or GGUF file
+relaylm fit --json               # for scripts
+```
+
+It measures RAM and disk speed once (cached for 30 days), reads each model's
+architecture, and tries four ways to place it: all on the GPU, some layers on
+the GPU and the rest in RAM, all in RAM, and, for mixture-of-experts models,
+the always-used weights in memory with the experts read from NVMe as needed.
+Each row shows the best placement a backend on this machine can run (vLLM,
+llama.cpp or Colibrì), that backend, a predicted decode speed range, and how
+much GPU, RAM and disk it uses. "Useful" means at least 16k tokens of context
+and at least `ami.min_tokens_per_s` (default 2) tokens per second.
+
+A model the hardware could hold but no backend here can run says
+`fits, but no backend can run it`, with one line per backend saying why: not
+installed, installed but not running, the model is not one it runs, or it does
+not run that placement. The largest useful model counts only models a backend
+can run. When a bigger model would fit, `fit` also names it as the largest
+model the hardware fits, so you know what installing a backend or downloading
+the model would get you. In `--json`, each row has `backend` (or `null`) and
+`backend_problems`, and `largest_fit` names that bigger model.
+
+Disk speed is measured on the disk each model's files are on (found as
+Colibrì finds them, see below), or on `ami.model_dir`'s disk for a model not
+downloaded yet. A model already on disk needs no free space to stream from it.
+A model not on disk whose download would not fit gets a line such as
+`not on disk: download needs 410 GB, 300 GB free in ~/.cache/huggingface`;
+each model is judged on its own. When the disk is too full for the 1 GiB speed
+test file, the speed is read from the model's own file instead, without
+writing anything.
+
+The speeds are estimates from memory and disk bandwidth, shown as ranges and
+labelled `modeled`. Prompt processing speed is not estimated. Models streamed
+from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
+streaming needs a local NVMe or SSD, not a network drive or a Windows drive
+under `/mnt/c` in WSL2. Native Windows is not supported yet.
+
+`relaylm fit --start` then starts the largest useful model on the backend and
+placement `fit` printed for it (on a tie between backends, vLLM, then
+llama.cpp, then Colibrì) and prints its OpenAI URL. When no backend can run any
+model, it says why for each backend and exits with an error. It does not change the router: `relaylm
+setup` stays in charge of what your agents use, and `--start` refuses to
+replace a model server that runs with another config.
+
+#### Colibrì
+
+[Colibrì](https://github.com/JustVugg/colibri) runs large mixture-of-experts
+models from disk with little RAM. RelayLM follows its `v2.4.0` release and
+runs `coli serve` as a host process on `127.0.0.1:8001`, with the RAM budget
+and context from the plan. RelayLM never installs Colibrì or downloads its
+models. Install it yourself:
+
+```bash
+git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh
+```
+
+It runs on Linux and in WSL2, not native Windows. Keep its models on a local
+NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
+experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
+then on `PATH`, then in `~/colibri/c/coli`.
+
+Colibrì runs model files already on your disk; RelayLM never downloads them.
+`fit --start` finds them in this order:
+
+- A folder or GGUF file you pass, such as `relaylm fit ~/colibri-models/qwen36-35b --start`.
+  `coli setup` downloads a model for your hardware to `~/colibri-models`. It
+  also starts serving on port 8000, the port of RelayLM's model server, so stop
+  it with `coli stop --port 8000` before you run `relaylm setup` or
+  `fit --start`.
+- A Hugging Face id, such as `Qwen/Qwen3-30B-A3B`, or a catalog GGUF entry,
+  found in `ami.model_dir` (or `--model-dir`), `HF_HUB_CACHE`, `HF_HOME/hub`,
+  `~/.cache/huggingface/hub` or `~/.cache/huggingface/llama.cpp`. Download
+  one with `hf download Qwen/Qwen3-30B-A3B`, or
+  `hf download unsloth/Qwen3-235B-A22B-GGUF --include "*Q4_K_M*"` for a GGUF.
+  A download that has not finished is not used.
+
+A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
+`model.colibri` next to the file when you made one, and otherwise runs
+`coli import` itself the first time, into `~/.config/relaylm/colibri/`. The
+weights stay in the GGUF. If the import fails, `fit` shows coli's error and
+tries the next plan.
+
+Colibrì `v2.4.0` runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
+DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the model's
+`config.json` and says when Colibrì cannot run it, or where it looked when it
+found no copy.
+
+After it starts, RelayLM sends one request with a tool to check that the model
+can make tool calls; if it cannot, `fit` warns that coding agents cannot use
+it. The server's output goes to `~/.config/relaylm/colibri.log`.
+
+Colibrì keeps running after `fit` ends, and RelayLM has no command to stop it
+yet. Stop it with:
+
+```bash
+coli stop --port 8001
+```
+
+The prompt router does not use a Colibrì model yet: your coding agents keep
+using the model `relaylm setup` serves. Send requests to the OpenAI URL that
+`fit --start` prints (`http://127.0.0.1:8001/v1`) to use Colibrì directly.
+
+#### Measured speed
+
+After `fit --start` starts a model, RelayLM measures it with three fixed
+prompts (none of your data) and keeps the median. If the model runs at under
+half the slowest predicted speed, or never becomes ready, RelayLM stops it and
+tries the next best backend and policy, up to three starts in all. It reads
+free memory again before each start.
+
+Measure any running OpenAI-compatible server yourself:
+
+```bash
+relaylm bench                                  # the local server
+relaylm bench --url http://host:8000/v1 --tokens 256
+```
+
+Tokens are counted from the server's own figures (its token usage, or
+llama.cpp's timings), because one streamed chunk can hold several tokens or
+part of one. A server that reports neither is measured by counting chunks, and
+the speed is shown as `(estimated from N stream events)`.
+
+Each result goes to `~/.config/relaylm/telemetry.jsonl` (readable only by
+you, never sent anywhere): the hardware, model, backend, policy, context,
+time to first token, tokens per second and whether the start worked. It never
+holds prompts, replies, keys or paths (a local model is logged by its folder
+name). `fit` uses these speeds in place of its
+estimate and marks them `(measured)`. When the model `fit --start` measured is
+the one `relaylm setup` serves, the prompt router is refreshed so the tiers
+that model is fast enough for stay local (see
+[Local Tiers](config.md#local-tiers)); `setup` and `providers add` reuse that
+speed later. A model `setup` does not serve, such as a Colibrì model, does not
+change the router yet. The log keeps one 10 MiB backup;
+`relaylm telemetry clear` deletes both files.
+
 ### Advanced Tuning
 
 You should not normally need these flags. If auto-sizing failed (rare —
@@ -591,6 +733,15 @@ Example output:
 anthropic: enabled=True, key set
 openai: enabled=True, no key
 ```
+
+### Removing a Provider
+
+```bash
+relaylm providers remove openai
+```
+
+This deletes the provider's key and settings. A running router stops sending
+prompts to it right away.
 
 ### Prompt Routing
 
