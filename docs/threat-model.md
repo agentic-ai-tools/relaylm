@@ -6,8 +6,6 @@ tags: [relaylm, security]
 x-relaylm-artifact: threat-model
 ---
 
-# RelayLM threat model: router to started endpoints
-
 This first model covers only the trust boundary that FS-010 adds. The rest of RelayLM (cloud provider keys, the router's master key, agent configuration, the Bedrock forwarder) is not modelled here yet. Scores are after the listed controls.
 
 ## Scope
