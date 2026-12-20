@@ -9,7 +9,7 @@ x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
 x-fs-depends-on: []
-x-fs-deprecates: [FS-003.3.5, FS-003.6.4, FS-003.3.3, FS-003.6.2, FS-003.3.9, FS-003.6.8, FS-003.3.11, FS-003.6.11]
+x-fs-deprecates: [FS-003.3.5, FS-003.6.4, FS-003.3.3, FS-003.6.2, FS-003.3.9, FS-003.6.8, FS-003.3.11, FS-003.6.11, FS-003.3.12, FS-003.6.12]
 x-fs-created: "2026-12-17"
 ---
 
@@ -56,11 +56,13 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
 - **FS-003.3.11** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; an NVIDIA name not in the table gives a conservative 250 GB/s, also `nominal`, and any other name gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
   > Deprecated by [FS-003.3.12](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.3.12** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives a conservative 250 GB/s, also `nominal`, and a GPU whose name `nvidia-smi` did not report gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
+  > Deprecated by [FS-003.3.17](FS-003-ami-hardware-profiler.md) on 2026-12-20.
 - **FS-003.3.13** Measured and nominal figures are cached in `hardware.json` under the config directory, one entry per key (CPU model, GPU names and the storage device), each reused for 30 days, so profiling a second disk does not evict the first. Free RAM, free VRAM and free disk are read live on every call. `profile_topology(model_dir, refresh=True)` ignores the cache. A `hardware.json` in the earlier one-entry form is treated as empty.
 - **FS-003.3.14** The storage probe writes a temporary file of at least 1 GiB in `model_dir`, or, when `model_dir` is not writable, in its nearest writable parent folder on the same disk; reads at most the file size back sequentially and with 4 KiB random reads; then deletes it, including when the probe fails. When the free space is under 2 GiB plus the file size, or no writable folder exists, it instead reads, without writing, the first bytes of the largest `.gguf` or `.safetensors` file (following links) in `model_dir`, when that file is at least the probe size (`storage_read_in_place`); with no such file the figures are `unknown`. Figures read from a model file are never cached: pages another program maps (llama.cpp maps GGUF files) stay in memory and read too fast. It is also `unknown` when the page cache cannot be bypassed (`O_DIRECT` or an equivalent) and the file would fit in free RAM.
   > Deprecated by [FS-003.3.15](FS-003-ami-hardware-profiler.md) on 2026-12-20.
 - **FS-003.3.15** The storage probe uses the same file, the same fallback to `storage_read_in_place` and the same rules for `unknown` as FS-003.3.14, and reads three things: the file sequentially; 4 KiB blocks at random offsets, one at a time (`rand_read_iops`); and blocks of 256 KiB, 4 MiB and 16 MiB at random offsets aligned to the block, each size with 1 thread and with 8 threads, giving `StorageInfo.block_read_gbs`, a map from `(block bytes, threads)` to a `Measure` in GB/s. Each block-size probe drops the file's cached pages first where the platform allows it, reads each block at most once, and runs for at most 0.75 s. Each thread opens its own handle and reads with seek and read, never `os.pread`, so the probe also runs on native Windows. The whole probe stays within the 10 s limit. A block-size probe left less than half its 0.75 s before the limit is `unknown`, and the figures already measured are kept.
 - **FS-003.3.16** A `hardware.json` entry without every figure of FS-003.3.15 is treated as missing, so that disk is measured again. A result whose RAM, sequential and 4 KiB figures are known is cached even when the limit cut off block probes: those are stored as 0 and read back as `unknown`, so a slow disk is measured once, not on every run; the cache key does not change, so telemetry recorded under it (FS-007) still matches.
+- **FS-003.3.17** A `Measure` source is `measured`, `nominal` (a published specification), `assumed` (a fallback guess, not published for this device) or `unknown`. GPU memory bandwidth comes from a table of published figures keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives 250 GB/s, `assumed`; a GPU whose name `nvidia-smi` did not report gives `unknown`. PCIe bandwidth is as in FS-003.3.12. A measured GPU bandwidth is specified in [FS-009](FS-009-measured-gpu-memory-bandwidth.md) and deferred.
 
 ## 4. Design
 
@@ -97,10 +99,12 @@ The test file is created with mode 0600 inside the model directory and removed i
 - **FS-003.6.11** Verifies FS-003.3.11. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted NVIDIA name gives a nominal 250 GB/s and a non-NVIDIA name gives `unknown` bandwidth.
   > Deprecated by [FS-003.6.12](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.6.12** Verifies FS-003.3.12. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted name such as `Tesla P40` gives a nominal 250 GB/s and an unreported name gives `unknown` bandwidth.
+  > Deprecated by [FS-003.6.17](FS-003-ami-hardware-profiler.md) on 2026-12-20.
 - **FS-003.6.13** Verifies FS-003.3.13. Profiling two folders on different devices and then the first again runs the probes twice, not three times.
 - **FS-003.6.14** Verifies FS-003.3.14. With free space under 2 GiB plus the probe size, no file is created; with a model file of at least the probe size in `model_dir`, its read speed is `measured`, the file is unchanged and `hardware.json` is not written; without one the figures are `unknown`. The sequential read stops at the probe size.
 - **FS-003.6.15** Verifies FS-003.3.15. With `os.pread` removed, the probe still measures; `block_read_gbs` holds a `measured` figure for each of the six `(block, threads)` pairs; no offset is read twice in one block-size probe; with the deadline already passed before the block probes, or less than half a probe's time left, they are `unknown` while the sequential and 4 KiB figures stay `measured`.
 - **FS-003.6.16** Verifies FS-003.3.16. A `hardware.json` entry holding only `ram`, `seq` and `iops` runs the probe again, under the same key; a probe whose large block reads were cut off runs once, and the second call returns those as `unknown`.
+- **FS-003.6.17** Verifies FS-003.3.17. `NVIDIA GeForce RTX 3060 Ti` gives its table bandwidth as `nominal`; an unlisted name such as `Tesla P40` gives 250 GB/s as `assumed`; an unreported name gives `unknown`.
 
 ## 7. Decomposition and dependencies
 
@@ -129,3 +133,4 @@ None.
 - 2026-12-19: implemented.
 - 2026-12-20: FS-003.3.7 replaced by FS-003.3.13 and FS-003.3.10 by FS-003.3.14 (FS-003.6.10 by FS-003.6.14): review found that a model already on a nearly full disk could not be measured, so it could not stream, and that profiling the disk a model is on would evict the cached figures of `model_dir`.
 - 2026-12-20: FS-003.3.14 replaced by FS-003.3.15, and FS-003.3.16 added: review found that expert streaming was estimated from the sequential read alone, while engines read experts as parallel blocks of a fixed size, and that the 4 KiB random probe used `os.pread`, which native Windows lacks.
+- 2026-12-20: FS-003.3.12 replaced by FS-003.3.17 (FS-003.6.12 by FS-003.6.17): review found that the 250 GB/s guess for an unlisted GPU was labeled `nominal`, as if it were a published figure.
