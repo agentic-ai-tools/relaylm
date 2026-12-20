@@ -4,10 +4,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from relaylm.ami import analyzer, catalog, profiler
+from relaylm.ami import analyzer, backends, catalog, profiler
 from relaylm.cli.app import app
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
+from .test_ami_backends import StubBackend
 from .test_ami_planner import DENSE_7B, MOE_700B, arch, topo
 
 runner = CliRunner()
@@ -27,8 +28,19 @@ def machine(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "relaylm.config.loader.load_config", lambda: seen.get("config", {})
     )
+    # Backends that run the GPU and streaming plans; a test may replace them.
+    seen["backends"] = {"vllm": ["all-gpu"], "colibri": ["stream-experts"]}
+
+    def get_backend(name, model_dir=None):
+        return StubBackend(name, seen["backends"].get(name, []))
+
+    monkeypatch.setattr(backends, "get_backend", get_backend)
     seen["dir"] = tmp_path
     return seen
+
+
+def _fit(machine, *args):
+    return runner.invoke(app, ["fit", *args, "--model-dir", str(machine["dir"])])
 
 
 # FS-005.6.8
@@ -41,7 +53,7 @@ def test_fit_prints_rows_and_largest(machine):
     out = result.output
     assert "dense-7b" in out and "all-gpu" in out
     assert "moe-700b" in out and "stream-experts" in out
-    assert "Largest useful model: moe-700b, stream-experts," in out
+    assert "Largest useful model: moe-700b on colibri, stream-experts," in out
     assert "tok/s" in out
     assert "Prompt processing speed is not estimated" in out
 
@@ -140,3 +152,39 @@ def test_catalog_works_offline(monkeypatch):
             m.total_params_b, abs=0.2
         )
         assert 0 < m.active_params_b <= m.total_params_b
+
+
+# FS-006.6.16
+def test_hardware_fit_without_a_backend(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    machine["backends"] = {}
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    assert "fits, but no backend can run it" in result.output
+    assert "      colibri: no" in result.output
+    assert "No model is useful on this machine" in result.output
+    assert "Largest model this hardware fits: moe-700b, stream-experts" in result.output
+    data = json.loads(_fit(machine, "--json").output)
+    assert data["largest_useful"] is None and data["largest_fit"] == "moe-700b"
+    row = next(r for r in data["models"] if r["model"] == "moe-700b")
+    assert row["backend"] is None and row["useful"] is False
+    assert row["backend_problems"]["colibri"] == "no"
+
+
+# FS-006.6.17
+def test_each_row_takes_the_plan_a_backend_runs(machine):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    # all-gpu is the dense model's fastest plan, but only ram-resident runs.
+    machine["backends"] = {"vllm": ["ram-resident"], "colibri": ["stream-experts"]}
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    dense = next(ln for ln in result.output.splitlines() if "dense-7b" in ln)
+    assert "ram-resident" in dense and "vllm" in dense and "all-gpu" not in dense
+    moe = next(ln for ln in result.output.splitlines() if "moe-700b" in ln)
+    assert "stream-experts" in moe and "colibri" in moe
+    data = json.loads(_fit(machine, "--json").output)
+    assert {r["model"]: r["backend"] for r in data["models"]} == {
+        "dense-7b": "vllm",
+        "moe-700b": "colibri",
+    }
+    assert data["largest_useful"] == data["largest_fit"] == "moe-700b"

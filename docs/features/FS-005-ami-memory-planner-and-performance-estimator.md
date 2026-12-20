@@ -98,3 +98,4 @@ None.
 - 2026-12-17: created.
 - 2026-12-17: approved.
 - 2026-12-19: implemented.
+- 2026-12-20: FS-006.3.17 and FS-006.3.18 extend the `fit` output of FS-005.3.9 and FS-005.3.10 with the backend that runs each plan; the largest useful model now counts only plans a backend can run.

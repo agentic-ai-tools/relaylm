@@ -10,6 +10,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -138,6 +139,8 @@ class ColibriBackend:
         return Capabilities(POLICIES, True, self._tool_calls, 0)
 
     def can_run(self, arch: ModelArchitecture, plan: Plan) -> str | None:
+        if sys.platform == "win32":
+            return "Colibrì runs on Linux and WSL2, not native Windows"
         if self.coli is None:
             return "coli was not found (set ami.colibri.path or install Colibrì)"
         if plan.policy not in POLICIES:

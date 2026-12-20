@@ -4,6 +4,7 @@ Same arguments and signature as setup, so a running container is reused."""
 
 import functools
 import os
+import shutil
 
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import Capabilities, LaunchSpec, answers
@@ -24,6 +25,12 @@ from relaylm.models.registry import REGISTRY, ModelSpec
 _READY_TIMEOUT_S = 900.0
 
 
+@functools.cache
+def _runtime() -> str | None:
+    # `podman info` can take its 10 s timeout: once per process, for both backends.
+    return detect_runtime()
+
+
 class ContainerBackend:
     def __init__(self, name: str) -> None:
         self.name = name
@@ -34,9 +41,9 @@ class ContainerBackend:
         # The registry model it serves: the router's model when it matches.
         self.served_model: str | None = None
 
-    @functools.cached_property
+    @property
     def runtime(self) -> str | None:
-        return detect_runtime()  # runs `podman info`: once per backend
+        return _runtime()
 
     def capabilities(self) -> Capabilities:
         if self.llamacpp:
@@ -58,6 +65,13 @@ class ContainerBackend:
         if self._spec(arch) is None:
             return f"{self.name} runs registry models only"
         if self.runtime is None:
+            if installed := next(
+                (rt for rt in ("podman", "docker") if shutil.which(rt)), None
+            ):
+                return (
+                    f"{installed} is installed but not running "
+                    f"({installed} info failed)"
+                )
             return "no container runtime (install Podman or Docker)"
         return None
 

@@ -1151,7 +1151,7 @@ def fit(
         typer.echo("Use --start or --json, not both.", err=True)
         raise typer.Exit(code=2)
 
-    from relaylm.ami import analyzer, catalog
+    from relaylm.ami import analyzer, backends, catalog
     from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
     from relaylm.ami.telemetry import TelemetryHistory
     from relaylm.config.loader import load_config
@@ -1165,8 +1165,19 @@ def fit(
         raise typer.Exit(code=1) from None
     topo = _ami_topology(model_dir)
     history = TelemetryHistory()  # measured speeds from any backend
+    engines = _engines(model_dir)
 
-    rows: list[tuple[ModelArchitecture, Plan | None, Estimate | None, str]] = []
+    # (arch, hardware plan, its estimate, why none, backend's choice, reasons)
+    rows: list[
+        tuple[
+            ModelArchitecture,
+            Plan | None,
+            Estimate | None,
+            str,
+            backends.Choice | None,
+            dict[str, str],
+        ]
+    ] = []
     failures: list[tuple[str, str]] = []
     if models:
         archs = []
@@ -1181,16 +1192,19 @@ def fit(
         best = plan_best(arch, topo, MIN_CONTEXT_TOKENS, history)
         if best is None:
             fits = any(plan_policies(arch, topo, MIN_CONTEXT_TOKENS).values())
-            rows.append(
-                (arch, None, None, "not enough data" if fits else "does not fit")
-            )
+            why = "not enough data" if fits else "does not fit"
+            rows.append((arch, None, None, why, None, {}))
         else:
-            rows.append((arch, best[0], best[1], ""))
-    winner = largest_useful([r[:3] for r in rows], min_tps)
+            choice, reasons = backends.pick(arch, topo, MIN_CONTEXT_TOKENS, engines)
+            rows.append((arch, best[0], best[1], "", choice, reasons))
+    # The largest model a backend here can run, and the largest the hardware fits.
+    runnable = {r[0].name: r[4] for r in rows if r[4]}
+    winner = largest_useful([(r[0], r[4][1], r[4][2]) for r in rows if r[4]], min_tps)
+    fit_winner = largest_useful([r[:3] for r in rows], min_tps)
 
     if as_json:
         out = []
-        for arch, plan, est, why in rows:
+        for arch, plan, est, why, choice, reasons in rows:
             row: dict[str, Any] = {
                 "model": arch.name,
                 "total_params_b": arch.total_params_b,
@@ -1198,12 +1212,17 @@ def fit(
             if plan is None or est is None:
                 row["problem"] = why
             else:
+                if choice:
+                    plan, est = choice[1], choice[2]
+                else:
+                    row["backend_problems"] = reasons
                 row |= {
+                    "backend": choice[0].name if choice else None,
                     "policy": plan.policy,
                     "decode_tps": list(est.decode_tps),
                     "basis": est.basis,
                     "load_s": est.load_s,
-                    "useful": is_useful((arch, plan, est), min_tps),
+                    "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
                     **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
                 }
             out.append(row)
@@ -1213,16 +1232,26 @@ def fit(
             "min_tokens_per_s": min_tps,
             "models": out,
             "largest_useful": winner[0].name if winner else None,
+            "largest_fit": fit_winner[0].name if fit_winner else None,
         }
         typer.echo(json.dumps(doc, indent=2))
         return
 
     width = max([len(r[0].name) for r in rows] + [len(n) for n, _ in failures] + [5])
-    for arch, plan, est, why in rows:
+    for arch, plan, est, why, choice, reasons in rows:
         size = f"{arch.total_params_b:.1f}B"
         if plan is None or est is None:
             typer.echo(f"  {arch.name:<{width}}  {size:>7}  {why}")
             continue
+        if not choice:
+            typer.echo(
+                f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
+                "fits, but no backend can run it"
+            )
+            for name, reason in reasons.items():
+                typer.echo(f"      {name}: {reason}")
+            continue
+        backend, plan, est = choice
         low, high = est.decode_tps
         load = f"load {est.load_s:.0f}s" if est.load_s is not None else "load ?"
         tiers = "  ".join(
@@ -1230,6 +1259,7 @@ def fit(
         )
         typer.echo(
             f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
+            f"{backend.name:<8}  "
             f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
         )
     for name, why in failures:
@@ -1238,19 +1268,40 @@ def fit(
     if winner and winner[1] and winner[2]:
         low, high = winner[2].decode_tps
         typer.echo(
-            f"Largest useful model: {winner[0].name}, {winner[1].policy}, "
+            f"Largest useful model: {winner[0].name} on "
+            f"{runnable[winner[0].name][0].name}, {winner[1].policy}, "
             f"{low:.1f}-{high:.1f} tok/s"
         )
     else:
         typer.echo(f"No model is useful on this machine (minimum {min_tps:g} tok/s)")
+    if (
+        fit_winner
+        and fit_winner[1]
+        and (not winner or fit_winner[0].name != winner[0].name)
+    ):
+        if slow := runnable.get(fit_winner[0].name):
+            why = (
+                f"a backend here runs it only as {slow[1].policy}, "
+                f"{slow[2].decode_tps[0]:.1f} tok/s, under the minimum"
+            )
+        else:
+            why = "see its row for why it cannot run here"
+        typer.echo(
+            f"Largest model this hardware fits: {fit_winner[0].name}, "
+            f"{fit_winner[1].policy} ({why})"
+        )
     typer.echo(
         f"Context {MIN_CONTEXT_TOKENS} tokens. "
         "Prompt processing speed is not estimated."
     )
     if start:
         if not winner:
+            # A model a backend runs too slowly has no reasons to show.
+            if fit_winner and fit_winner[0].name not in runnable:
+                problems = next(r[5] for r in rows if r[0] is fit_winner[0])
+                _no_backend(fit_winner[0].name, problems)
             raise typer.Exit(code=1)
-        _start_on_best_backend(winner[0], model_dir, MIN_CONTEXT_TOKENS)
+        _start_on_best_backend(winner[0], model_dir, MIN_CONTEXT_TOKENS, engines)
 
 
 @app.command()
@@ -1348,50 +1399,35 @@ def _route_by_speed(served: str | None, tok_s: float) -> None:
         raise typer.Exit(code=1)
 
 
-def _pick_backend(
-    arch: "ModelArchitecture",
-    topo: "MemoryTopology",
-    context: int,
-    tried: set[tuple[str, str]],
-    model_dir: Path | None = None,
-) -> tuple[tuple[Any, "Plan", "Estimate"] | None, list[str]]:
-    """The backend and plan with the best low speed not yet tried, or reasons."""
+def _engines(model_dir: Path | None) -> list[tuple[Any, Any]]:
+    """The local backends with their own measured speeds; the order breaks ties."""
     from relaylm.ami import backends, telemetry
-    from relaylm.ami.estimator import estimate
-    from relaylm.ami.planner import plan_policies
 
-    plans = [p for p in plan_policies(arch, topo, context).values() if p]
-    choices, reasons = [], []
-    for name in ("vllm", "llamacpp", "colibri"):  # order breaks ties
-        backend = backends.get_backend(name, model_dir)
-        history = telemetry.TelemetryHistory(name)
-        best, why = None, set()
-        for plan in plans:
-            if (name, plan.policy) in tried:
-                why.add(f"{plan.policy} already tried")
-            elif reason := backend.can_run(arch, plan):
-                why.add(reason)
-            elif (est := estimate(plan, arch, topo, history)) and (
-                best is None or est.decode_tps[0] > best[1].decode_tps[0]
-            ):
-                best = (plan, est)
-        if best:
-            choices.append((backend, *best))
-        else:
-            reasons.append(f"  {name}: {'; '.join(sorted(why)) or 'no plan fits'}")
-    # max() keeps the first of equal speeds, so the order above breaks ties.
-    pick = max(choices, key=lambda c: c[2].decode_tps[0]) if choices else None
-    return pick, reasons
+    return [
+        (backends.get_backend(name, model_dir), telemetry.TelemetryHistory(name))
+        for name in ("vllm", "llamacpp", "colibri")
+    ]
+
+
+def _no_backend(name: str, reasons: dict[str, str]) -> None:
+    from relaylm.ami.backends import colibri
+
+    typer.echo(f"No backend can run {name}:", err=True)
+    typer.echo("\n".join(f"  {n}: {r}" for n, r in reasons.items()), err=True)
+    if any("coli was not found" in r for r in reasons.values()):
+        typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
 
 
 def _start_on_best_backend(
-    arch: "ModelArchitecture", model_dir: Path | None, context: int
+    arch: "ModelArchitecture",
+    model_dir: Path | None,
+    context: int,
+    engines: list[tuple[Any, Any]],
 ) -> None:
     """Start `arch` on the fastest backend; on a failed or slow start, stop it
     and try the next best plan, up to `_START_ATTEMPTS` in all."""
+    from relaylm.ami import backends, telemetry
     from relaylm.ami import bench as ami_bench
-    from relaylm.ami import telemetry
-    from relaylm.ami.backends import colibri
     from relaylm.ami.backends.base import agent_refusal
 
     tried: set[tuple[str, str]] = set()
@@ -1399,14 +1435,11 @@ def _start_on_best_backend(
     for _ in range(_START_ATTEMPTS):
         # Read free RAM, VRAM and disk again: other programs may have changed them.
         topo = _ami_topology(model_dir)
-        pick, reasons = _pick_backend(arch, topo, context, tried, model_dir)
+        pick, reasons = backends.pick(arch, topo, context, engines, tried)
         if pick is None:
             if attempts:
                 break
-            typer.echo(f"No backend can run {arch.name}:", err=True)
-            typer.echo("\n".join(reasons), err=True)
-            if any("coli was not found" in r for r in reasons):
-                typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
+            _no_backend(arch.name, reasons)
             raise typer.Exit(code=1)
         backend, plan, est = pick
         tried.add((backend.name, plan.policy))

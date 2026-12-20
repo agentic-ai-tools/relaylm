@@ -128,6 +128,7 @@ def test_container_adapters_refuse_what_setup_cannot_run(podman, monkeypatch):
     ok = Plan("all-gpu", CTX, (("resident", "gpu", 6.1),))
     assert "registry" in llama.can_run(arch("org/Unknown"), ok)
     monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: None)
+    monkeypatch.setattr(vllm_backend.shutil, "which", lambda n: None)
     vllm = backends.get_backend("vllm")
     assert "Podman or Docker" in vllm.can_run(arch("Qwen/Qwen3-8B-AWQ"), ok)
 
@@ -243,6 +244,7 @@ def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
     slow_ok = {"ami": {"min_tokens_per_s": 0.01}}
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: slow_ok)
     monkeypatch.setattr(colibri, "find_coli", lambda config: None)
+    monkeypatch.setattr(colibri.sys, "platform", "linux")
     monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: "podman")
     touched = []
     for fn in ("run_container", "remove_container"):
@@ -259,3 +261,50 @@ def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
     assert colibri.INSTALL_COMMAND in result.output
     assert "Traceback" not in result.output
     assert touched == []
+
+
+# FS-006.6.18
+def test_installed_but_unavailable(monkeypatch):
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: None)
+    monkeypatch.setattr(vllm_backend.shutil, "which", lambda n: f"/usr/bin/{n}")
+    small = arch("Qwen/Qwen3-8B-AWQ", total=8.0)
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", 5.0),))
+    why = backends.get_backend("vllm").can_run(small, plan)
+    assert "podman is installed but not running" in why
+    monkeypatch.setattr(vllm_backend.shutil, "which", lambda n: None)
+    assert "no container runtime" in backends.get_backend("vllm").can_run(small, plan)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: Path("/usr/bin/coli"))
+    monkeypatch.setattr(colibri.sys, "platform", "win32")
+    stream = Plan("stream-experts", CTX, (("experts", "nvme", 9.0),))
+    why = colibri.ColibriBackend(config={}).can_run(small, stream)
+    assert "Linux and WSL2" in why
+
+
+class _ShortContext(StubBackend):
+    def capabilities(self):
+        return base.Capabilities(tuple(self.policies), False, True, 4096)
+
+
+# FS-006.6.21
+def test_pick_refuses_a_context_over_the_backend_limit():
+    every = ["all-gpu", "gpu-layers", "ram-resident", "stream-experts"]
+    engines = [(_ShortContext("vllm", every), None)]
+    choice, reasons = backends.pick(arch("m", total=7.0), topo(vram=24), CTX, engines)
+    assert choice is None
+    assert reasons == {"vllm": "at most 4096 tokens of context"}
+    engines.append((StubBackend("llamacpp", ["all-gpu"]), None))
+    choice, reasons = backends.pick(arch("m", total=7.0), topo(vram=24), CTX, engines)
+    assert choice is not None and choice[0].name == "llamacpp"
+    assert choice[1].policy == "all-gpu" and set(reasons) == {"vllm"}
+
+
+def test_container_runtime_is_probed_once(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        vllm_backend, "detect_runtime", lambda: calls.append(1) or "podman"
+    )
+    assert [backends.get_backend(n).runtime for n in ("vllm", "llamacpp")] == [
+        "podman",
+        "podman",
+    ]
+    assert calls == [1]  # `podman info` once for both container backends

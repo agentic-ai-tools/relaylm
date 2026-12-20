@@ -435,9 +435,19 @@ It measures RAM and disk speed once (cached for 30 days), reads each model's
 architecture, and tries four ways to place it: all on the GPU, some layers on
 the GPU and the rest in RAM, all in RAM, and, for mixture-of-experts models,
 the always-used weights in memory with the experts read from NVMe as needed.
-Each row shows the best placement, a predicted decode speed range, and how
+Each row shows the best placement a backend on this machine can run (vLLM,
+llama.cpp or Colibrì), that backend, a predicted decode speed range, and how
 much GPU, RAM and disk it uses. "Useful" means at least 16k tokens of context
 and at least `ami.min_tokens_per_s` (default 2) tokens per second.
+
+A model the hardware could hold but no backend here can run says
+`fits, but no backend can run it`, with one line per backend saying why: not
+installed, installed but not running, the model is not one it runs, or it does
+not run that placement. The largest useful model counts only models a backend
+can run. When a bigger model would fit, `fit` also names it as the largest
+model the hardware fits, so you know what installing a backend or downloading
+the model would get you. In `--json`, each row has `backend` (or `null`) and
+`backend_problems`, and `largest_fit` names that bigger model.
 
 The speeds are estimates from memory and disk bandwidth, shown as ranges and
 labelled `modeled`. Prompt processing speed is not estimated. Models streamed
@@ -445,9 +455,10 @@ from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
 under `/mnt/c` in WSL2. Native Windows is not supported yet.
 
-`relaylm fit --start` then starts the largest useful model on whichever
-backend predicts it fastest (vLLM, llama.cpp or Colibrì; on a tie, in that
-order) and prints its OpenAI URL. It does not change the router: `relaylm
+`relaylm fit --start` then starts the largest useful model on the backend and
+placement `fit` printed for it (on a tie between backends, vLLM, then
+llama.cpp, then Colibrì) and prints its OpenAI URL. When no backend can run any
+model, it says why for each backend and exits with an error. It does not change the router: `relaylm
 setup` stays in charge of what your agents use, and `--start` refuses to
 replace a model server that runs with another config.
 

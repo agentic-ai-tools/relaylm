@@ -80,7 +80,7 @@ Existing behaviour is the baseline. Until a later spec changes it, `relaylm setu
 
 ## 6. Acceptance criteria
 
-- **FS-002.6.1** Verifies FS-003.3.1, FS-004.3.1, FS-005.3.5. With a stubbed topology (32 GB RAM, 8 GB GPU, NVMe at 5 GB/s) and two stubbed model cards, one dense 7B and one 700B MoE, `relaylm fit` prints the MoE model as the largest useful model with the policy that streams experts, and the dense model with a GPU policy.
+- **FS-002.6.1** Verifies FS-003.3.1, FS-004.3.1, FS-005.3.5. With a stubbed topology (32 GB RAM, 8 GB GPU, NVMe at 5 GB/s) two stubbed model cards, one dense 7B and one 700B MoE, and stub backends that run GPU plans and expert streaming, `relaylm fit` prints the MoE model as the largest useful model with the policy that streams experts, and the dense model with a GPU policy.
 - **FS-002.6.2** Verifies FS-006.3.6, FS-006.3.10. A manual check: on a machine with Colibrì installed, `relaylm fit` names a Colibrì plan, the engine starts, and a chat request through the router's OpenAI URL is answered.
 - **FS-002.6.3** Verifies FS-007.3.3, FS-008.3.2. With a recorded benchmark result for the chosen plan, the router sends only the prompt tiers whose minimum speed the measured value reaches to the local model.
 
@@ -110,3 +110,4 @@ None.
 - 2026-12-17: created.
 - 2026-12-17: approved.
 - 2026-12-19: implemented.
+- 2026-12-20: FS-002.6.1 uses stub backends, since `fit` now counts only plans a backend can run (FS-006.3.17).

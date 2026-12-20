@@ -18,6 +18,17 @@ for _name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import pytest  # noqa: E402
+
+from relaylm.ami.backends import vllm as _vllm_backend  # noqa: E402
 from relaylm.config.loader import CONFIG_DIR  # noqa: E402
 
 assert str(CONFIG_DIR).startswith(_test_home), "tests must not touch the real home"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_container_runtime():
+    """The runtime probe is cached per process; each test patches its own."""
+    _vllm_backend._runtime.cache_clear()
+    yield
+    _vllm_backend._runtime.cache_clear()

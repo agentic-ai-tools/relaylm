@@ -273,6 +273,49 @@ def test_fit_start_of_another_model_leaves_the_router(routed, monkeypatch):
     router.reconcile.assert_not_called()
 
 
+# FS-006.6.20
+def test_fit_and_start_agree(machine, monkeypatch):
+    stubs = [Stub("vllm", ["ram-resident"]), Stub("llamacpp", ["all-gpu"])]
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, *stubs)
+    _speeds(monkeypatch, {stubs[0].url: 1000.0})
+    fit = runner.invoke(app, ["fit", "org/Small-7B", "--model-dir", str(machine)])
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    line = next(ln for ln in fit.output.splitlines() if ln.startswith("Largest"))
+    assert line.startswith("Largest useful model: org/Small-7B on llamacpp, all-gpu")
+    assert "Starting org/Small-7B on llamacpp (all-gpu)..." in result.output
+
+
+# FS-006.6.21
+def test_no_backend_for_anything(machine, monkeypatch):
+    _use(monkeypatch)  # every backend refuses every plan
+    fit = runner.invoke(app, ["fit", "org/Small-7B", "--model-dir", str(machine)])
+    assert fit.exit_code == 0
+    assert "No model is useful on this machine" in fit.output
+    result = _fit_start(machine)
+    assert result.exit_code == 1
+    assert "No backend can run org/Small-7B:" in result.output
+    assert "  vllm: no" in result.output and "  colibri: no" in result.output
+    assert "Traceback" not in result.output
+
+
+# FS-006.6.21
+def test_runnable_only_below_the_minimum(machine, monkeypatch):
+    # all-gpu would be fast, but the only backend runs ram-resident, too slowly.
+    slow = {"ami": {"min_tokens_per_s": 20}}
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: slow)
+    _use(monkeypatch, Stub("vllm", ["ram-resident"]))
+    fit = runner.invoke(app, ["fit", "org/Small-7B", "--model-dir", str(machine)])
+    assert fit.exit_code == 0, fit.output
+    assert "Largest model this hardware fits: org/Small-7B, all-gpu" in fit.output
+    assert "runs it only as ram-resident" in fit.output
+    assert "see its row" not in fit.output
+    result = _fit_start(machine)
+    assert result.exit_code == 1
+    assert "No backend can run" not in result.output
+
+
 # FS-007.6.7
 def test_telemetry_clear_command(machine):
     (machine / "telemetry.jsonl").write_text("{}\n")

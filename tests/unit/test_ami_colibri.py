@@ -86,6 +86,7 @@ def test_finder_order(monkeypatch, tmp_path):
 
 
 # FS-006.6.3
+# FS-006.6.19: a supported folder, refused for the gpu-layers policy
 def test_can_run_reasons(monkeypatch, tmp_path):
     model = arch(str(_model_dir(tmp_path)), total=700.0, resident=20.0,
                  experts=256, per_token=8)  # fmt: skip
