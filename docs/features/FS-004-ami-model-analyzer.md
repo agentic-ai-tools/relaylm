@@ -45,6 +45,7 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
 - **FS-004.3.6** For a name with no usable `config.json`, `analyze` returns a result built from `heuristic_spec`, with `approximate` true and `is_moe` false, and does not raise. A gated or missing repository raises the error `check_access` in `src/relaylm/models/access.py` gives today.
 - **FS-004.3.7** `ModelArchitecture.from_spec(spec)` builds a dense architecture from a `ModelSpec`. For a registry model, `analyze` returns that result without a network call.
 - **FS-004.3.8** Fetched cards are cached under the config directory for 7 days. With `offline=True`, or when the network fails, a cached card is used; without one `analyze` raises an error that names the model.
+- **FS-004.3.9** `ModelArchitecture.moe_layers` is the number of layers holding routed experts: `num_hidden_layers` minus `first_k_dense_replace` from `config.json`, or `block_count` minus `leading_dense_block_count` from a GGUF header; 0 for a dense model. `expert_read_bytes(slices=3)` returns the bytes of one routed expert in one layer divided by `slices`: `expert_params_b × 1e9 × bits per weight / 8 / (num_experts × moe_layers × slices)`, the size of one read when an engine reads each expert's gate, up and down matrices apart; 0 for a dense model.
 
 ## 4. Design
 
@@ -68,6 +69,7 @@ Only `config.json`, `generation_config.json`, `model.safetensors.index.json` and
 - **FS-004.6.5** Verifies FS-004.3.6. A name with no `config.json` returns `approximate` true without raising; a gated repository raises the `check_access` error.
 - **FS-004.6.6** Verifies FS-004.3.7. `analyze("Qwen/Qwen3-14B-AWQ")` for a registry model makes no network call, with the network stubbed to fail.
 - **FS-004.6.7** Verifies FS-004.3.8. A second `analyze` within 7 days uses the cache; with the network stubbed to fail and a cached card it succeeds; with neither it raises an error naming the model.
+- **FS-004.6.8** Verifies FS-004.3.9. For the MLA MoE fixture, `moe_layers` is its layer count minus its `first_k_dense_replace`, and `expert_read_bytes(1)` is three times `expert_read_bytes(3)` and equals one expert's parameters times its bits over 8; for the dense fixture both are 0.
 
 ## 7. Decomposition and dependencies
 
@@ -86,3 +88,4 @@ None.
 - 2026-12-17: created.
 - 2026-12-17: approved.
 - 2026-12-19: implemented.
+- 2026-12-20: FS-004.3.9 added: the estimator needs the size of one expert read (FS-005.3.16).
