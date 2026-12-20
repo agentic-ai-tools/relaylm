@@ -127,6 +127,7 @@ class ColibriBackend:
         self.roots = artifacts.search_roots(Path(named) if named else None)
         self._tool_calls = False
         self._proc: subprocess.Popen[bytes] | None = None
+        self._version: tuple[str | None] | None = None  # read once
 
     @property
     def _pid_file(self) -> Path:
@@ -305,6 +306,28 @@ class ColibriBackend:
 
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{self.port}/v1"
+
+    def version(self, policy: str) -> str | None:
+        """From `coli --version` ("colibri <version>"), read once (FS-007.3.20)."""
+        if self._version is None:
+            self._version = (self._read_version(),)
+        return self._version[0]
+
+    def _read_version(self) -> str | None:
+        if self.coli is None:
+            return None
+        try:
+            done = subprocess.run(
+                [str(self.coli), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        words = (done.stdout.splitlines() or [""])[0].split()
+        found = words[1] if len(words) > 1 else None
+        return None if found in (None, "unknown") else found
 
     def turn_profile(self) -> dict[str, Any] | None:
         """Colibrì's per-turn timings (`GET /profile`), or None (FS-007.3.16)."""

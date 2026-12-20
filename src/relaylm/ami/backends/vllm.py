@@ -11,11 +11,14 @@ from relaylm.ami import artifacts
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import Capabilities, LaunchSpec, answers
 from relaylm.ami.planner import Plan
-from relaylm.container.runtime import detect_runtime
+from relaylm.container.runtime import detect_runtime, image_id
 from relaylm.container.vllm import (
     _LLAMACPP_ENV,
     _MAX_MODEL_LEN_CAP,
+    LLAMACPP_CUDA_IMAGE,
+    LLAMACPP_IMAGE,
     LOCAL_PORT,
+    VLLM_IMAGE,
     VLLMManager,
     VLLMOverrides,
     _tool_args,
@@ -42,6 +45,7 @@ class ContainerBackend:
         self._created: str | None = None
         # The registry model it serves: the router's model when it matches.
         self.served_model: str | None = None
+        self._versions: dict[str, str | None] = {}
 
     @property
     def runtime(self) -> str | None:
@@ -158,6 +162,17 @@ class ContainerBackend:
         if self._manager is not None and self._created:
             self._manager.shutdown(self._created)
             self._created = None
+
+    def version(self, policy: str) -> str | None:
+        """The local ID of the image `policy` runs (FS-007.3.20), inspected once."""
+        if self.llamacpp:
+            image = LLAMACPP_CUDA_IMAGE if policy == "all-gpu" else LLAMACPP_IMAGE
+        else:
+            image = VLLM_IMAGE
+        if image not in self._versions:
+            runtime = self.runtime
+            self._versions[image] = image_id(runtime, image) if runtime else None
+        return self._versions[image]
 
     def endpoint(self) -> str:
         return f"http://127.0.0.1:{LOCAL_PORT}/v1"

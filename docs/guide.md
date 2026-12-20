@@ -561,7 +561,10 @@ time to first token, tokens per second, the speed `fit` predicted, Colibrì's
 disk-wait and compute time per token, and whether the start worked. It never
 holds prompts, replies, keys or paths (a local model is logged by its folder
 name). `fit` uses these speeds in place of its
-estimate and marks them `(measured)`. When the model `fit --start` measured is
+estimate and marks them `(measured)`. A speed counts only for the backend that
+measured it, the same engine version (the local image, or `coli --version`),
+quantization and context, and for 90 days; older runs stay in the file but no
+longer predict anything. When the model `fit --start` measured is
 the one `relaylm setup` serves, the prompt router is refreshed so the tiers
 that model is fast enough for stay local (see
 [Local Tiers](config.md#local-tiers)); `setup` and `providers add` reuse that

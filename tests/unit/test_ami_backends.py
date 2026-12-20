@@ -180,6 +180,9 @@ class StubBackend:
     def endpoint(self):
         return f"http://127.0.0.1:1/{self.name}/v1"
 
+    def version(self, policy):
+        return None
+
 
 @pytest.fixture
 def machine(monkeypatch, tmp_path):
@@ -378,3 +381,57 @@ def test_turn_profile_reads_colibri_profile(monkeypatch, tmp_path):
     assert b.turn_profile() is None
     monkeypatch.setattr(colibri, "_json", lambda *a, **k: ["not", "a", "dict"])
     assert b.turn_profile() is None
+
+
+# FS-007.6.19
+def test_container_version_is_the_image_of_the_policy(monkeypatch):
+    from relaylm.container import vllm as images
+
+    calls = []
+
+    def image_id(runtime, image):
+        calls.append(image)
+        return {images.LLAMACPP_CUDA_IMAGE: "sha256:cuda"}.get(image)
+
+    monkeypatch.setattr(vllm_backend, "_runtime", lambda: "podman")
+    monkeypatch.setattr(vllm_backend, "image_id", image_id)
+    llama = vllm_backend.ContainerBackend("llamacpp")
+    assert llama.version("all-gpu") == "sha256:cuda"
+    assert llama.version("all-gpu") == "sha256:cuda"
+    assert llama.version("ram-resident") is None  # CPU image not pulled
+    assert calls == [images.LLAMACPP_CUDA_IMAGE, images.LLAMACPP_IMAGE]
+    monkeypatch.setattr(vllm_backend, "_runtime", lambda: None)
+    assert vllm_backend.ContainerBackend("vllm").version("all-gpu") is None
+
+
+# FS-007.6.19
+@pytest.mark.parametrize(
+    ("out", "version"),
+    [("colibri 1.4.2\n", "1.4.2"), ("colibri unknown\n", None), ("", None)],
+)
+def test_colibri_version(monkeypatch, tmp_path, out, version):
+    import subprocess
+
+    seen = []
+
+    def run(args, **kw):
+        seen.append((args, kw.get("timeout")))
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(colibri, "find_coli", lambda config: tmp_path / "coli")
+    monkeypatch.setattr(colibri.subprocess, "run", run)
+    b = colibri.ColibriBackend(config={})
+    assert b.version("stream-experts") == version
+    b.version("ram-resident")
+    assert seen == [([str(tmp_path / "coli"), "--version"], 5)]
+
+
+def test_colibri_version_when_coli_fails(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(colibri, "find_coli", lambda config: tmp_path / "coli")
+    monkeypatch.setattr(colibri.subprocess, "run", boom)
+    assert colibri.ColibriBackend(config={}).version("stream-experts") is None
+    monkeypatch.setattr(colibri, "find_coli", lambda config: None)
+    assert colibri.ColibriBackend(config={}).version("stream-experts") is None

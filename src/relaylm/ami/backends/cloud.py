@@ -26,6 +26,9 @@ class CloudBackend:
     def stop(self) -> None:
         pass
 
+    def version(self, policy: str) -> str | None:
+        return None
+
     def endpoint(self) -> str:
         from relaylm.cloud.run import router_target
         from relaylm.config.loader import load_config

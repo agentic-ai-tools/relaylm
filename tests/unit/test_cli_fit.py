@@ -239,3 +239,19 @@ def test_download_space_is_judged_per_model(machine, monkeypatch):
     assert "not on disk" not in result.output
     rows = {r["model"]: r for r in json.loads(_fit(machine, "--json").output)["models"]}
     assert rows["moe-700b"]["on_disk"] is True and "download_gb" not in rows["moe-700b"]
+
+
+# FS-005.6.16
+def test_a_model_no_backend_runs_is_modeled_despite_logged_speeds(
+    machine, monkeypatch, tmp_path
+):
+    from relaylm.ami import telemetry
+
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path / "log")
+    telemetry.record({"hardware": "", "model": "dense-7b", "backend": "vllm",
+                      "policy": "all-gpu", "context": MIN_CONTEXT_TOKENS,
+                      "decode_tps": 999.0, "outcome": "ok"})  # fmt: skip
+    machine["backends"] = {}
+    data = json.loads(_fit(machine, "--json").output)
+    row = next(r for r in data["models"] if r["model"] == "dense-7b")
+    assert row["basis"] == "modeled"

@@ -72,6 +72,21 @@ def image_exists(runtime: str, image: str) -> bool:
         return False
 
 
+def image_id(runtime: str, image: str) -> str | None:
+    """The local image's ID, which changes with every pull; None if not pulled."""
+    try:
+        result = subprocess.run(
+            [runtime, "image", "inspect", "--format", "{{.Id}}", image],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    out = result.stdout.strip()
+    return out if result.returncode == 0 and out else None
+
+
 def run_container(
     runtime: str,
     image: str,

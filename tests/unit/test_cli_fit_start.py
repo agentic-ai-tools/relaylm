@@ -47,6 +47,9 @@ class Stub:
     def endpoint(self):
         return self.url
 
+    def version(self, policy):
+        return None
+
 
 @pytest.fixture
 def machine(monkeypatch, tmp_path):

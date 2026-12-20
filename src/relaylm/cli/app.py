@@ -219,7 +219,9 @@ def _start_router(
     return mgr.endpoint_url, saved
 
 
-def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
+def _logged_speed(
+    model: str, backend: str, gpu: bool, version: str | None = None
+) -> float | None:
     """The newest speed measured for `model` as setup serves it: same backend,
     same policy, this machine. A CPU run never decides for a GPU server."""
     from relaylm.ami import profiler, telemetry
@@ -233,7 +235,8 @@ def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
     # fit --start logs a speed under the key of the disk the model is on.
     for name in names:
         key = profiler.hardware_key(_model_disk(name, folder)[0])
-        if (tps := telemetry.latest_speed([name], key, backend, policy)) is not None:
+        tps = telemetry.latest_speed([name], key, backend, policy, version)
+        if tps is not None:
             return tps
     return None
 
@@ -428,7 +431,7 @@ def setup(
     """Bootstrap the local AI routing environment."""
     from relaylm.config.backup import create_backup
     from relaylm.config.loader import load_config, save_config
-    from relaylm.container.runtime import detect_runtime
+    from relaylm.container.runtime import detect_runtime, image_id
     from relaylm.hardware.detector import detect
     from relaylm.models.access import check_access, gated_help
     from relaylm.models.registry import REGISTRY, ModelSpec
@@ -907,7 +910,12 @@ def setup(
                 workers=workers,
                 team=team,
                 on_gpu=use_gpu,  # what the model server was started with
-                predicted_tok_s=_logged_speed(selected_specs[0].name, backend, use_gpu),
+                predicted_tok_s=_logged_speed(
+                    selected_specs[0].name,
+                    backend,
+                    use_gpu,
+                    image_id(rt, manager.image),  # the engine version it runs
+                ),
             )
             if started is None:
                 raise typer.Exit(code=1)
@@ -1159,7 +1167,6 @@ def fit(
 
     from relaylm.ami import analyzer, backends, catalog
     from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
-    from relaylm.ami.telemetry import TelemetryHistory
     from relaylm.config.loader import load_config
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -1174,7 +1181,6 @@ def fit(
     topo = _ami_topology(model_dir)
     folder = _ami_folder(model_dir)
     by_device = {profiler.device(folder): topo}  # one probe per disk
-    history = TelemetryHistory()  # measured speeds from any backend
     engines = _engines(model_dir)
 
     # (arch, hardware plan, its estimate, why none, backend's choice, reasons)
@@ -1204,7 +1210,8 @@ def fit(
     for arch in archs:
         here, on_disk = _model_topology(arch.name, folder, by_device)
         space[arch.name] = (on_disk, here.storage.free_gb)
-        best = plan_best(arch, here, MIN_CONTEXT_TOKENS, history)
+        # Hardware alone: modeled, since speeds belong to a backend (FS-005.3.19).
+        best = plan_best(arch, here, MIN_CONTEXT_TOKENS)
         if best is None:
             fits = any(plan_policies(arch, here, MIN_CONTEXT_TOKENS).values())
             why = "not enough data" if fits else "does not fit"
@@ -1442,10 +1449,9 @@ def _engines(model_dir: Path | None) -> list[tuple[Any, Any]]:
     """The local backends with their own measured speeds; the order breaks ties."""
     from relaylm.ami import backends, telemetry
 
-    return [
-        (backends.get_backend(name, model_dir), telemetry.TelemetryHistory(name))
-        for name in ("vllm", "llamacpp", "colibri")
-    ]
+    names = ("vllm", "llamacpp", "colibri")
+    engines = [backends.get_backend(n, model_dir) for n in names]
+    return [(b, telemetry.TelemetryHistory(b.name, b.version)) for b in engines]
 
 
 def _model_disk(name: str, folder: Path) -> tuple[Path, bool]:
@@ -1559,6 +1565,10 @@ def _start_on_best_backend(
                 "modeled_io_s": est.io_s,
                 "active_params_b": arch.active_params_b,
                 "estimator_version": estimator.ESTIMATOR_VERSION,
+                # What identifies a comparable run (FS-007.3.19).
+                "backend_version": backend.version(plan.policy),
+                "quant": arch.quant[0],
+                "cache_gb": plan.cache_gb,
                 **costs,
             }
         )
