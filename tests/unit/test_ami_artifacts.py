@@ -71,3 +71,11 @@ def test_search_roots(monkeypatch, tmp_path):
         tmp_path / "hfhome" / "hub",
     ]
     assert len(roots) == len(set(roots))
+
+
+def test_registry_gguf_names_find_their_gguf_repo(tmp_path):
+    # The catalog names a registry GGUF "<model> <quant>"; its file lives in
+    # the model's -GGUF repo.
+    flat = tmp_path / "Qwen_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf"
+    flat.write_text("")
+    assert local_artifact("Qwen/Qwen3-8B Q4_K_M", [tmp_path]) == flat

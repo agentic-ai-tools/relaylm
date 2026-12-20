@@ -227,9 +227,14 @@ def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
     spec = find(model)
     # fit names a llama.cpp model "<name> <quant>"; vLLM by its name.
     names = [model, f"{spec.name} {spec.gguf_quant}"] if spec and spec.gguf else [model]
-    key = profiler.hardware_key(_ami_folder(None, check=False))
+    folder = _ami_folder(None, check=False)
     policy = "all-gpu" if gpu else "ram-resident"
-    return telemetry.latest_speed(names, key, backend, policy)
+    # fit --start logs a speed under the key of the disk the model is on.
+    for name in names:
+        key = profiler.hardware_key(_model_disk(name, folder)[0])
+        if (tps := telemetry.latest_speed([name], key, backend, policy)) is not None:
+            return tps
+    return None
 
 
 def _refresh_router(config: dict[str, Any], predicted_tok_s: float | None) -> bool:
@@ -1163,7 +1168,11 @@ def fit(
     except (TypeError, ValueError):
         typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
         raise typer.Exit(code=1) from None
+    from relaylm.ami import profiler
+
     topo = _ami_topology(model_dir)
+    folder = _ami_folder(model_dir)
+    by_device = {profiler.device(folder): topo}  # one probe per disk
     history = TelemetryHistory()  # measured speeds from any backend
     engines = _engines(model_dir)
 
@@ -1188,14 +1197,19 @@ def fit(
                 failures.append((name, str(exc)))
     else:
         archs = catalog.candidates()
+    # Per model: whether its files are on disk, and the free GB where they are
+    # or would be downloaded. Judged per model, never summed (FS-005.3.15).
+    space: dict[str, tuple[bool, float]] = {}
     for arch in archs:
-        best = plan_best(arch, topo, MIN_CONTEXT_TOKENS, history)
+        here, on_disk = _model_topology(arch.name, folder, by_device)
+        space[arch.name] = (on_disk, here.storage.free_gb)
+        best = plan_best(arch, here, MIN_CONTEXT_TOKENS, history)
         if best is None:
-            fits = any(plan_policies(arch, topo, MIN_CONTEXT_TOKENS).values())
+            fits = any(plan_policies(arch, here, MIN_CONTEXT_TOKENS).values())
             why = "not enough data" if fits else "does not fit"
             rows.append((arch, None, None, why, None, {}))
         else:
-            choice, reasons = backends.pick(arch, topo, MIN_CONTEXT_TOKENS, engines)
+            choice, reasons = backends.pick(arch, here, MIN_CONTEXT_TOKENS, engines)
             rows.append((arch, best[0], best[1], "", choice, reasons))
     # The largest model a backend here can run, and the largest the hardware fits.
     runnable = {r[0].name: r[4] for r in rows if r[4]}
@@ -1205,10 +1219,14 @@ def fit(
     if as_json:
         out = []
         for arch, plan, est, why, choice, reasons in rows:
+            on_disk, free = space[arch.name]
             row: dict[str, Any] = {
                 "model": arch.name,
                 "total_params_b": arch.total_params_b,
+                "on_disk": on_disk,
             }
+            if not on_disk:
+                row |= {"download_gb": arch.weights_gb, "free_gb": free}
             if plan is None or est is None:
                 row["problem"] = why
             else:
@@ -1250,18 +1268,24 @@ def fit(
             )
             for name, reason in reasons.items():
                 typer.echo(f"      {name}: {reason}")
-            continue
-        backend, plan, est = choice
-        low, high = est.decode_tps
-        load = f"load {est.load_s:.0f}s" if est.load_s is not None else "load ?"
-        tiers = "  ".join(
-            f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
-        )
-        typer.echo(
-            f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
-            f"{backend.name:<8}  "
-            f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
-        )
+        else:
+            backend, plan, est = choice
+            low, high = est.decode_tps
+            load = f"load {est.load_s:.0f}s" if est.load_s is not None else "load ?"
+            tiers = "  ".join(
+                f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
+            )
+            typer.echo(
+                f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
+                f"{backend.name:<8}  "
+                f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
+            )
+        on_disk, free = space[arch.name]
+        if not on_disk and arch.weights_gb > free:
+            typer.echo(
+                f"      not on disk: download needs {arch.weights_gb:.0f} GB, "
+                f"{free:.0f} GB free in {folder}"
+            )
     for name, why in failures:
         typer.echo(f"  {name:<{width}}  {why}")
     typer.echo("")
@@ -1409,6 +1433,31 @@ def _engines(model_dir: Path | None) -> list[tuple[Any, Any]]:
     ]
 
 
+def _model_disk(name: str, folder: Path) -> tuple[Path, bool]:
+    """The folder holding `name`'s files, and whether they are there; a model
+    not on disk is placed where it would be downloaded (FS-005.3.14)."""
+    from relaylm.ami import artifacts
+
+    where = artifacts.local_artifact(name, artifacts.search_roots(folder))
+    if where is None:
+        return folder, False
+    return (where if where.is_dir() else where.parent), True
+
+
+def _model_topology(
+    name: str, folder: Path, by_device: dict[int, "MemoryTopology"]
+) -> tuple["MemoryTopology", bool]:
+    """The topology of the disk holding `name`'s files, and whether they are
+    there; one probe per disk."""
+    from relaylm.ami import profiler
+
+    disk, on_disk = _model_disk(name, folder)
+    dev = profiler.device(disk)
+    if dev not in by_device:
+        by_device[dev] = profiler.profile_topology(disk)
+    return by_device[dev], on_disk
+
+
 def _no_backend(name: str, reasons: dict[str, str]) -> None:
     from relaylm.ami.backends import colibri
 
@@ -1434,7 +1483,7 @@ def _start_on_best_backend(
     attempts: list[str] = []
     for _ in range(_START_ATTEMPTS):
         # Read free RAM, VRAM and disk again: other programs may have changed them.
-        topo = _ami_topology(model_dir)
+        topo, _ = _model_topology(arch.name, _ami_folder(model_dir), {})
         pick, reasons = backends.pick(arch, topo, context, engines, tried)
         if pick is None:
             if attempts:

@@ -7,6 +7,8 @@ import re
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
+from relaylm.models.registry import find
+
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
@@ -32,6 +34,8 @@ def local_artifact(model: str, roots: Sequence[Path]) -> Path | None:
     if local.exists():
         return local
     name, _, quant = model.partition(" ")
+    if quant and (spec := find(name)) and spec.gguf:
+        name = spec.gguf.rsplit("/", 1)[0]  # the catalog's "<model> <quant>"
     parts = name.split("/")
     if len(parts) < 2:
         return None

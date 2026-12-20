@@ -5,7 +5,9 @@ Same arguments and signature as setup, so a running container is reused."""
 import functools
 import os
 import shutil
+from pathlib import Path
 
+from relaylm.ami import artifacts
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import Capabilities, LaunchSpec, answers
 from relaylm.ami.planner import Plan
@@ -73,7 +75,29 @@ class ContainerBackend:
                     f"({installed} info failed)"
                 )
             return "no container runtime (install Podman or Docker)"
-        return None
+        return self._download_problem(self._spec(arch))
+
+    def _download_problem(self, spec: ModelSpec | None) -> str | None:
+        """Why the server cannot download the model: too little free space in
+        the cache the containers mount. None when cached (FS-006.3.20)."""
+        if spec is None:
+            return None
+        cache = Path.home() / ".cache" / "huggingface"
+        if self.llamacpp and spec.gguf:
+            name, need = f"{spec.name} {spec.gguf_quant}", spec.gguf_gb
+        else:
+            name, need = spec.name, spec.weights_gb
+        if artifacts.local_artifact(name, [cache / "hub", cache / "llama.cpp"]):
+            return None
+        # The cache may not exist yet: the download creates it on its disk.
+        existing = next(p for p in (cache, *cache.parents) if p.exists())
+        free = shutil.disk_usage(existing).free / 1e9
+        if free >= need:
+            return None
+        return (
+            f"{self.name} must download {need:.0f} GB into ~/.cache/huggingface; "
+            f"{free:.0f} GB is free"
+        )
 
     def configure(self, arch: ModelArchitecture, plan: Plan) -> LaunchSpec:
         spec = self._spec(arch)

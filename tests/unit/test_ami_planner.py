@@ -102,14 +102,13 @@ def test_dense_never_streams():
     assert plan_policies(DENSE_7B, topo(), CTX)["stream-experts"] is None
 
 
-# FS-005.6.2
+# FS-005.6.11
 @pytest.mark.parametrize("model", [DENSE_7B, MOE_700B, arch(total=14.0, bits=8.0)])
 @pytest.mark.parametrize("t", [topo(), topo(vram=0), topo(vram=24, ram=64)])
 def test_plans_stay_within_budgets(model, t):
     budgets = {
         "gpu": (t.gpus[0].vram_free_gb if t.gpus else 0) * SAFETY_MARGIN,
         "ram": t.ram_free_gb * SAFETY_MARGIN,
-        "nvme": t.storage.free_gb,
     }
     for plan in plan_policies(model, t, CTX).values():
         if plan is None:
@@ -118,7 +117,7 @@ def test_plans_stay_within_budgets(model, t):
             assert plan.tier_gb(tier) <= budget + 1e-9, (plan.policy, tier)
 
 
-# FS-005.6.2
+# FS-005.6.11
 @pytest.mark.parametrize("kind", ["hdd", "network", "windows-mount"])
 def test_slow_disks_do_not_stream(kind):
     assert plan_policies(MOE_700B, topo(kind=kind), CTX)["stream-experts"] is None
@@ -243,3 +242,10 @@ def test_tie_on_size_goes_to_faster():
     a, b = arch("a", total=30.0), arch("b", total=30.0)
     rows = [(a, plan_for(a), est(3)), (b, plan_for(b), est(9))]
     assert largest_useful(rows, 2.0)[0].name == "b"
+
+
+# FS-005.6.11
+def test_a_model_on_disk_streams_with_little_free_space():
+    # The experts are read where the files are; they take no new space.
+    plan = plan_policies(MOE_700B, topo(disk=10.0), CTX)["stream-experts"]
+    assert plan is not None and plan.tier_gb("nvme") > 10.0

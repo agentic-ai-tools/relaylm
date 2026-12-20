@@ -17,7 +17,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from relaylm.ami.gpu_table import GPU_BANDWIDTH_GBS, UNLISTED_NVIDIA_GBS
 from relaylm.config.loader import CONFIG_DIR
@@ -237,7 +237,7 @@ def _timed_reads(path: Path, size: int, deadline: float) -> tuple[Measure, Measu
             fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         start = time.perf_counter()
         read = 0
-        while chunk := os.read(fd, 1 << 20):
+        while read < size and (chunk := os.read(fd, min(1 << 20, size - read))):
             read += len(chunk)
             _check_deadline(deadline)
         seq = Measure(read / (time.perf_counter() - start) / 1e9, "measured")
@@ -268,15 +268,47 @@ def _writable_on_same_disk(model_dir: Path) -> Path | None:
     return None
 
 
+def _model_file(model_dir: Path, size: int) -> Path | None:
+    """The largest weights file in model_dir, when it holds at least `size`."""
+    files = [
+        f.resolve()
+        for pattern in ("*.gguf", "*.safetensors")
+        for f in model_dir.glob(pattern)
+        if f.is_file()
+    ]
+    biggest = max(files, key=lambda f: f.stat().st_size, default=None)
+    return biggest if biggest and biggest.stat().st_size >= size else None
+
+
+def _no_page_cache_bypass(size: int) -> bool:
+    # Without a way to drop the page cache a file that fits in RAM reads back
+    # from memory, which says nothing about the disk.
+    return not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9
+
+
+def storage_read_in_place(
+    model_dir: Path, size: int = STORAGE_PROBE_BYTES
+) -> tuple[Measure, Measure]:
+    """(sequential GB/s, random 4 KiB IOPS) from the model's own largest file,
+    writing nothing: for a model on a disk too full for the probe file."""
+    existing = _model_file(model_dir, size)
+    if existing is None or _no_page_cache_bypass(size):
+        return UNKNOWN, UNKNOWN
+    try:
+        return _timed_reads(
+            existing, size, time.perf_counter() + _STORAGE_PROBE_LIMIT_S
+        )
+    except OSError:
+        return UNKNOWN, UNKNOWN
+
+
 def storage_read(
     model_dir: Path, size: int = STORAGE_PROBE_BYTES
 ) -> tuple[Measure, Measure]:
     """(sequential GB/s, random 4 KiB IOPS) from a temporary file in model_dir."""
     if shutil.disk_usage(model_dir).free < 2 * (1 << 30) + size:
         return UNKNOWN, UNKNOWN
-    # Without a way to drop the page cache a file that fits in RAM reads back
-    # from memory, which says nothing about the disk.
-    if not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9:
+    if _no_page_cache_bypass(size):
         return UNKNOWN, UNKNOWN
     probe_dir = _writable_on_same_disk(model_dir)
     if probe_dir is None:
@@ -308,29 +340,43 @@ def _safe(fn: Callable[[], T], default: T) -> T:
 
 
 def _cache_key(model_dir: Path, gpu_names: list[str]) -> str:
-    dev = _safe(lambda: os.stat(model_dir).st_dev, 0)
+    dev = device(model_dir)
     # Bump the version when a probe changes, so old results are measured again.
     return "|".join([_PROBE_VERSION, _cpu_model(), *gpu_names, str(dev)])
 
 
+def _cache_entries() -> dict[str, Any]:
+    """Entries by key; one per disk. The old one-entry file reads as empty."""
+    try:
+        entries = json.loads((CONFIG_DIR / CACHE_FILE).read_text())["entries"]
+        return entries if isinstance(entries, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
 def _load_cache(key: str) -> dict[str, float] | None:
     try:
-        data = json.loads((CONFIG_DIR / CACHE_FILE).read_text())
-        if data["key"] == key and time.time() - data["at"] < CACHE_MAX_AGE_S:
-            return {k: float(data["values"][k]) for k in ("ram", "seq", "iops")}
-    except (OSError, ValueError, KeyError, TypeError):
+        entry = _cache_entries()[key]
+        if time.time() - entry["at"] < CACHE_MAX_AGE_S:
+            return {k: float(entry["values"][k]) for k in ("ram", "seq", "iops")}
+    except (KeyError, ValueError, TypeError):
         pass
     return None
 
 
 def _save_cache(key: str, values: dict[str, float]) -> None:
+    entries = _cache_entries()
+    entries[key] = {"at": time.time(), "values": values}
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        (CONFIG_DIR / CACHE_FILE).write_text(
-            json.dumps({"key": key, "at": time.time(), "values": values})
-        )
+        (CONFIG_DIR / CACHE_FILE).write_text(json.dumps({"entries": entries}))
     except OSError:
         pass
+
+
+def device(path: Path) -> int:
+    """The storage device holding `path`; 0 when it cannot be read."""
+    return _safe(lambda: os.stat(path).st_dev, 0)
 
 
 def _links() -> list[tuple[str, int | None, int | None]]:
@@ -359,6 +405,13 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         ram_bw = _safe(ram_bandwidth, UNKNOWN)
         seq, iops = _safe(lambda: storage_read(model_dir), (UNKNOWN, UNKNOWN))
         in_time = time.monotonic() - start <= _MAX_CACHEABLE_PROBE_S
+        if seq.value is None:
+            # A full disk: read the model's own file. Pages another program has
+            # mapped stay in memory and read too fast, so this is never cached.
+            seq, iops = _safe(
+                lambda: storage_read_in_place(model_dir), (UNKNOWN, UNKNOWN)
+            )
+            in_time = False
         values = {"ram": ram_bw.value, "seq": seq.value, "iops": iops.value}
         known = {k: v for k, v in values.items() if v is not None}
         # A failure may be temporary (a full disk), so it is tried again.

@@ -244,7 +244,8 @@ def test_cache_ignored_for_other_gpu_and_when_old(stubbed, monkeypatch, tmp_path
     assert stubbed["ram"] == 2
     path = tmp_path / "cfg" / "hardware.json"
     data = json.loads(path.read_text())
-    data["at"] = time.time() - 31 * 86400
+    for entry in data["entries"].values():
+        entry["at"] = time.time() - 31 * 86400
     path.write_text(json.dumps(data))
     profile_topology(tmp_path)
     assert stubbed["ram"] == 3
@@ -272,7 +273,10 @@ def test_failed_probe_is_not_cached(stubbed, monkeypatch, tmp_path):
 def test_damaged_cache_is_ignored(stubbed, tmp_path, values):
     profile_topology(tmp_path)
     path = tmp_path / "cfg" / "hardware.json"
-    path.write_text(json.dumps({**json.loads(path.read_text()), "values": values}))
+    data = json.loads(path.read_text())
+    for entry in data["entries"].values():
+        entry["values"] = values
+    path.write_text(json.dumps(data))
     assert profile_topology(tmp_path).ram_bandwidth_gbs.value == 40.0
     assert stubbed["ram"] == 2
 
@@ -307,3 +311,84 @@ def test_storage_probe_uses_a_writable_parent_on_the_same_disk(tmp_path, monkeyp
     profiler.storage_read(locked, size=1 << 20)
     assert used == [tmp_path]
     assert list(tmp_path.iterdir()) == [locked]
+
+
+# FS-003.6.13
+def test_two_disks_keep_their_own_cache_entries(stubbed, monkeypatch, tmp_path):
+    monkeypatch.setattr(profiler, "_cache_key", lambda d, gpus: str(d))
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    for d in ("a", "b", "a", "b"):
+        profile_topology(tmp_path / d)
+    assert stubbed["storage"] == 2
+
+
+def test_old_one_entry_cache_is_measured_again(stubbed, tmp_path):
+    path = tmp_path / "cfg" / "hardware.json"
+    path.parent.mkdir()
+    key = profiler._cache_key(tmp_path, ["NVIDIA GeForce RTX 3060 Ti"])
+    values = {"ram": 1.0, "seq": 1.0, "iops": 1.0}
+    path.write_text(json.dumps({"key": key, "at": time.time(), "values": values}))
+    assert profile_topology(tmp_path).ram_bandwidth_gbs.value == 40.0
+
+
+def _tight(monkeypatch):
+    class Usage:
+        free = 2 << 30  # under 2 GiB + any probe file
+
+    monkeypatch.setattr(profiler.shutil, "disk_usage", lambda p: Usage)
+
+
+# FS-003.6.14
+@pytest.mark.skipif(
+    not hasattr(os, "posix_fadvise"), reason="cannot drop the page cache here"
+)
+def test_tight_disk_reads_the_model_file_instead(tmp_path, monkeypatch):
+    _tight(monkeypatch)
+    weights = tmp_path / "model-00001-of-00002.safetensors"
+    body = os.urandom(3 << 20)
+    weights.write_bytes(body)
+    (tmp_path / "config.json").write_text("{}")
+    read = []
+    real_read = os.read
+    monkeypatch.setattr(
+        profiler.os, "read", lambda fd, n: read.append(n) or real_read(fd, n)
+    )
+    assert profiler.storage_read(tmp_path, size=1 << 20) == (UNKNOWN, UNKNOWN)
+    seq, iops = profiler.storage_read_in_place(tmp_path, size=1 << 20)
+    assert seq.source == iops.source == "measured"
+    assert sum(read) == 1 << 20  # stops at the probe size
+    assert weights.read_bytes() == body
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "config.json",
+        weights.name,
+    ]
+
+
+# FS-003.6.14
+def test_tight_disk_without_a_big_model_file_is_unknown(tmp_path, monkeypatch):
+    _tight(monkeypatch)
+    (tmp_path / "small.gguf").write_bytes(b"x" * 1024)
+    assert profiler.storage_read_in_place(tmp_path, size=1 << 20) == (
+        UNKNOWN,
+        UNKNOWN,
+    )
+    assert [p.name for p in tmp_path.iterdir()] == ["small.gguf"]
+
+
+# FS-003.6.14
+def test_in_place_figures_are_used_but_not_cached(stubbed, monkeypatch, tmp_path):
+    # Pages another program maps stay in memory, so a read of the model file
+    # can be too fast: it is not kept for 30 days.
+    monkeypatch.setattr(profiler, "storage_read", lambda d: (UNKNOWN, UNKNOWN))
+    calls = []
+
+    def in_place(d):
+        calls.append(d)
+        return Measure(3.0, "measured"), Measure(1000.0, "measured")
+
+    monkeypatch.setattr(profiler, "storage_read_in_place", in_place)
+    assert profile_topology(tmp_path).storage.seq_read_gbs.value == 3.0
+    assert not (tmp_path / "cfg" / "hardware.json").exists()
+    profile_topology(tmp_path)
+    assert len(calls) == 2

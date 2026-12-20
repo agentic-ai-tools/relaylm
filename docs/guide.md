@@ -449,6 +449,15 @@ model the hardware fits, so you know what installing a backend or downloading
 the model would get you. In `--json`, each row has `backend` (or `null`) and
 `backend_problems`, and `largest_fit` names that bigger model.
 
+Disk speed is measured on the disk each model's files are on (found as
+Colibrì finds them, see below), or on `ami.model_dir`'s disk for a model not
+downloaded yet. A model already on disk needs no free space to stream from it.
+A model not on disk whose download would not fit gets a line such as
+`not on disk: download needs 410 GB, 300 GB free in ~/.cache/huggingface`;
+each model is judged on its own. When the disk is too full for the 1 GiB speed
+test file, the speed is read from the model's own file instead, without
+writing anything.
+
 The speeds are estimates from memory and disk bandwidth, shown as ranges and
 labelled `modeled`. Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);

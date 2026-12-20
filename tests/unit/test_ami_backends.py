@@ -308,3 +308,51 @@ def test_container_runtime_is_probed_once(monkeypatch):
         "podman",
     ]
     assert calls == [1]  # `podman info` once for both container backends
+
+
+# FS-006.6.22
+def test_storage_needs_differ_by_backend(podman, monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HF_HOME", raising=False)
+
+    class Usage:
+        free = 2e9
+
+    monkeypatch.setattr(vllm_backend.shutil, "disk_usage", lambda p: Usage)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: Path("/usr/bin/coli"))
+    monkeypatch.setattr(colibri.sys, "platform", "linux")
+    spec = find("Qwen/Qwen3-8B-AWQ")
+    model = arch(spec.name, total=spec.params_b)
+    plan = Plan("ram-resident", CTX, (("resident", "ram", spec.weights_gb),))
+    gpu_plan = Plan("all-gpu", CTX, (("resident", "gpu", spec.weights_gb),))
+    vllm, coli = backends.get_backend("vllm"), colibri.ColibriBackend(config={})
+    why = vllm.can_run(model, gpu_plan)
+    assert f"vllm must download {spec.weights_gb:.0f} GB" in why
+    assert "2 GB is free" in why
+    assert "no copy of" in coli.can_run(model, plan)
+    hub = tmp_path / ".cache" / "huggingface" / "hub"
+    snap = hub / "models--Qwen--Qwen3-8B-AWQ" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    assert vllm.can_run(model, gpu_plan) is None  # cached: nothing to download
+    assert coli.can_run(model, plan) is None
+
+
+# FS-006.6.22
+def test_llamacpp_finds_its_cached_gguf(podman, monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    class Usage:
+        free = 1e9
+
+    monkeypatch.setattr(vllm_backend.shutil, "disk_usage", lambda p: Usage)
+    spec = find("Qwen/Qwen3-8B")
+    model = arch(f"{spec.name} {spec.gguf_quant}", total=spec.params_b)
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", spec.gguf_gb),))
+    llama = backends.get_backend("llamacpp")
+    assert f"llamacpp must download {spec.gguf_gb:.0f} GB" in llama.can_run(model, plan)
+    cache = tmp_path / ".cache" / "huggingface" / "llama.cpp"
+    cache.mkdir(parents=True)
+    (cache / "Qwen_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf").write_text("")
+    assert llama.can_run(model, plan) is None

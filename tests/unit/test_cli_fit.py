@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from relaylm.ami import analyzer, backends, catalog, profiler
+from relaylm.ami import analyzer, artifacts, backends, catalog, profiler
 from relaylm.cli.app import app
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -188,3 +188,53 @@ def test_each_row_takes_the_plan_a_backend_runs(machine):
         "moe-700b": "colibri",
     }
     assert data["largest_useful"] == data["largest_fit"] == "moe-700b"
+
+
+def _on_disk(monkeypatch, where):
+    """Model files found at `where[name]`; a path under 'other' is another disk."""
+    monkeypatch.setattr(artifacts, "local_artifact", lambda n, roots: where.get(n))
+    monkeypatch.setattr(profiler, "device", lambda p: 2 if "other" in str(p) else 1)
+
+
+# FS-005.6.12
+def test_a_model_is_planned_on_the_disk_it_is_on(machine, monkeypatch):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    other = machine["dir"] / "other"
+    _on_disk(monkeypatch, {"dense-7b": other / "dense", "moe-700b": other / "moe"})
+    for d in ("dense", "moe"):
+        (other / d).mkdir(parents=True)
+    profiled = []
+
+    def profile(model_dir, refresh=False):
+        profiled.append(Path(model_dir))
+        return topo(kind="windows-mount" if "other" in str(model_dir) else "nvme")
+
+    monkeypatch.setattr(profiler, "profile_topology", profile)
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    moe = next(ln for ln in result.output.splitlines() if "moe-700b" in ln)
+    assert "does not fit" in moe  # no streaming from a Windows drive
+    assert len([d for d in profiled if "other" in str(d)]) == 1  # one probe a disk
+
+
+# FS-005.6.13
+def test_download_space_is_judged_per_model(machine, monkeypatch):
+    machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
+    machine["topo"] = topo(disk=50.0)
+    need = MOE_700B.weights_gb
+    result = _fit(machine)
+    assert result.exit_code == 0, result.output
+    assert f"not on disk: download needs {need:.0f} GB, 50 GB free in" in result.output
+    data = json.loads(_fit(machine, "--json").output)
+    rows = {r["model"]: r for r in data["models"]}
+    assert rows["moe-700b"]["on_disk"] is False
+    assert rows["moe-700b"]["download_gb"] == need
+    # Each model is judged alone: the 7B does not use up the space.
+    assert rows["moe-700b"]["free_gb"] == rows["dense-7b"]["free_gb"] == 50.0
+    assert data["largest_fit"] == "moe-700b"  # still fits the hardware
+    _on_disk(monkeypatch, {"moe-700b": machine["dir"] / "moe"})
+    (machine["dir"] / "moe").mkdir()
+    result = _fit(machine)
+    assert "not on disk" not in result.output
+    rows = {r["model"]: r for r in json.loads(_fit(machine, "--json").output)["models"]}
+    assert rows["moe-700b"]["on_disk"] is True and "download_gb" not in rows["moe-700b"]

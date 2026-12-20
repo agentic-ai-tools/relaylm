@@ -47,13 +47,17 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
   > Deprecated by [FS-003.3.9](FS-003-ami-hardware-profiler.md) on 2026-12-17.
 - **FS-003.3.6** The storage `kind` is `nvme`, `ssd`, `hdd`, `network` or `unknown`; a `model_dir` under `/mnt/<drive>` on WSL2 has kind `windows-mount`, which the planner treats as slow.
 - **FS-003.3.7** Measured and nominal figures are cached in `hardware.json` under the config directory, keyed by CPU model, GPU names and the storage device, and reused for 30 days. Free RAM, free VRAM and free disk are read live on every call. `profile_topology(model_dir, refresh=True)` ignores the cache.
+  > Deprecated by [FS-003.3.13](FS-003-ami-hardware-profiler.md) on 2026-12-20.
 - **FS-003.3.8** `detect()` and `HardwareProfile` keep their current fields, signatures and results.
 - **FS-003.3.9** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
   > Deprecated by [FS-003.3.11](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.3.10** The storage probe writes a temporary file of at least 1 GiB in `model_dir`, or, when `model_dir` is not writable, in its nearest writable parent folder on the same disk; reads it back sequentially and with 4 KiB random reads; then deletes it, including when the probe fails. It skips the probe, as `unknown`, when the free space is under 2 GiB plus the file size, when no such folder exists, or when the page cache cannot be bypassed (`O_DIRECT` or an equivalent) and the file would fit in free RAM.
+  > Deprecated by [FS-003.3.14](FS-003-ami-hardware-profiler.md) on 2026-12-20.
 - **FS-003.3.11** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; an NVIDIA name not in the table gives a conservative 250 GB/s, also `nominal`, and any other name gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
   > Deprecated by [FS-003.3.12](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.3.12** GPU memory bandwidth comes from a table keyed by the name `nvidia-smi` reports, and is `nominal`; a name not in the table gives a conservative 250 GB/s, also `nominal`, and a GPU whose name `nvidia-smi` did not report gives `unknown`. PCIe bandwidth is computed from the maximum link generation and the current link width that `nvidia-smi` reports, and is `nominal`.
+- **FS-003.3.13** Measured and nominal figures are cached in `hardware.json` under the config directory, one entry per key (CPU model, GPU names and the storage device), each reused for 30 days, so profiling a second disk does not evict the first. Free RAM, free VRAM and free disk are read live on every call. `profile_topology(model_dir, refresh=True)` ignores the cache. A `hardware.json` in the earlier one-entry form is treated as empty.
+- **FS-003.3.14** The storage probe writes a temporary file of at least 1 GiB in `model_dir`, or, when `model_dir` is not writable, in its nearest writable parent folder on the same disk; reads at most the file size back sequentially and with 4 KiB random reads; then deletes it, including when the probe fails. When the free space is under 2 GiB plus the file size, or no writable folder exists, it instead reads, without writing, the first bytes of the largest `.gguf` or `.safetensors` file (following links) in `model_dir`, when that file is at least the probe size (`storage_read_in_place`); with no such file the figures are `unknown`. Figures read from a model file are never cached: pages another program maps (llama.cpp maps GGUF files) stay in memory and read too fast. It is also `unknown` when the page cache cannot be bypassed (`O_DIRECT` or an equivalent) and the file would fit in free RAM.
 
 ## 4. Design
 
@@ -86,9 +90,12 @@ The test file is created with mode 0600 inside the model directory and removed i
   > Deprecated by [FS-003.6.11](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.6.9** Verifies FS-003.3.10. With `model_dir` not writable, the storage probe writes its file in the parent folder on the same disk and removes it afterwards.
 - **FS-003.6.10** Verifies FS-003.3.10. After the storage probe, with the read step stubbed to raise, the temporary file does not exist. With free space under 2 GiB plus the file size, no file is created and the storage figures are `unknown`.
+  > Deprecated by [FS-003.6.14](FS-003-ami-hardware-profiler.md) on 2026-12-20.
 - **FS-003.6.11** Verifies FS-003.3.11. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted NVIDIA name gives a nominal 250 GB/s and a non-NVIDIA name gives `unknown` bandwidth.
   > Deprecated by [FS-003.6.12](FS-003-ami-hardware-profiler.md) on 2026-12-18.
 - **FS-003.6.12** Verifies FS-003.3.12. A GPU named `NVIDIA GeForce RTX 3060 Ti` with link Gen4 x16 gives a nominal memory bandwidth from the table and a PCIe bandwidth of 31.5 GB/s (Gen4 x16, rounded to one decimal), also when its idle link currently reports Gen1; an unlisted name such as `Tesla P40` gives a nominal 250 GB/s and an unreported name gives `unknown` bandwidth.
+- **FS-003.6.13** Verifies FS-003.3.13. Profiling two folders on different devices and then the first again runs the probes twice, not three times.
+- **FS-003.6.14** Verifies FS-003.3.14. With free space under 2 GiB plus the probe size, no file is created; with a model file of at least the probe size in `model_dir`, its read speed is `measured`, the file is unchanged and `hardware.json` is not written; without one the figures are `unknown`. The sequential read stops at the probe size.
 
 ## 7. Decomposition and dependencies
 
@@ -115,3 +122,4 @@ None.
 - 2026-12-18: FS-003.3.11 replaced by FS-003.3.12: Review: cloud cards are named 'Tesla ...', so an NVIDIA prefix test missed them.
 - 2026-12-18: FS-003.6.11 replaced by FS-003.6.12: Follows the FS-003.3.11 amendment.
 - 2026-12-19: implemented.
+- 2026-12-20: FS-003.3.7 replaced by FS-003.3.13 and FS-003.3.10 by FS-003.3.14 (FS-003.6.10 by FS-003.6.14): review found that a model already on a nearly full disk could not be measured, so it could not stream, and that profiling the disk a model is on would evict the cached figures of `model_dir`.

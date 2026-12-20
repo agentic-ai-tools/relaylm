@@ -43,7 +43,6 @@ class _Sizes:
     kv: float
     gpu: float
     ram: float
-    nvme: float
 
     @property
     def weights(self) -> float:
@@ -54,15 +53,14 @@ def _sizes(arch: ModelArchitecture, topo: MemoryTopology, context: int) -> _Size
     share = arch.resident_params_b / arch.total_params_b if arch.total_params_b else 1
     resident = arch.weights_gb * share
     gpu = topo.gpus[0].vram_free_gb if topo.gpus else 0.0  # GPU 0, as pick_backend
-    # shortcut: the NVMe budget is free disk, so a model already downloaded
-    # into model_dir is not credited; count its files if that misleads.
+    # No disk budget: experts stream from the model's own files, which take no
+    # new space; whether they must be downloaded is fit's report (FS-005.3.15).
     return _Sizes(
         resident=resident,
         experts=arch.weights_gb - resident,
         kv=arch.kv_bytes_per_token() * context / 1e9,
         gpu=gpu * SAFETY_MARGIN,
         ram=topo.ram_free_gb * SAFETY_MARGIN,
-        nvme=topo.storage.free_gb,
     )
 
 
@@ -117,7 +115,7 @@ def _stream_experts(
     storage = topo.storage
     if not arch.is_moe or storage.kind in _NO_STREAM_KINDS:
         return None
-    if storage.seq_read_gbs.value is None or s.experts > s.nvme:
+    if storage.seq_read_gbs.value is None:
         return None
     if s.resident + s.kv <= s.gpu:
         hot = "gpu"

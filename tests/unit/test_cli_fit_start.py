@@ -324,3 +324,31 @@ def test_telemetry_clear_command(machine):
     assert result.exit_code == 0, result.output
     assert not (machine / "telemetry.jsonl").exists()
     assert not (machine / "telemetry.jsonl.1").exists()
+
+
+# FS-005.6.12: setup finds the speed fit --start logged on the model's disk
+def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
+    from relaylm.ami import artifacts
+    from relaylm.cli import app as cli
+
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
+    config = {"ami": {"model_dir": str(tmp_path)}}
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: config)
+    files = tmp_path / "other" / "snapshot"
+    files.mkdir(parents=True)
+    monkeypatch.setattr(
+        artifacts, "local_artifact", lambda n, roots: files if "AWQ" in n else None
+    )
+    monkeypatch.setattr(profiler, "device", lambda p: 2 if "other" in str(p) else 1)
+    monkeypatch.setattr(profiler, "_links", lambda: [])
+    telemetry.record(
+        {
+            "hardware": profiler.hardware_key(files),
+            "model": "Qwen/Qwen3-8B-AWQ",
+            "backend": "vllm",
+            "policy": "all-gpu",
+            "decode_tps": 40.0,
+            "outcome": "ok",
+        }
+    )
+    assert cli._logged_speed("Qwen/Qwen3-8B-AWQ", "vllm", gpu=True) == 40.0
