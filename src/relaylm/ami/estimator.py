@@ -15,7 +15,8 @@ if TYPE_CHECKING:
 
 # Bump when the model below changes, so old runs stop calibrating it.
 ESTIMATOR_VERSION = 2
-# Routing is skewed, so a cache holding a share s of the experts hits more
+# The low bound has a cold cache, as when `fit --start` measures a fresh start.
+# Routing is skewed, so a warm cache holding a share s of the experts hits more
 # often than s; until a run measures it, the high bound assumes twice as often.
 SKEW = 2.0
 MAX_HIT_RATE = 0.95
@@ -155,7 +156,7 @@ def _model(
             gb for p, t, gb in plan.placements if p == "experts" and t == "nvme"
         )
         share = min(1.0, plan.cache_gb / expert_gb)
-        hits = (share, max(share, min(MAX_HIT_RATE, SKEW * share)))
+        hits = (0.0, max(share, min(MAX_HIT_RATE, SKEW * share)))
         assumed.append("hit_rate_skew")
         found = block_read_gbs(topology.storage, arch.expert_read_bytes(READ_SLICES))
         if found is None:
@@ -175,9 +176,11 @@ def _model(
     io_low = terms[0][1]
     cal = history.calibration(plan, topology) if history is not None else None
     basis, speeds = "modeled", raw
-    if cal and (cal.io_scale or cal.compute_s_per_b):
+    # 0 is a measurement (no disk wait), not a missing one.
+    if cal and (cal.io_scale is not None or cal.compute_s_per_b is not None):
         compute = arch.active_params_b * (cal.compute_s_per_b or 0.0)
-        calibrated = _speeds(terms, cal.io_scale or 1.0, compute)
+        io_scale = 1.0 if cal.io_scale is None else cal.io_scale
+        calibrated = _speeds(terms, io_scale, compute)
         if calibrated is None:
             return None
         basis, speeds = "calibrated", calibrated
@@ -209,8 +212,9 @@ def terms_of(
 def _speeds(
     terms: Terms, io_scale: float, compute: float
 ) -> tuple[float, float] | None:
-    """Low: no overlap of disk reads with the rest. High: full overlap."""
+    """Low: no overlap of disk reads with the rest. High: full overlap.
+    Measured compute already holds the RAM reads, so it replaces, not adds."""
     (rest_low, io_low), (rest_high, io_high) = terms
-    low_s = rest_low + compute + io_low * io_scale
-    high_s = max(rest_high + compute, io_high * io_scale)
+    low_s = max(rest_low, compute) + io_low * io_scale
+    high_s = max(rest_high, compute, io_high * io_scale)
     return (1 / low_s, 1 / high_s) if low_s and high_s else None

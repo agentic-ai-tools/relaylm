@@ -259,7 +259,8 @@ def _block_read(
     aligned offsets, `threads` at once, each piece at most once."""
     budget = min(_BLOCK_BUDGET_S, deadline - time.perf_counter())
     offsets = [i * block for i in range(size // block)]
-    if budget <= 0 or not offsets:
+    # A probe cut short measures thread start-up more than the disk.
+    if budget < _BLOCK_BUDGET_S / 2 or not offsets:
         return UNKNOWN
     random.Random(block * threads).shuffle(offsets)
     todo = iter(offsets)  # next() on a list iterator is atomic under the GIL
@@ -467,8 +468,11 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         ram_bw, seq, iops = (
             Measure(cached[k], "measured") for k in ("ram", "seq", "iops")
         )
+        # 0 marks a block probe the time limit cut off.
         by_block = {
-            (b, t): Measure(cached[_block_key(b, t)], "measured")
+            (b, t): Measure(v, "measured")
+            if (v := cached[_block_key(b, t)])
+            else UNKNOWN
             for b in BLOCK_SIZES
             for t in BLOCK_THREADS
         }
@@ -487,14 +491,17 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
             )
             in_time = False
         values = {"ram": ram_bw.value, "seq": seq.value, "iops": iops.value}
-        values |= {
-            _block_key(*k): by_block.get(k, UNKNOWN).value
-            for k in ((b, t) for b in BLOCK_SIZES for t in BLOCK_THREADS)
-        }
         known = {k: v for k, v in values.items() if v is not None}
-        # A failure may be temporary (a full disk), so it is tried again.
+        # A failure may be temporary (a full disk), so it is tried again; a
+        # block probe the limit cut off is kept as 0, so a slow disk is
+        # measured once.
         if in_time and len(known) == len(values):
-            _save_cache(key, known)
+            blocks = {
+                _block_key(b, t): by_block.get((b, t), UNKNOWN).value or 0.0
+                for b in BLOCK_SIZES
+                for t in BLOCK_THREADS
+            }
+            _save_cache(key, known | blocks)
     gpus = []
     for i, total in enumerate(hw.gpu_vram_gb):
         name, gen, width = links[i] if i < len(links) else ("unknown", None, None)

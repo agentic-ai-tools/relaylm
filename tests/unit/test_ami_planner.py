@@ -176,8 +176,8 @@ def test_streaming_matches_a_hand_computation():
     s = plan.cache_gb / experts
     h = max(s, min(0.95, 2 * s))
     assert 0 < s < 1
-    assert low == pytest.approx(1 / (resident / 50 + streamed * s / 50
-                                     + streamed * (1 - s) / 2.0))  # fmt: skip
+    # Low: the cache starts empty, as when `fit --start` measures it.
+    assert low == pytest.approx(1 / (resident / 50 + streamed / 2.0))
     assert high == pytest.approx(
         1 / max(resident / 50 + streamed * h / 50, streamed * (1 - h) / 2.0)
     )
@@ -207,17 +207,19 @@ def test_small_reads_on_a_latency_bound_disk_are_slower_than_sequential():
 
 
 # FS-005.6.14
-def test_a_bigger_cache_raises_both_bounds():
+def test_a_bigger_cache_raises_the_high_bound_only():
     plan, t = streaming(blocks=blocks(2.0))
     experts = plan.tier_gb("nvme")
     ests = [
         estimate(replace(plan, cache_gb=experts * f), STREAM, t)
         for f in (0.0, 0.25, 1.0)
     ]
-    assert ests[0].decode_tps[0] < ests[1].decode_tps[0] < ests[2].decode_tps[0]
+    assert ests[0].decode_tps[0] == ests[1].decode_tps[0] == ests[2].decode_tps[0]
     assert ests[0].decode_tps[1] < ests[1].decode_tps[1] < ests[2].decode_tps[1]
-    full = ests[2]
-    assert full.io_s == 0 and full.decode_tps[0] == pytest.approx(full.decode_tps[1])
+    resident = STREAM.weights_gb * 20 / 700
+    streamed = experts * 8 / 256
+    # A full cache leaves no disk read in the high bound.
+    assert ests[2].decode_tps[1] == pytest.approx(1 / (resident / 50 + streamed / 50))
 
 
 # FS-005.6.14
@@ -284,8 +286,20 @@ def test_measured_disk_and_compute_terms():
     assert est.basis == "calibrated"
     compute = STREAM.active_params_b * 0.01
     other_low = 1 / base.decode_tps[0] - base.io_s
-    assert 1 / est.decode_tps[0] == pytest.approx(other_low + 2 * base.io_s + compute)
+    assert compute > other_low  # measured compute replaces the modeled reads
+    assert 1 / est.decode_tps[0] == pytest.approx(compute + 2 * base.io_s)
     assert est.decode_tps[1] < base.decode_tps[1]
+
+
+# FS-005.6.15
+def test_compute_faster_than_the_memory_reads_changes_nothing_but_disk():
+    # On a CPU, matmul time is the RAM read time: it is not added on top.
+    plan, t = streaming(blocks=blocks(2.0))
+    base = estimate(plan, STREAM, t)
+    cal = Calibration(io_scale=1.0, compute_s_per_b=0.0001)
+    assert estimate(plan, STREAM, t, Calibrated(cal)).decode_tps == pytest.approx(
+        base.decode_tps
+    )
 
 
 # FS-005.6.15
@@ -388,3 +402,12 @@ def test_a_model_on_disk_streams_with_little_free_space():
     # The experts are read where the files are; they take no new space.
     plan = plan_policies(MOE_700B, topo(disk=10.0), CTX)["stream-experts"]
     assert plan is not None and plan.tier_gb("nvme") > 10.0
+
+
+# FS-005.6.15
+def test_a_measured_zero_disk_wait_removes_the_disk_term():
+    plan, t = streaming(blocks=blocks(2.0))
+    base = estimate(plan, STREAM, t)
+    est = estimate(plan, STREAM, t, Calibrated(Calibration(io_scale=0.0)))
+    assert est.basis == "calibrated"
+    assert 1 / est.decode_tps[0] == pytest.approx(1 / base.decode_tps[0] - base.io_s)

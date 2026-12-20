@@ -187,3 +187,9 @@ def test_calibration_ignores_other_hardware_and_estimators(log_dir):
     telemetry.record(_event(4.0))  # a line from before predictions were kept
     assert _cal() is None
     assert _cal(backend="colibri") is None
+
+
+# FS-007.6.12
+def test_a_measured_zero_disk_wait_is_kept(log_dir):
+    telemetry.record(_run(io_s_per_token=0.0))
+    assert _cal().io_scale == 0.0

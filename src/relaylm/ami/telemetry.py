@@ -169,7 +169,8 @@ class TelemetryHistory:
 
         io_scale = median("io_s_per_token", "modeled_io_s")
         compute = median("compute_s_per_token", "active_params_b")
-        if io_scale or compute:
+        # 0 is a measurement (no disk wait), not a missing one.
+        if io_scale is not None or compute is not None:
             return Calibration(io_scale=io_scale, compute_s_per_b=compute)
         ratios = [
             e["decode_tps"] / (sum(p) / 2)

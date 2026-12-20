@@ -461,8 +461,8 @@ writing anything.
 The speeds are estimates from memory and disk bandwidth, shown as ranges and
 labelled `modeled`. Experts streamed from disk are timed with the disk's speed
 at the size the engine reads them in, not its sequential speed; the range runs
-from a pessimistic expert cache with no overlap of disk reads and compute to an
-optimistic one with full overlap. After `fit --start` has measured a model on
+from a cold expert cache with no overlap of disk reads and compute (a fresh
+start) to a warm one with full overlap. After `fit --start` has measured a model on
 this machine, other models' ranges are corrected from that run and labelled
 `calibrated`. `fit --json` lists under `assumed` what each estimate had to
 guess. Prompt processing speed is not estimated. Models streamed

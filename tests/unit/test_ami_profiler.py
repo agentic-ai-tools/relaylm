@@ -465,3 +465,28 @@ def test_block_figures_come_back_from_the_cache(stubbed, tmp_path):
     profile_topology(tmp_path)
     assert profile_topology(tmp_path).storage.block_read_gbs == BLOCKS
     assert stubbed["storage"] == 1
+
+
+# FS-003.6.15
+def test_a_block_probe_left_too_little_time_is_unknown(tmp_path):
+    path = _file(tmp_path, 1 << 20)
+    soon = time.perf_counter() + profiler._BLOCK_BUDGET_S / 4
+    assert profiler._block_read(path, 1 << 20, 256 << 10, 1, soon) == UNKNOWN
+
+
+# FS-003.6.16
+def test_slow_disk_with_cut_block_probes_is_measured_once(
+    stubbed, monkeypatch, tmp_path
+):
+    def slow(model_dir):
+        stubbed["storage"] += 1
+        cut = {k: (m if k[0] == profiler.BLOCK_SIZES[0] else UNKNOWN)
+               for k, m in BLOCKS.items()}  # fmt: skip
+        return Measure(0.2, "measured"), Measure(5000.0, "measured"), cut
+
+    monkeypatch.setattr(profiler, "storage_read", slow)
+    first = profile_topology(tmp_path).storage.block_read_gbs
+    again = profile_topology(tmp_path).storage.block_read_gbs
+    assert stubbed["storage"] == 1
+    assert again == first
+    assert again[(profiler.BLOCK_SIZES[-1], 8)] == UNKNOWN
