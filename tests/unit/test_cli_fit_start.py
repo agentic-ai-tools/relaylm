@@ -422,3 +422,16 @@ def test_no_profile_figures_still_starts(machine, monkeypatch, before, after):
     line = _last_line(machine)
     assert line["outcome"] == "ok"
     assert "io_s_per_token" not in line and "compute_s_per_token" not in line
+
+
+# FS-006.6.28: an untested Colibrì release is started, with a warning
+def test_untested_colibri_version_warns(machine, monkeypatch):
+    good = Stub("colibri", ["ram-resident"], "http://good/v1")
+    good.version_warning = lambda: "Colibrì 3.0.0 is newer than 2.4.0"
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, good)
+    _fixed_estimate(monkeypatch, 20.0)
+    _speeds(monkeypatch, {"http://good/v1": 25.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert "Warning: Colibrì 3.0.0 is newer than 2.4.0" in result.output

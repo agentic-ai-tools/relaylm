@@ -485,7 +485,7 @@ replace a model server that runs with another config.
 #### Colibrì
 
 [Colibrì](https://github.com/JustVugg/colibri) runs large mixture-of-experts
-models from disk with little RAM. RelayLM follows its `v2.4.0` release and
+models from disk with little RAM. RelayLM needs Colibrì 2.4.0 or newer and
 runs `coli serve` as a host process on `127.0.0.1:8001`, with the RAM budget
 and context from the plan. RelayLM never installs Colibrì or downloads its
 models. Install it yourself:
@@ -520,10 +520,13 @@ A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
 weights stay in the GGUF. If the import fails, `fit` shows coli's error and
 tries the next plan.
 
-Colibrì `v2.4.0` runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
-DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the model's
-`config.json` and says when Colibrì cannot run it, or where it looked when it
-found no copy.
+Colibrì 2.4.0 runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
+DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the version from
+`coli --version` and the model's `config.json`, and says when Colibrì cannot
+run the model, when the installed Colibrì is too old, or where it looked when
+it found no copy. A Colibrì newer than any RelayLM has tested is used with a
+warning. Before it starts, `fit --start` asks `coli doctor` whether Colibrì
+knows the model's family, and tries the next plan when it does not.
 
 After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use

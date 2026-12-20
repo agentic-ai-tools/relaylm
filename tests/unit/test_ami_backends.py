@@ -324,6 +324,9 @@ def test_storage_needs_differ_by_backend(podman, monkeypatch, tmp_path):
 
     monkeypatch.setattr(vllm_backend.shutil, "disk_usage", lambda p: Usage)
     monkeypatch.setattr(colibri, "find_coli", lambda config: Path("/usr/bin/coli"))
+    monkeypatch.setattr(
+        colibri.ColibriBackend, "_version_line", lambda self: "colibri 2.4.0"
+    )
     monkeypatch.setattr(colibri.sys, "platform", "linux")
     spec = find("Qwen/Qwen3-8B-AWQ")
     model = arch(spec.name, total=spec.params_b)

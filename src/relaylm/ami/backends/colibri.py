@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -28,17 +29,18 @@ from relaylm.ami.backends.base import (
 from relaylm.ami.planner import Plan
 from relaylm.config.loader import CONFIG_DIR
 
-# The release whose `coli serve` flags and model types this adapter follows.
-COLIBRI_VERSION = "v2.4.0"
+# The oldest release whose `coli serve` flags this adapter follows (FS-006.3.21).
+MIN_VERSION = (2, 4, 0)
 INSTALL_COMMAND = (
     "git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh"
 )
 # Colibrì's own default is 8000, the port of RelayLM's vLLM/llama.cpp server.
 COLIBRI_PORT = 8001
 POLICIES = ("stream-experts", "ram-resident")
-# config.json model_type values of the text models v2.4.0 runs
-# (c/family_registry.py); coli picks its engine from this field.
-MODEL_TYPES = frozenset({
+# config.json model_type values of the text models each tested release runs
+# (its c/family_registry.py); coli picks its engine from this field. A release
+# uses the row of the newest tested release not newer than it (FS-006.3.21).
+MODEL_TYPES: dict[tuple[int, int, int], frozenset[str]] = {(2, 4, 0): frozenset({
     "glm5_next", "glm5_next_text", "glm_moe_dsa", "glm5_moe", "glm",
     "mistral_large4", "inkling_mm_model", "inkling", "inkling2", "inkling2_text",
     "inkling2_loop", "inkling2_loop_text", "kimi_k3", "kimi_linear", "kimi_k31",
@@ -46,8 +48,11 @@ MODEL_TYPES = frozenset({
     "qwen3_moe", "qwen3", "flint", "muse_spark", "lfm3", "lfm3_vl",
     "qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text",
     "deepseek_v4", "deepseek_v41", "deepseek_v41_text", "mimo_v2",
-})  # fmt: skip
+})}  # fmt: skip
+# `coli --version` prints `colibri <x.y.z>` (argparse, c/coli).
+_VERSION = re.compile(r"colibri v?(\d+)\.(\d+)\.(\d+)\S*")
 _READY_TIMEOUT_S = 600.0
+_DOCTOR_TIMEOUT_S = 30.0
 _IMPORT_TIMEOUT_S = 600.0
 _STOP_WAIT_S = 10.0
 
@@ -71,6 +76,15 @@ def _model_type(model_dir: Path) -> str | None:
         return None
 
 
+def _parse_version(line: str | None) -> tuple[int, int, int] | None:
+    found = _VERSION.fullmatch((line or "").strip())
+    return (int(found[1]), int(found[2]), int(found[3])) if found else None
+
+
+def _dotted(version: tuple[int, int, int]) -> str:
+    return ".".join(map(str, version))
+
+
 def _download_hint(name: str) -> str:
     """The `hf download` command for a Hub name, or a plain hint for a path."""
     repo, _, quant = name.partition(" ")
@@ -85,17 +99,20 @@ def _download_hint(name: str) -> str:
     return f"hf download {repo_id}"
 
 
-def colibri_args(plan: Plan, model_dir: Path, port: int) -> list[str]:
-    """`coli serve` arguments for a plan; a list, never a shell string."""
-    args = [
-        "serve", "--model", str(model_dir), "--host", "127.0.0.1",
-        "--port", str(port),
-        # Colibrì sizes its expert cache from the RAM budget.
-        "--ram", str(math.ceil(plan.tier_gb("ram"))),
-        "--ctx", str(plan.context),
-    ]  # fmt: skip
+def _budget_args(plan: Plan) -> list[str]:
+    """The plan's budgets, as `coli serve` and `coli doctor` both take them."""
+    # Colibrì sizes its expert cache from the RAM budget.
+    args = ["--ram", str(math.ceil(plan.tier_gb("ram"))), "--ctx", str(plan.context)]
     gpu = plan.tier_gb("gpu")
     return args + (["--gpu", "0", "--vram", f"{gpu:.1f}"] if gpu else ["--gpu", "none"])
+
+
+def colibri_args(plan: Plan, model_dir: Path, port: int) -> list[str]:
+    """`coli serve` arguments for a plan; a list, never a shell string."""
+    return [
+        "serve", "--model", str(model_dir), "--host", "127.0.0.1",
+        "--port", str(port), *_budget_args(plan),
+    ]  # fmt: skip
 
 
 def _is_coli_serve(pid: int) -> bool:
@@ -127,7 +144,8 @@ class ColibriBackend:
         self.roots = artifacts.search_roots(Path(named) if named else None)
         self._tool_calls = False
         self._proc: subprocess.Popen[bytes] | None = None
-        self._version: tuple[str | None] | None = None  # read once
+        self._version_out: tuple[str | None] | None = None  # read once
+        self._warned = False
 
     @property
     def _pid_file(self) -> Path:
@@ -147,7 +165,47 @@ class ColibriBackend:
             return "coli was not found (set ami.colibri.path or install Colibrì)"
         if plan.policy not in POLICIES:
             return f"colibri does not run the {plan.policy} policy"
-        return self._model(arch.name)[1]
+        return self._installed()[1] or self._model(arch.name)[1]
+
+    def _installed(self) -> tuple[tuple[int, int, int], str | None]:
+        """The installed version, and why RelayLM cannot use it (FS-006.3.21)."""
+        line = self._version_line()
+        found = _parse_version(line)
+        if found is None:
+            got = repr(line[:80]) if line else "no output"
+            return (0, 0, 0), (
+                f"could not read Colibrì's version from `coli --version` (got {got})"
+            )
+        if found < MIN_VERSION:
+            return found, (
+                f"Colibrì {_dotted(found)} is older than {_dotted(MIN_VERSION)}, "
+                "the oldest RelayLM supports; update it"
+            )
+        return found, None
+
+    def _type_reason(self, model_type: str | None, name: str) -> str | None:
+        """Why the installed release does not run this model type, or None."""
+        found, why = self._installed()
+        if why:
+            return why
+        row = max(v for v in MODEL_TYPES if v <= found)
+        if model_type in MODEL_TYPES[row]:
+            return None
+        return (
+            f"Colibrì {_dotted(found)} does not run model type {model_type!r} ({name})"
+        )
+
+    def version_warning(self) -> str | None:
+        """Once per backend: the installed release is newer than any tested."""
+        found = _parse_version(self._version_line())
+        newest = max(MODEL_TYPES)
+        if self._warned or found is None or found <= newest:
+            return None
+        self._warned = True
+        return (
+            f"Colibrì {_dotted(found)} is newer than {_dotted(newest)}, "
+            "the newest release RelayLM has tested"
+        )
 
     def _model(self, name: str) -> tuple[Path | None, str | None]:
         """(the folder, or a GGUF still to import, to run; why not)."""
@@ -168,11 +226,8 @@ class ColibriBackend:
         model_type = _model_type(found)
         if model_type is None:
             return None, f"{found} has no config.json with a model_type"
-        if model_type not in MODEL_TYPES:
-            return None, (
-                f"Colibrì {COLIBRI_VERSION} does not run model type {model_type!r} "
-                f"({name})"
-            )
+        if why := self._type_reason(model_type, name):
+            return None, why
         return found, None
 
     def _imports(self, gguf: Path) -> tuple[Path, Path]:
@@ -214,13 +269,36 @@ class ColibriBackend:
         if model.is_file():
             model = self._import(model)
             # The import names the model type; refuse one Colibrì cannot run.
-            if (model_type := _model_type(model)) not in MODEL_TYPES:
-                raise ValueError(
-                    f"Colibrì {COLIBRI_VERSION} does not run model type "
-                    f"{model_type!r} ({arch.name})"
-                )
+            if why := self._type_reason(_model_type(model), arch.name):
+                raise ValueError(why)
+        if why := self._doctor(model, plan):
+            raise ValueError(f"Colibrì's doctor refuses {arch.name}: {why}")
         args = colibri_args(plan, model, self.port)
         return LaunchSpec([str(self.coli), *args], {}, self.port)
+
+    def _doctor(self, model: Path, plan: Plan) -> str | None:
+        """Why `coli doctor` says Colibrì cannot run the model's family; None
+        when it passes or gives no verdict we can read (FS-006.3.22)."""
+        cmd = [str(self.coli), "doctor", "--json", "--model", str(model)]
+        try:
+            done = subprocess.run(
+                [*cmd, *_budget_args(plan)],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=_DOCTOR_TIMEOUT_S,
+                check=False,  # it exits 1 when any check fails, not only ours
+            )
+            report = json.loads(done.stdout)
+            if report["schema_version"] != 1:
+                return None
+            family = next(c for c in report["checks"] if c["id"] == "model.family")
+            if family["status"] != "fail":
+                return None
+            return str(family.get("summary") or "unknown model family")
+        except (OSError, subprocess.SubprocessError, ValueError, LookupError,
+                TypeError, AttributeError, StopIteration):  # fmt: skip
+            return None
 
     def start(
         self,
@@ -308,10 +386,16 @@ class ColibriBackend:
         return f"http://127.0.0.1:{self.port}/v1"
 
     def version(self, policy: str) -> str | None:
-        """From `coli --version` ("colibri <version>"), read once (FS-007.3.20)."""
-        if self._version is None:
-            self._version = (self._read_version(),)
-        return self._version[0]
+        """From `coli --version` ("colibri <version>") (FS-007.3.20)."""
+        words = (self._version_line() or "").split()
+        found = words[1] if len(words) > 1 else None
+        return None if found in (None, "unknown") else found
+
+    def _version_line(self) -> str | None:
+        """The first line `coli --version` prints, read once; None on failure."""
+        if self._version_out is None:
+            self._version_out = (self._read_version(),)
+        return self._version_out[0]
 
     def _read_version(self) -> str | None:
         if self.coli is None:
@@ -325,9 +409,9 @@ class ColibriBackend:
             )
         except (OSError, subprocess.SubprocessError):
             return None
-        words = (done.stdout.splitlines() or [""])[0].split()
-        found = words[1] if len(words) > 1 else None
-        return None if found in (None, "unknown") else found
+        if done.returncode != 0:
+            return None
+        return (done.stdout.splitlines() or [""])[0]
 
     def turn_profile(self) -> dict[str, Any] | None:
         """Colibrì's per-turn timings (`GET /profile`), or None (FS-007.3.16)."""

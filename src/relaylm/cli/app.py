@@ -1548,6 +1548,9 @@ def _start_on_best_backend(
         backend, plan, est = pick
         tried.add((backend.name, plan.policy))
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
+        warning = getattr(backend, "version_warning", None)
+        if warning and (note := warning()):
+            typer.echo(f"Warning: {note}.")
         outcome, tps, ttft = "failed_start", None, None
         result: ami_bench.BenchResult | None = None
         costs: dict[str, float] = {}
