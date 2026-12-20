@@ -39,7 +39,7 @@ FS-003.3.17 takes GPU memory bandwidth from a table of published figures (`nomin
 - **FS-009.3.1** When a CUDA image a backend uses (FS-007.3.20) is present and a GPU is visible, `profile_topology` runs a probe in that image that copies a buffer of at least 1 GiB device to device on each GPU, best of 3, and reports bytes read plus bytes written over the time as that GPU's `mem_bandwidth_gbs`, source `measured`. The probe has a 60 s timeout and never pulls an image.
 - **FS-009.3.2** A probe that is not possible, fails or times out leaves the figure of FS-003.3.17 in place; it never makes the profile fail.
 - **FS-009.3.3** A measured GPU bandwidth is cached with the other measured figures (FS-003.3.13), keyed by the GPU name, and `refresh=True` measures it again.
-- **FS-009.3.4** `estimate` uses a `measured` GPU bandwidth as is, without the efficiency band of FS-005.3.20, and `assumed` names neither GPU tag.
+- **FS-009.3.4** `estimate` reads a `measured` GPU bandwidth at the decode efficiency of FS-005.3.20 like every tier, since a copy probe is also a peak, and `assumed` names neither GPU tag.
 
 ## 4. Design
 
@@ -53,7 +53,7 @@ The probe runs in a local image RelayLM already trusts, with no network, no moun
 
 - **FS-009.6.1** Verifies FS-009.3.1, FS-009.3.2. With the container runtime stubbed: a present CUDA image and a probe output of 800 GB/s give a `measured` 800; no image, a failed run or a timeout give the table figure; no image is ever pulled.
 - **FS-009.6.2** Verifies FS-009.3.3. A second profile reads the measured figure from the cache without running the probe; `refresh=True` runs it again.
-- **FS-009.6.3** Verifies FS-009.3.4. An `all-gpu` plan on a measured 800 GB/s GPU gives the same `low` and `high` from the GPU term, and `assumed` holds no GPU tag.
+- **FS-009.6.3** Verifies FS-009.3.4. An `all-gpu` plan reading 10 GB a token on a measured 800 GB/s GPU gives 48 to 68 tok/s, and `assumed` holds no GPU tag.
 
 ## 7. Decomposition and dependencies
 
@@ -69,4 +69,4 @@ None.
 
 ## 10. Changelog
 
-- 2026-12-20: created, deferred: implementation waits until the efficiency band of FS-005.3.20 proves too coarse.
+- 2026-12-20: created, deferred: implementation waits until the table and the efficiency band of FS-005.3.20 prove too coarse.

@@ -26,9 +26,9 @@ READ_THREADS = 8  # Colibrì reads experts with 8 threads
 READ_SLICES = 3
 # With no block figure, random block reads are taken as half the sequential.
 UNMEASURED_SHARE = 0.5
-# A published GPU bandwidth is a peak; decode reads at this share of it,
-# low and high (FS-005.3.20). A measured figure is used as is.
-GPU_EFFICIENCY = (0.6, 0.85)
+# Memory bandwidths, published or probed, are peaks; decode reads at this share
+# of them, low and high (FS-005.3.20).
+DECODE_EFFICIENCY = (0.6, 0.85)
 
 
 @dataclass(frozen=True)
@@ -77,8 +77,7 @@ def _seconds(
         bw = _bandwidth(topo, tier)
         if not bw.value:
             return None
-        share = efficiency if tier == "gpu" and bw.source != "measured" else 1.0
-        total += gb / (bw.value * share)
+        total += gb / (bw.value * efficiency)
     return total
 
 
@@ -151,7 +150,7 @@ def _model(
             streamed += read
         else:
             reads[tier] += read
-    low_s, high_s = (_seconds(reads, topology, e) for e in GPU_EFFICIENCY)
+    low_s, high_s = (_seconds(reads, topology, e) for e in DECODE_EFFICIENCY)
     if low_s is None or high_s is None:
         return None
     other = (low_s, high_s)
@@ -214,11 +213,14 @@ def terms_of(
     """Seconds a token reading memory and reading disk, at the low and high
     hit rates; cached experts are read from RAM."""
 
-    def at(rest: float, hit: float) -> tuple[float, float]:
+    def at(rest: float, hit: float, ram_bw: float | None) -> tuple[float, float]:
         cached = streamed * hit / ram_bw if hit and ram_bw else 0.0
         return rest + cached, streamed * (1 - hit) / disk_gbs
 
-    return at(other[0], hits[0]), at(other[1], hits[1])
+    low, high = DECODE_EFFICIENCY  # cached experts are RAM reads too
+    if ram_bw:
+        return at(other[0], hits[0], ram_bw * low), at(other[1], hits[1], ram_bw * high)
+    return at(other[0], hits[0], None), at(other[1], hits[1], None)
 
 
 def _speeds(

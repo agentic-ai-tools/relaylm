@@ -571,3 +571,26 @@ def test_single_file_size_derives_bits_from_the_hub(hub, monkeypatch):
 def test_gguf_and_declared_bits_sources(tmp_path):
     awq = config("dense", quantization_config={"quant_method": "awq", "bits": 4})
     assert analyze(str(model_dir(tmp_path, "dense", awq))).bits_source == "exact"
+
+
+def test_token_is_not_carried_across_a_redirect():
+    """A Hub download redirects to another host; the token stays behind."""
+    import urllib.request
+
+    req = urllib.request.Request("https://huggingface.co/x")
+    analyzer._authorize(req, "hf_secret")
+    assert req.get_header("Authorization") == "Bearer hf_secret"
+    moved = urllib.request.HTTPRedirectHandler().redirect_request(
+        req, None, 302, "Found", {}, "https://cdn.example/x"
+    )
+    assert moved.get_header("Authorization") is None
+
+
+# FS-004.6.9
+def test_a_failed_size_request_keeps_the_card(hub, monkeypatch):
+    files, _ = hub
+    publish(files, "org/Single", "dense", quantization_config={"quant_method": "x"})
+    del files["org/Single/model.safetensors.index.json"]
+    files["org/Single/model.safetensors"] = 429
+    a = analyze("org/Single")
+    assert a.approximate is False and a.bits_source == "assumed"

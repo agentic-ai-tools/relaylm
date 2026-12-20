@@ -134,11 +134,11 @@ def test_unknown_read_speed_does_not_stream():
 
 # FS-005.6.3
 def test_modeled_speed_is_bytes_over_bandwidth():
-    # 10 GB of weights in RAM, no KV cache, RAM at 50 GB/s: 5 tok/s.
+    # 10 GB of weights in RAM, no KV cache, RAM at 50 GB/s read at 0.6-0.85.
     model = arch(total=10.0, bits=8.0, kv_heads=0)
     plan = plan_policies(model, topo(vram=0, ram=64, ram_bw=50.0), CTX)["ram-resident"]
     est = estimate(plan, model, topo(vram=0, ram=64, ram_bw=50.0))
-    assert est.decode_tps == pytest.approx((5.0, 5.0))
+    assert est.decode_tps == pytest.approx((3.0, 4.25))
     assert est.basis == "modeled"
     assert est.load_s == pytest.approx(10.0 / 5.0)
 
@@ -177,9 +177,10 @@ def test_streaming_matches_a_hand_computation():
     h = max(s, min(0.95, 2 * s))
     assert 0 < s < 1
     # Low: the cache starts empty, as when `fit --start` measures it.
-    assert low == pytest.approx(1 / (resident / 50 + streamed / 2.0))
+    lo_bw, hi_bw = 50 * 0.6, 50 * 0.85  # RAM at decode efficiency
+    assert low == pytest.approx(1 / (resident / lo_bw + streamed / 2.0))
     assert high == pytest.approx(
-        1 / max(resident / 50 + streamed * h / 50, streamed * (1 - h) / 2.0)
+        1 / max(resident / hi_bw + streamed * h / hi_bw, streamed * (1 - h) / 2.0)
     )
 
 
@@ -219,7 +220,8 @@ def test_a_bigger_cache_raises_the_high_bound_only():
     resident = STREAM.weights_gb * 20 / 700
     streamed = experts * 8 / 256
     # A full cache leaves no disk read in the high bound.
-    assert ests[2].decode_tps[1] == pytest.approx(1 / (resident / 50 + streamed / 50))
+    hi_bw = 50 * 0.85
+    assert ests[2].decode_tps[1] == pytest.approx(1 / ((resident + streamed) / hi_bw))
 
 
 # FS-005.6.14
@@ -253,7 +255,7 @@ def test_dense_plans_assume_nothing():
     plan = plan_policies(DENSE_7B, t, CTX)["all-gpu"]
     est = estimate(plan, DENSE_7B, t)
     assert est.assumed == () and est.io_s == 0
-    assert est.decode_tps[0] == est.decode_tps[1]
+    assert est.decode_tps[1] / est.decode_tps[0] == pytest.approx(0.85 / 0.6)
 
 
 class Calibrated:
@@ -422,7 +424,7 @@ def test_a_spec_sheet_gpu_is_read_at_decode_efficiency():
     assert est.decode_tps == pytest.approx((60.48, 85.68))
     assert "nominal_gpu_bandwidth" in est.assumed
     est = estimate(plan, model, topo(gpu_bw=1008.0, gpu_src="measured"))
-    assert est.decode_tps == pytest.approx((100.8, 100.8))
+    assert est.decode_tps == pytest.approx((60.48, 85.68))  # a probe is a peak too
     assert est.assumed == ()
     guessed = topo(gpu_bw=250.0, gpu_src="assumed")
     assert "gpu_bandwidth" in estimate(plan, model, guessed).assumed
@@ -434,3 +436,10 @@ def test_assumed_bits_are_named():
     model = replace(DENSE_7B, bits_source="assumed")
     assert "quant_bits" in estimate(plan, model, topo()).assumed
     assert "quant_bits" not in estimate(plan, DENSE_7B, topo()).assumed
+
+
+# FS-005.6.17
+def test_a_spec_sheet_gpu_still_beats_slower_measured_ram():
+    # Measured RAM is a peak read too: 200 GB/s RAM never outruns a 288 GB/s GPU.
+    t = topo(vram=16.0, ram=64.0, gpu_bw=288.0, ram_bw=200.0)
+    assert plan_best(DENSE_7B, t, CTX)[0].policy == "all-gpu"

@@ -4,6 +4,7 @@ Reads the model's own files (config.json and the safetensors index, or a GGUF
 header) from a local path or the Hugging Face Hub. Never downloads weights.
 """
 
+import contextlib
 import io
 import json
 import os
@@ -163,8 +164,7 @@ def _get(
     )
     req = urllib.request.Request(url)
     if token := os.environ.get("HF_TOKEN"):
-        # The URL is always on the Hub: the token never goes anywhere else.
-        req.add_header("Authorization", f"Bearer {token}")
+        _authorize(req, token)
     if byte_range:
         req.add_header("Range", f"bytes=0-{byte_range - 1}")
     try:
@@ -182,6 +182,12 @@ def _get(
     if len(body) > limit and not byte_range:
         return None  # too big to be a card: treated as unusable
     return body, content_range
+
+
+def _authorize(req: urllib.request.Request, token: str) -> None:
+    """The token goes to the Hub only: a download redirects to another host,
+    and urllib copies ordinary headers to a redirect."""
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
 
 
 def _fetch_card(model: str) -> dict[str, Any] | None:
@@ -207,8 +213,11 @@ def _fetch_card(model: str) -> dict[str, Any] | None:
         index = _get(model, "model.safetensors.index.json", MAX_CARD_BYTES)
         card["index"] = json.loads(index[0]) if index else None
         if card["index"] is None:
-            # One byte of a single-file checkpoint: its Content-Range holds the size.
-            got = _get(model, "model.safetensors", 1, byte_range=1)
+            # One byte of a single-file checkpoint: its Content-Range holds the
+            # size. Without it the bits fall back (FS-004.3.10); never an error.
+            got = None
+            with contextlib.suppress(_OfflineError):
+                got = _get(model, "model.safetensors", 1, byte_range=1)
             total = got[1].rpartition("/")[2] if got else ""
             card["index"] = _sized(int(total)) if total.isdigit() else None
     except ValueError:

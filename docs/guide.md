@@ -465,8 +465,9 @@ from a cold expert cache with no overlap of disk reads and compute (a fresh
 start) to a warm one with full overlap. After `fit --start` has measured a model on
 this machine, other models' ranges are corrected from that run and labelled
 `calibrated`. `fit --json` lists under `assumed` what each estimate had to
-guess, and the label names it: `GPU spec sheet` when the GPU's published
-bandwidth was used (read at 60-85% of it, as decode reaches), `GPU bandwidth
+guess, and the label names it. Memory bandwidths are peaks, so every range
+reads GPU and RAM at 60-85% of them, as decode reaches. `GPU spec sheet` means
+the GPU's published bandwidth was used, `GPU bandwidth
 guessed` for a GPU not in RelayLM's table, and `size estimated` when the model's
 quantization is unknown and no file size gives it, so it is sized at 16 bits.
 Prompt processing speed is not estimated. Models streamed
