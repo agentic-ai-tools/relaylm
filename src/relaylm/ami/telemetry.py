@@ -1,7 +1,8 @@
 """What plans achieved on this machine: a local JSON-lines log, never sent.
 
-Each line holds the hardware key, model, backend, policy, context, speeds and
-outcome. No prompt or reply text is ever recorded.
+Each line holds the hardware key, model, backend, policy, context, speeds,
+how the tokens were counted, and outcome. No prompt or reply text is ever
+recorded.
 """
 
 import contextlib
@@ -24,8 +25,15 @@ LOG = "telemetry.jsonl"
 MAX_BYTES = 10 * 1024 * 1024
 _FIELDS = (
     "hardware", "model", "backend", "policy", "context",
-    "decode_tps", "ttft_s", "outcome",
+    "decode_tps", "ttft_s", "outcome", "token_source", "completion_tokens",
 )  # fmt: skip
+# Speeds from counted tokens; others (and old lines) counted stream events.
+_EXACT = ("server_timings", "usage")
+
+
+def _exact_first(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The events with exact token counts when there are any, else all."""
+    return [e for e in events if e.get("token_source") in _EXACT] or events
 
 
 def model_id(name: str | None) -> str | None:
@@ -82,20 +90,20 @@ def latest_speed(
     models: Iterable[str], hardware: str, backend: str, policy: str
 ) -> float | None:
     """The newest `ok` decode speed of any of `models` run on this hardware
-    by `backend` with `policy`; bench events (no backend) never match."""
+    by `backend` with `policy`, exact counts first; bench events (no backend)
+    never match."""
     names = {model_id(m) for m in models}
-    for e in reversed(_events()):
-        tps = e.get("decode_tps")
-        if (
-            e.get("outcome") == "ok"
-            and e.get("hardware") == hardware
-            and e.get("model") in names
-            and e.get("backend") == backend
-            and e.get("policy") == policy
-            and isinstance(tps, int | float)
-        ):
-            return float(tps)
-    return None
+    matches = [
+        e
+        for e in _events()
+        if e.get("outcome") == "ok"
+        and e.get("hardware") == hardware
+        and e.get("model") in names
+        and e.get("backend") == backend
+        and e.get("policy") == policy
+        and isinstance(e.get("decode_tps"), int | float)
+    ]
+    return float(_exact_first(matches)[-1]["decode_tps"]) if matches else None
 
 
 class TelemetryHistory:
@@ -118,10 +126,11 @@ class TelemetryHistory:
         }
         if self.backend is not None:
             want["backend"] = self.backend
-        speeds = [
-            e["decode_tps"]
+        matches = [
+            e
             for e in self._events
             if all(e.get(k) == v for k, v in want.items())
             and isinstance(e.get("decode_tps"), int | float)
         ]
+        speeds = [e["decode_tps"] for e in _exact_first(matches)]
         return float(statistics.median(speeds[-5:])) if speeds else None

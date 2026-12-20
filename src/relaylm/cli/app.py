@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from relaylm.ami.analyzer import ModelArchitecture
+    from relaylm.ami.bench import BenchResult
     from relaylm.ami.estimator import Estimate
     from relaylm.ami.planner import Plan
     from relaylm.ami.profiler import MemoryTopology
@@ -1348,7 +1349,7 @@ def bench(
         raise typer.Exit(code=1) from None
     typer.echo(f"Model: {result.model}")
     typer.echo(f"Time to first token: {result.ttft_s:.2f} s")
-    typer.echo(f"Decode: {result.decode_tps:.1f} tok/s")
+    typer.echo(f"Decode: {result.decode_tps:.1f} tok/s{_estimated(result)}")
     # Backend, policy and context are unknown here, so this never feeds plans.
     telemetry.record(
         {
@@ -1357,9 +1358,22 @@ def bench(
             "model": result.model,
             "decode_tps": result.decode_tps,
             "ttft_s": result.ttft_s,
+            "token_source": result.token_source,
+            "completion_tokens": result.completion_tokens,
             "outcome": "ok",
         }
     )
+
+
+def _estimated(result: "BenchResult | None") -> str:
+    """Says when a speed counted stream events because the server gave no count."""
+    if (
+        result is None
+        or result.token_source != "stream_events"
+        or result.completion_tokens is None
+    ):
+        return ""
+    return f" (estimated from {result.completion_tokens} stream events)"
 
 
 def _ami_folder(model_dir: Path | None, check: bool = True) -> Path:
@@ -1494,11 +1508,13 @@ def _start_on_best_backend(
         tried.add((backend.name, plan.policy))
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
         outcome, tps, ttft = "failed_start", None, None
+        result: ami_bench.BenchResult | None = None
         try:
             backend.start(backend.configure(arch, plan))
             typer.echo("Measuring speed...")
             result = ami_bench.run(backend.endpoint())
             tps, ttft = result.decode_tps, result.ttft_s
+            # An estimated speed may stop a start too; the output says so.
             outcome = "too_slow" if tps < est.decode_tps[0] / 2 else "ok"
         except (RuntimeError, OSError, ValueError) as exc:
             typer.echo(f"{backend.name} did not start: {exc}", err=True)
@@ -1511,10 +1527,12 @@ def _start_on_best_backend(
                 "context": plan.context,
                 "decode_tps": tps,
                 "ttft_s": ttft,
+                "token_source": result and result.token_source,
+                "completion_tokens": result and result.completion_tokens,
                 "outcome": outcome,
             }
         )
-        speed = f" at {tps:.1f} tok/s" if tps is not None else ""
+        speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""
         if outcome == "ok":
             typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
             if refusal := agent_refusal(backend):

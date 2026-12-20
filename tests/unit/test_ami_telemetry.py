@@ -15,6 +15,7 @@ CTX = 16384
 KEYS = {
     "schema", "timestamp", "hardware", "model", "backend", "policy", "context",
     "decode_tps", "ttft_s", "peak_ram_gb", "peak_vram_gb", "outcome",
+    "token_source", "completion_tokens",
 }  # fmt: skip
 
 
@@ -60,6 +61,23 @@ def test_lookup_takes_the_median_of_the_last_five(log_dir):
     assert telemetry.TelemetryHistory("vllm").lookup(model, plan, machine) is None
     other = Plan("all-gpu", CTX, (("resident", "gpu", 4.0),))
     assert telemetry.TelemetryHistory().lookup(model, other, machine) is None
+
+
+# FS-007.6.10
+def test_exact_token_counts_win_over_event_counts(log_dir):
+    model = arch("org/M")
+    machine = replace(topo(), key="hw")
+    plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
+    telemetry.record(_event(10.0))  # an old line: no token source
+    history = telemetry.TelemetryHistory("llamacpp")
+    assert history.lookup(model, plan, machine) == 10
+    args = (["org/M"], "hw", "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args) == 10
+    telemetry.record({**_event(30.0), "token_source": "usage"})
+    telemetry.record({**_event(12.0), "token_source": "stream_events"})
+    history = telemetry.TelemetryHistory("llamacpp")
+    assert history.lookup(model, plan, machine) == 30
+    assert telemetry.latest_speed(*args) == 30
 
 
 # FS-007.6.1

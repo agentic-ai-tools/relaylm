@@ -544,6 +544,11 @@ relaylm bench                                  # the local server
 relaylm bench --url http://host:8000/v1 --tokens 256
 ```
 
+Tokens are counted from the server's own figures (its token usage, or
+llama.cpp's timings), because one streamed chunk can hold several tokens or
+part of one. A server that reports neither is measured by counting chunks, and
+the speed is shown as `(estimated from N stream events)`.
+
 Each result goes to `~/.config/relaylm/telemetry.jsonl` (readable only by
 you, never sent anywhere): the hardware, model, backend, policy, context,
 time to first token, tokens per second and whether the start worked. It never
