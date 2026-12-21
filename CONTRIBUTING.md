@@ -53,6 +53,48 @@ WSL then uses `.venv-linux` and Windows keeps `.venv`. If you already hit
 the error, remove the broken venv from WSL with `rm -rf .venv`, or from
 Windows with `cmd /c rmdir .venv\lib64`.
 
+### Tools for running RelayLM itself
+
+The unit tests need none of these. To try a change for real, install what
+the code you changed uses:
+
+| Tool | Needed for | Check |
+|------|-----------|-------|
+| Podman or Docker | `relaylm setup`, the router, the e2e tests | `podman info` or `docker info` |
+| NVIDIA driver (and, in WSL2, the Windows CUDA on WSL driver) | vLLM, GPU llama.cpp, GPU numbers in `fit` | `nvidia-smi` |
+| Colibrì 2.4.0 or newer | `fit` plans on Colibrì, `fit --start` on it, `relaylm stop colibri` | `coli --version`, `coli doctor` |
+| OpenCode | the e2e routing tests | `opencode --version` |
+| A cloud provider key | tiers that go to the cloud | `relaylm providers list` |
+
+### Colibrì
+
+[Colibrì](https://github.com/JustVugg/colibri) is the out-of-core engine
+behind `relaylm fit`'s disk-streaming plans. RelayLM never installs it, so
+install it yourself, on Linux or in WSL2 (not native Windows):
+
+```bash
+git clone https://github.com/JustVugg/colibri ~/colibri
+cd ~/colibri && ./start-here.sh
+coli --version   # 2.4.0 or newer
+```
+
+RelayLM finds `coli` at `ami.colibri.path` in `config.yml`, then on `PATH`,
+then at `~/colibri/c/coli`. It also needs a model already on disk, on a
+local NVMe or SSD drive (not a network drive or `/mnt/c` in WSL2), for
+example `hf download Qwen/Qwen3-30B-A3B`. `coli setup` also serves on port
+8000, RelayLM's model server port: run `coli stop --port 8000` before
+`relaylm setup`.
+
+Check that RelayLM sees it:
+
+```bash
+relaylm fit Qwen/Qwen3-30B-A3B   # a row on colibri, or a line saying why not
+```
+
+The unit tests never run the real `coli`: `tests/unit/test_ami_colibri.py`
+puts a fake `coli` script on `PATH`, and is skipped on native Windows. See
+[Colibrì](docs/guide.md#colibrì) in the user guide for how RelayLM runs it.
+
 ## Running Tests
 
 ```bash
@@ -64,7 +106,13 @@ pytest --cov=relaylm
 
 # Run specific test file
 pytest tests/unit/test_model_selector.py
+
+# End-to-end routing through a real router container (needs Docker and OpenCode)
+RELAYLM_E2E=1 pytest tests/e2e
 ```
+
+Tests never touch your real `~/.config/relaylm` or keychain:
+`tests/conftest.py` gives them a temporary home folder.
 
 ## Linting and Type Checking
 
@@ -84,6 +132,49 @@ ruff format src/ tests/
 # Type check
 mypy src/
 ```
+
+## Verifying a Change
+
+### The CI gates
+
+Run what CI runs before you push:
+
+```bash
+ruff check src/ tests/ && ruff format --check src/ tests/   # Gate: Lint
+mypy src/                                                   # type check
+pytest                                                      # Gate: Tests
+uvx semgrep --config=.semgrep/semgrep.yml src/              # Gate: Security
+pip install pymarkdownlnt codespell                         # Gate: Docs
+pymarkdownlnt --config .pymarkdownlnt.yml scan README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
+codespell --skip=".git,.venv,specs,__pycache__,docs/features/prompts" README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
+python scripts/check_docs_sync.py README.md docs/guide.md docs/config.md
+```
+
+`check_docs_sync.py` fails when the docs name a command or flag that
+`relaylm --help` doesn't have; run it on Linux or in WSL2. On Windows, also
+run `pytest` in WSL2: CI runs the suite there too, and the POSIX-only tests
+are skipped on native Windows.
+
+### By hand
+
+Tests replace containers, GPUs and Colibrì with stubs. For a change to how
+RelayLM starts or routes a model, also try it on a machine that has them:
+
+| You changed | Check by hand |
+|-------------|---------------|
+| Setup, model sizing, containers | `relaylm setup --yes` picks the model you expect and prints the router URL; `relaylm bench` measures it |
+| Router config or tiers | The `curl` checks in [the OpenCode guide](docs/setup-opencode.md#4-check-the-router-routes-correctly) send simple prompts to `local` and complex ones to the cloud |
+| `fit` estimates | `relaylm fit --json` on your machine; compare with `relaylm fit --start`'s measured speed |
+| Colibrì, `fit --start`, `stop` | `relaylm fit <a Colibrì model> --start` prints a URL; a chat request to the router with model `local` is answered by Colibrì (its `x-litellm-model-api-base` header is on port 8001); `relaylm stop colibri` stops it and the router goes back to setup's model |
+| Agent autoconfig | `relaylm autoconfig --dry-run`, then `relaylm autoconfig revert` leaves your files as they were |
+
+Back up `~/.config/relaylm` first if you depend on it: these commands
+change it, and `fit --start` and `stop` rebuild your running router.
+
+Feature specs in [docs/features](docs/features/index.md) list each
+feature's acceptance criteria; a test names the criterion it covers in a
+comment, such as `# FS-010.6.5`. A change to a feature updates its spec,
+and adds a line to the spec's changelog.
 
 ## Adding a Model to the Registry
 
@@ -135,13 +226,8 @@ worth it for any model you expect users to run regularly.
 
 2. Make your changes with granular, atomic commits
 
-3. Run the full quality gate before submitting:
-
-   ```bash
-   ruff check src/ tests/
-   mypy src/
-   pytest
-   ```
+3. Run the CI gates before submitting (see
+   [Verifying a Change](#verifying-a-change)).
 
 4. Push your branch and open a pull request
 

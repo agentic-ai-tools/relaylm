@@ -55,6 +55,7 @@ providers:
 | `router.context` | int | no | Written each time the router is built: the local model's context window, which autoconfig gives OpenCode's `local` model as its limit |
 | `router.auto_context` | int | no | Written each time the router is built: the smallest context window among the cloud models (or the local one without a cloud provider), OpenCode's limit for `relaylm-auto` |
 | `router.local_tok_s` | number | no | Written by setup and `fit --start` when they have a measured speed: the measured speed the router was last built with, which `providers add` and `stop` reuse. See [Local Tiers](#local-tiers) |
+| `router.local_tok_s_for` | string | no | Written with `router.local_tok_s`: the URL of the server that speed was measured on. A rebuild reuses the speed only while that server is the router's `local` model |
 | `providers` | object | no | Configured external providers |
 | `providers.{name}.enabled` | bool | yes | Whether provider is active |
 | `providers.{name}.base_url` | string | yes | Provider API base URL |
