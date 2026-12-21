@@ -93,6 +93,7 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
   - Setup's endpoint (no `container_id`) is left running, and the output says so.
 
   Stopped endpoints are unregistered. A container router is then rebuilt; a native router gets the setup advice. With nothing registered, the command prints `Nothing that relaylm fit --start started is running.` and exits 0.
+- **FS-010.3.11** A measured speed (FS-008.3.9) belongs to the endpoint it was measured on. The router saves `router.local_tok_s_for`, that endpoint's `host_url`, with `router.local_tok_s`. A rebuild with no newly started endpoint (`providers add`, `stop`, a rebuild that drops a dead endpoint) reuses the saved speed only when the primary is that endpoint, or, when `local_tok_s_for` is unset (a config from before this spec), when the primary is setup's; otherwise it passes `None`.
 
 ## 4. Design
 
@@ -135,6 +136,7 @@ The router reads only `InferenceEndpoint` values, never a backend.
 - **FS-010.6.7** Verifies FS-010.3.4. With a container router and a gateway this host can bind, `colibri_args` binds the gateway and `router_url` uses it. With no gateway, it binds `127.0.0.1` and `fit --start` says the router cannot reach it.
 - **FS-010.6.8** Verifies FS-010.3.2, FS-010.3.8. Registering the same `host_url` twice keeps one record. A malformed file reads as empty. With only setup's endpoint, the config equals the FS-001.6.8 fixture.
 - **FS-010.6.9** Verifies FS-002.6.2. A manual check on WSL2 with Colibrì installed: after `relaylm setup` and `relaylm fit <colibri model> --start`, a chat request to the router's OpenAI URL with model `local` is answered by Colibrì.
+- **FS-010.6.10** Verifies FS-010.3.11. After `fit --start` measured Colibrì, the config saves Colibrì's `host_url` with its speed. Once Colibrì is stopped or has died, the rebuilt router routes setup's model with no speed; setup's own speed, saved with its URL or with no URL, is still reused.
 
 ## 7. Decomposition and dependencies
 
@@ -157,3 +159,4 @@ None. FS-008.3.6's "only the router's own model" rule is replaced in behaviour b
 
 - 2026-12-20: created and approved (decisions above).
 - 2026-12-20: implemented. FS-010.6.9 (manual, on WSL2 with Colibrì) is not yet run.
+- 2026-12-21: added FS-010.3.11 and FS-010.6.10. `stop`, or a rebuild that dropped a dead endpoint, had routed setup's model with the gone server's measured speed.

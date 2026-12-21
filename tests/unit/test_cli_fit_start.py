@@ -1,6 +1,6 @@
 import json
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -10,6 +10,7 @@ from relaylm.ami.backends import base, colibri
 from relaylm.ami.planner import plan_policies
 from relaylm.cli import app as cli
 from relaylm.cli.app import app
+from relaylm.router import litellm
 
 from .test_ami_bench import streaming_server
 from .test_ami_planner import arch, topo
@@ -386,6 +387,51 @@ def test_stop_removes_colibri_and_keeps_setup(routed, monkeypatch):
     local, by_name = _local(router)
     assert local["api_base"] == url
     assert BIG not in by_name
+
+
+# FS-010.6.10
+def test_fit_start_saves_which_server_its_speed_is_for(routed, monkeypatch):
+    config, _ = routed
+    result = _started(monkeypatch, served=_ep(), name="colibri")
+    assert result.exit_code == 0, result.output
+    assert config["router"]["local_tok_s"] == 6.0
+    assert config["router"]["local_tok_s_for"] == GATEWAY_URL
+
+
+# FS-010.6.10
+@pytest.mark.parametrize("how", ["stop", "died"])
+def test_a_gone_servers_speed_never_routes_setups_model(routed, monkeypatch, how):
+    # Colibrì's measured speed must not pick the tiers for setup's model.
+    config, _ = routed
+    config["models"] = [{"name": SETUP}]
+    config["router"].update(local_tok_s=0.5, local_tok_s_for=GATEWAY_URL)
+    endpoints.register(_ep(pid=4242))
+    monkeypatch.setattr(colibri, "is_ours", lambda pid: how == "stop")
+    _use(monkeypatch, Stub("colibri", []))
+    with patch(
+        "relaylm.router.litellm.router_inputs", wraps=litellm.router_inputs
+    ) as spy:
+        if how == "stop":
+            assert runner.invoke(app, ["stop"]).exit_code == 0
+        else:
+            del UP[GATEWAY_URL]
+            assert cli._refresh_router(config, config["router"]["local_tok_s"])
+    assert spy.call_args.kwargs["predicted_tok_s"] is None
+    assert spy.call_args.kwargs["api_base"] == "http://relaylm-vllm:8000/v1"
+
+
+# FS-010.6.10
+@pytest.mark.parametrize("saved_for", [None, "http://127.0.0.1:8000/v1"])
+def test_setups_own_speed_is_still_reused(routed, saved_for):
+    # None: a config from before FS-010, when the speed was always setup's.
+    config, _ = routed
+    config["models"] = [{"name": SETUP}]
+    config["router"].update(local_tok_s=6.0, local_tok_s_for=saved_for)
+    with patch(
+        "relaylm.router.litellm.router_inputs", wraps=litellm.router_inputs
+    ) as spy:
+        assert cli._refresh_router(config, 6.0)
+    assert spy.call_args.kwargs["predicted_tok_s"] == 6.0
 
 
 def test_stop_with_nothing_registered(routed):
