@@ -221,6 +221,13 @@ def _is_setups(ep: "InferenceEndpoint") -> bool:
     return ep.backend in ("vllm", "llamacpp", "setup") and ep.container_id is None
 
 
+def _speed_is_for(router: dict[str, Any], ep: "InferenceEndpoint") -> bool:
+    """Whether the saved `local_tok_s` was measured on `ep`. A config from
+    before FS-010 names no server: its speed was always setup's."""
+    saved_for = router.get("local_tok_s_for")
+    return saved_for == ep.host_url if saved_for else _is_setups(ep)
+
+
 def _router_args(eps: list["InferenceEndpoint"]) -> dict[str, Any]:
     """`router_inputs` arguments: the latest started is `local` (FS-010.3.8)."""
     from relaylm.ami import endpoints
@@ -244,12 +251,13 @@ def _start_router(
     on_gpu: bool = True,
     predicted_tok_s: float | None = None,
     fresh: "InferenceEndpoint | None" = None,
-) -> tuple[str, dict[str, float]] | None:
+) -> tuple[str, dict[str, Any]] | None:
     """Start or refresh the LiteLLM router for the live endpoints plus `fresh`.
     Return its URL and the context windows to save under ``router``
     (``context``: local model, ``auto_context``: what relaylm-auto can take),
     or None on failure. A measured `predicted_tok_s` picks the local tiers by
     speed."""
+    from relaylm.ami import endpoints
     from relaylm.config.loader import load_config
     from relaylm.router import litellm
 
@@ -257,7 +265,11 @@ def _start_router(
     # The saved mode is from the last run; this run's flag decides.
     config = {**load_config(), "mode": "team" if team else None}
     try:
-        args = _router_args(_router_endpoints(config, fresh))
+        eps = _router_endpoints(config, fresh)
+        main = endpoints.primary(eps)
+        if fresh is None and not _speed_is_for(config.get("router") or {}, main):
+            predicted_tok_s = None  # measured on a server that is gone
+        args = _router_args(eps)
         context = args["context_tokens"]
         litellm_config, env = litellm.router_inputs(
             config=config, on_gpu=on_gpu, predicted_tok_s=predicted_tok_s, **args
@@ -273,11 +285,12 @@ def _start_router(
         )
         return None
     windows = _windows(mgr.endpoint_url, litellm_config, env, context)
-    saved: dict[str, float] = {**windows}
+    saved: dict[str, Any] = {**windows}
     if predicted_tok_s is not None:
         typer.echo(f"Local model: {predicted_tok_s:.1f} tok/s (measured)")
-        # `providers add` reuses it: it cannot tell which backend serves.
+        # Later rebuilds reuse it while this server stays the local model.
         saved["local_tok_s"] = predicted_tok_s
+        saved["local_tok_s_for"] = main.host_url
     if line := litellm.routing_line(litellm_config):
         typer.echo(line)
     return mgr.endpoint_url, saved
@@ -414,7 +427,7 @@ def _install_native(
     port: int,
     router_port: int,
     bind: str,
-) -> tuple[str, dict[str, float]]:
+) -> tuple[str, dict[str, Any]]:
     """Install vLLM and LiteLLM as systemd services (team mode, --native).
     Return the router URL and the context windows to save under ``router``."""
     from relaylm import native as native_mod
@@ -844,7 +857,7 @@ def setup(
     total_vram_gb = hardware.primary_gpu_vram_gb
     free_vram_gb = hardware.primary_gpu_vram_free_gb
 
-    windows: dict[str, float]
+    windows: dict[str, Any]
     if native:
         endpoint, windows = _install_native(
             selected_specs,
