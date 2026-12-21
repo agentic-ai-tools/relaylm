@@ -4,7 +4,7 @@ This guide connects Claude Code to the RelayLM router. Simple prompts run on
 your local model. Complex ones go to Claude through the Anthropic API.
 
 ```text
-Claude Code ──► RelayLM router (127.0.0.1:4000) ──► local vLLM model  (simple prompts)
+Claude Code ──► RelayLM router (127.0.0.1:4000) ──► local model       (simple prompts)
                                                 └─► Anthropic API     (complex prompts)
 ```
 

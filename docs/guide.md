@@ -91,7 +91,8 @@ uv tool install git+https://github.com/john-agentic-ai-tools/relaylm.git
 relaylm --help
 ```
 
-You should see the list of available commands: `setup`, `agents`, `providers`, `config`.
+You should see the list of available commands, starting with `setup`, `fit`,
+`bench` and `stop`.
 
 ### Windows (WSL2)
 
@@ -133,7 +134,8 @@ Linux distro on Windows 10 22H2+ or Windows 11.
 
 ## Container Runtime
 
-RelayLM uses a container runtime (Podman or Docker) to run the vLLM inference server.
+RelayLM uses a container runtime (Podman or Docker) to run the model server
+(vLLM or llama.cpp) and the prompt router.
 
 ### Installing Podman
 
@@ -211,9 +213,9 @@ This runs in non-interactive mode and:
 
 1. Detects your hardware (RAM, CPU, GPU)
 2. Selects models appropriate for your system
-3. Pulls the vLLM Docker image
-4. Starts a vLLM container with the selected models
-5. Starts the prompt router (LiteLLM) in front of vLLM
+3. Pulls the vLLM or llama.cpp image (see [Backends](#backends))
+4. Starts the model server container with the selected model
+5. Starts the prompt router (LiteLLM) in front of it
 6. Saves configuration to `~/.config/relaylm/config.yml`
 
 After completion, your router is available at `http://127.0.0.1:4000/v1`
@@ -599,12 +601,10 @@ name). `fit` uses these speeds in place of its
 estimate and marks them `(measured)`. A speed counts only for the backend that
 measured it, the same engine version (the local image, or `coli --version`),
 quantization and context, and for 90 days; older runs stay in the file but no
-longer predict anything. When the model `fit --start` measured is
-the one `relaylm setup` serves, the prompt router is refreshed so the tiers
-that model is fast enough for stay local (see
-[Local Tiers](config.md#local-tiers)); `setup` and `providers add` reuse that
-speed later. A model `setup` does not serve, such as a Colibrì model, does not
-change the router yet. The log keeps one 10 MiB backup;
+longer predict anything. With the LiteLLM router, the model `fit --start`
+started becomes its `local` model (see [Routing to the started
+model](#routing-to-the-started-model)), and the measured speed decides which
+tiers stay local (see [Local Tiers](config.md#local-tiers)). The log keeps one 10 MiB backup;
 `relaylm telemetry clear` deletes both files.
 
 ### Advanced Tuning
@@ -791,7 +791,7 @@ prompts to it right away.
 ### Prompt Routing
 
 `relaylm setup` starts a [LiteLLM](https://docs.litellm.ai/docs/proxy/auto_routing)
-proxy in front of vLLM. It scores each prompt with a local heuristic (no
+proxy in front of the local model server. It scores each prompt with a local heuristic (no
 extra model call) and picks a tier. Which tiers stay local depends on what
 the local model can handle; the rest go to the first cloud provider in
 `fallback.order` (everything stays local without one):
@@ -826,7 +826,8 @@ The router serves these model names:
 - `anthropic` / `openai`: always that provider
 
 To see where a request went, read the response header
-`x-litellm-model-api-base` (`http://relaylm-vllm:8000/v1` is the local model).
+`x-litellm-model-api-base`: `http://relaylm-vllm:8000/v1` is setup's model
+server, and an address on port 8001 is Colibrì.
 
 It speaks both the OpenAI API (`/v1/chat/completions`) and the Anthropic API
 (`/v1/messages`). To run without a router, use `relaylm setup --router none`;
@@ -1221,6 +1222,10 @@ that model's download.
 
 A team server installed with `--native` needs nothing: its systemd services
 start at boot and restart after a crash.
+
+A model that `relaylm fit --start` started, such as Colibrì, doesn't restart
+either. Setup notices it no longer answers, says so, and routes without it;
+run `relaylm fit --start` again to bring it back.
 
 ### Container Runtime Not Found
 

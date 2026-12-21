@@ -93,6 +93,11 @@ router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)
 | Command | Description |
 |---------|-------------|
 | `relaylm setup` | Bootstrap the local AI routing environment |
+| `relaylm fit` | The largest useful model this machine can run, and how fast; `--start` starts it |
+| `relaylm stop [backend]` | Stop the servers `fit --start` started, and route without them |
+| `relaylm bench` | Measure time to first token and decode speed of a running server |
+| `relaylm telemetry clear` | Delete the log of measured speeds |
+| `relaylm info` | Print version, package location, git SHA and platform |
 | `relaylm providers add` | Configure an external AI provider |
 | `relaylm providers list` | List configured providers |
 | `relaylm providers remove` | Remove a provider and its key |
