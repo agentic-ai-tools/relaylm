@@ -459,7 +459,18 @@ test file, the speed is read from the model's own file instead, without
 writing anything.
 
 The speeds are estimates from memory and disk bandwidth, shown as ranges and
-labelled `modeled`. Prompt processing speed is not estimated. Models streamed
+labelled `modeled`. Experts streamed from disk are timed with the disk's speed
+at the size the engine reads them in, not its sequential speed; the range runs
+from a cold expert cache with no overlap of disk reads and compute (a fresh
+start) to a warm one with full overlap. After `fit --start` has measured a model on
+this machine, other models' ranges are corrected from that run and labelled
+`calibrated`. `fit --json` lists under `assumed` what each estimate had to
+guess, and the label names it. Memory bandwidths are peaks, so every range
+reads GPU and RAM at 60-85% of them, as decode reaches. `GPU spec sheet` means
+the GPU's published bandwidth was used, `GPU bandwidth
+guessed` for a GPU not in RelayLM's table, and `size estimated` when the model's
+quantization is unknown and no file size gives it, so it is sized at 16 bits.
+Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
 under `/mnt/c` in WSL2. Native Windows is not supported yet.
@@ -474,7 +485,7 @@ replace a model server that runs with another config.
 #### Colibrì
 
 [Colibrì](https://github.com/JustVugg/colibri) runs large mixture-of-experts
-models from disk with little RAM. RelayLM follows its `v2.4.0` release and
+models from disk with little RAM. RelayLM needs Colibrì 2.4.0 or newer and
 runs `coli serve` as a host process on `127.0.0.1:8001`, with the RAM budget
 and context from the plan. RelayLM never installs Colibrì or downloads its
 models. Install it yourself:
@@ -509,10 +520,13 @@ A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
 weights stay in the GGUF. If the import fails, `fit` shows coli's error and
 tries the next plan.
 
-Colibrì `v2.4.0` runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
-DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the model's
-`config.json` and says when Colibrì cannot run it, or where it looked when it
-found no copy.
+Colibrì 2.4.0 runs model families such as Qwen3, Qwen3.5, Qwen4, GLM,
+DeepSeek V4, Kimi, Mistral Large 4 and MiMo. `fit` reads the version from
+`coli --version` and the model's `config.json`, and says when Colibrì cannot
+run the model, when the installed Colibrì is too old, or where it looked when
+it found no copy. A Colibrì newer than any RelayLM has tested is used with a
+warning. Before it starts, `fit --start` asks `coli doctor` whether Colibrì
+knows the model's family, and tries the next plan when it does not.
 
 After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use
@@ -551,10 +565,14 @@ the speed is shown as `(estimated from N stream events)`.
 
 Each result goes to `~/.config/relaylm/telemetry.jsonl` (readable only by
 you, never sent anywhere): the hardware, model, backend, policy, context,
-time to first token, tokens per second and whether the start worked. It never
+time to first token, tokens per second, the speed `fit` predicted, Colibrì's
+disk-wait and compute time per token, and whether the start worked. It never
 holds prompts, replies, keys or paths (a local model is logged by its folder
 name). `fit` uses these speeds in place of its
-estimate and marks them `(measured)`. When the model `fit --start` measured is
+estimate and marks them `(measured)`. A speed counts only for the backend that
+measured it, the same engine version (the local image, or `coli --version`),
+quantization and context, and for 90 days; older runs stay in the file but no
+longer predict anything. When the model `fit --start` measured is
 the one `relaylm setup` serves, the prompt router is refreshed so the tiers
 that model is fast enough for stay local (see
 [Local Tiers](config.md#local-tiers)); `setup` and `providers add` reuse that

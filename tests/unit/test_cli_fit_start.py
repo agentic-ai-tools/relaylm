@@ -47,6 +47,9 @@ class Stub:
     def endpoint(self):
         return self.url
 
+    def version(self, policy):
+        return None
+
 
 @pytest.fixture
 def machine(monkeypatch, tmp_path):
@@ -352,3 +355,83 @@ def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
         }
     )
     assert cli._logged_speed("Qwen/Qwen3-8B-AWQ", "vllm", gpu=True) == 40.0
+
+
+class Profiled(Stub):
+    """A Colibrì-like stub whose `/profile` gains `turns` during the benchmark."""
+
+    def __init__(self, *a, before=None, after=None, **k):
+        super().__init__(*a, **k)
+        self.profiles = iter([before, after])
+
+    def turn_profile(self):
+        return next(self.profiles)
+
+
+def _turn(tokens, wait, matmul):
+    return {
+        "completion_tokens": tokens,
+        "expert_wait_s": wait,
+        "expert_matmul_s": matmul,
+        "attention_s": 0.5,
+        "lm_head_s": 0.5,
+    }
+
+
+def _last_line(machine):
+    return json.loads((machine / "telemetry.jsonl").read_text().splitlines()[-1])
+
+
+# FS-007.6.11, FS-007.6.13
+def test_start_records_the_prediction_and_disk_and_compute_time(machine, monkeypatch):
+    old = _turn(100, 99.0, 99.0)
+    new = [_turn(10, 1.0, 2.0), _turn(10, 2.0, 2.0), _turn(20, 3.0, 4.0)]
+    stub = Profiled(
+        "colibri", ["all-gpu"],
+        before={"seq": 1, "turns": [old]},
+        after={"seq": 4, "turns": [old, *new]},
+    )  # fmt: skip
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, stub)
+    _speeds(monkeypatch, {stub.url: 1000.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    line = _last_line(machine)
+    assert len(line["predicted_tps"]) == 2
+    assert line["estimator_version"] == estimator.ESTIMATOR_VERSION
+    assert line["active_params_b"] == 7.0 and "modeled_io_s" in line
+    assert line["io_s_per_token"] == pytest.approx(6.0 / 40)
+    assert line["compute_s_per_token"] == pytest.approx((8.0 + 3.0) / 40)
+
+
+# FS-007.6.13
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (None, None),  # /profile failed
+        ({"seq": 2, "turns": [_turn(1, 1, 1)]}, {"seq": 2, "turns": [_turn(1, 1, 1)]}),
+        ({"seq": 0, "turns": []}, {"seq": 1, "turns": [{"completion_tokens": 3}]}),
+    ],
+)
+def test_no_profile_figures_still_starts(machine, monkeypatch, before, after):
+    stub = Profiled("colibri", ["all-gpu"], before=before, after=after)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, stub)
+    _speeds(monkeypatch, {stub.url: 1000.0})
+    assert _fit_start(machine).exit_code == 0
+    line = _last_line(machine)
+    assert line["outcome"] == "ok"
+    assert "io_s_per_token" not in line and "compute_s_per_token" not in line
+
+
+# FS-006.6.28: an untested Colibrì release is started, with a warning
+def test_untested_colibri_version_warns(machine, monkeypatch):
+    good = Stub("colibri", ["ram-resident"], "http://good/v1")
+    good.version_warning = lambda: "Colibrì 3.0.0 is newer than 2.4.0"
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, good)
+    _fixed_estimate(monkeypatch, 20.0)
+    _speeds(monkeypatch, {"http://good/v1": 25.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert "Warning: Colibrì 3.0.0 is newer than 2.4.0" in result.output

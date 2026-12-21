@@ -11,6 +11,12 @@ from relaylm.ami.profiler import Measure, MemoryTopology, profile_topology
 from relaylm.hardware.detector import HardwareProfile
 
 UNKNOWN = Measure(None, "unknown")
+NONE = (UNKNOWN, UNKNOWN, {})
+BLOCKS = {
+    (b, t): Measure(2.0, "measured")
+    for b in profiler.BLOCK_SIZES
+    for t in profiler.BLOCK_THREADS
+}
 
 
 @pytest.fixture
@@ -42,7 +48,7 @@ def stubbed(monkeypatch, tmp_path):
 
     def storage(model_dir):
         calls["storage"] += 1
-        return Measure(5.0, "measured"), Measure(400000.0, "measured")
+        return Measure(5.0, "measured"), Measure(400000.0, "measured"), BLOCKS
 
     monkeypatch.setattr(profiler, "ram_bandwidth", ram)
     monkeypatch.setattr(profiler, "storage_read", storage)
@@ -91,8 +97,7 @@ def test_storage_probe_removes_file_on_failure(tmp_path, monkeypatch):
         raise OSError("read failed")
 
     monkeypatch.setattr(profiler, "_timed_reads", boom)
-    seq, iops = profiler.storage_read(tmp_path, size=1 << 20)
-    assert (seq, iops) == (UNKNOWN, UNKNOWN)
+    assert profiler.storage_read(tmp_path, size=1 << 20) == NONE
     assert list(tmp_path.iterdir()) == []
 
 
@@ -102,7 +107,7 @@ def test_storage_probe_skipped_when_disk_is_tight(tmp_path, monkeypatch):
         free = 3 * (1 << 30) - 1  # under 2 GiB + a 1 GiB file
 
     monkeypatch.setattr(profiler.shutil, "disk_usage", lambda p: Usage)
-    assert profiler.storage_read(tmp_path) == (UNKNOWN, UNKNOWN)
+    assert profiler.storage_read(tmp_path) == NONE
     assert list(tmp_path.iterdir()) == []
 
 
@@ -111,7 +116,7 @@ def test_storage_probe_skipped_when_disk_is_tight(tmp_path, monkeypatch):
     not hasattr(os, "posix_fadvise"), reason="cannot drop the page cache here"
 )
 def test_storage_probe_measures_and_cleans_up(tmp_path):
-    seq, iops = profiler.storage_read(tmp_path, size=1 << 20)
+    seq, iops, _ = profiler.storage_read(tmp_path, size=1 << 20)
     assert seq.source == iops.source == "measured"
     assert seq.value > 0 and iops.value > 0
     assert list(tmp_path.iterdir()) == []
@@ -124,7 +129,7 @@ def test_storage_probe_gives_up_at_the_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(profiler.os, "posix_fadvise", lambda *a: None, raising=False)
     written = []
     monkeypatch.setattr(profiler.os, "fsync", written.append)
-    assert profiler.storage_read(tmp_path, size=1 << 30) == (UNKNOWN, UNKNOWN)
+    assert profiler.storage_read(tmp_path, size=1 << 30) == NONE
     assert len(written) <= 2  # stopped long before the whole 1 GiB
     assert list(tmp_path.iterdir()) == []
 
@@ -146,15 +151,15 @@ def test_ram_bandwidth_real_run():
     assert m.source == "measured" and m.value > 1.0
 
 
-# FS-003.6.12
+# FS-003.6.17
 def test_gpu_bandwidth_and_pcie():
     assert profiler.pcie_bandwidth(4, 16) == Measure(31.5, "nominal")
     assert profiler.pcie_bandwidth(None, 16) == UNKNOWN
     m = profiler.gpu_bandwidth("NVIDIA GeForce RTX 3060 Ti")
     assert m.source == "nominal" and m.value > 0
     laptop = profiler.gpu_bandwidth("NVIDIA GeForce RTX 4060 Laptop GPU")
-    assert laptop == Measure(250.0, "nominal")
-    assert profiler.gpu_bandwidth("Tesla P40") == Measure(250.0, "nominal")
+    assert laptop == Measure(250.0, "assumed")
+    assert profiler.gpu_bandwidth("Tesla P40") == Measure(250.0, "assumed")
     assert profiler.gpu_bandwidth("unknown") == UNKNOWN
 
 
@@ -262,7 +267,7 @@ def test_slow_probe_is_not_cached(stubbed, monkeypatch, tmp_path):
 # FS-003.6.6
 def test_failed_probe_is_not_cached(stubbed, monkeypatch, tmp_path):
     works = profiler.storage_read
-    monkeypatch.setattr(profiler, "storage_read", lambda d: (UNKNOWN, UNKNOWN))
+    monkeypatch.setattr(profiler, "storage_read", lambda d: NONE)
     assert profile_topology(tmp_path).storage.seq_read_gbs == UNKNOWN
     monkeypatch.setattr(profiler, "storage_read", works)
     assert profile_topology(tmp_path).storage.seq_read_gbs.value == 5.0
@@ -346,18 +351,21 @@ def _tight(monkeypatch):
 def test_tight_disk_reads_the_model_file_instead(tmp_path, monkeypatch):
     _tight(monkeypatch)
     weights = tmp_path / "model-00001-of-00002.safetensors"
-    body = os.urandom(3 << 20)
+    body = b"\0" * (1 << 20) + b"\xff" * (2 << 20)  # 0xff only past the probe
     weights.write_bytes(body)
     (tmp_path / "config.json").write_text("{}")
     read = []
     real_read = os.read
-    monkeypatch.setattr(
-        profiler.os, "read", lambda fd, n: read.append(n) or real_read(fd, n)
-    )
-    assert profiler.storage_read(tmp_path, size=1 << 20) == (UNKNOWN, UNKNOWN)
-    seq, iops = profiler.storage_read_in_place(tmp_path, size=1 << 20)
+
+    def spy(fd, n):
+        read.append(real_read(fd, n))
+        return read[-1]
+
+    monkeypatch.setattr(profiler.os, "read", spy)
+    assert profiler.storage_read(tmp_path, size=1 << 20) == NONE
+    seq, iops, _ = profiler.storage_read_in_place(tmp_path, size=1 << 20)
     assert seq.source == iops.source == "measured"
-    assert sum(read) == 1 << 20  # stops at the probe size
+    assert not any(b"\xff" in r for r in read)  # stops at the probe size
     assert weights.read_bytes() == body
     assert sorted(p.name for p in tmp_path.iterdir()) == [
         "config.json",
@@ -369,10 +377,7 @@ def test_tight_disk_reads_the_model_file_instead(tmp_path, monkeypatch):
 def test_tight_disk_without_a_big_model_file_is_unknown(tmp_path, monkeypatch):
     _tight(monkeypatch)
     (tmp_path / "small.gguf").write_bytes(b"x" * 1024)
-    assert profiler.storage_read_in_place(tmp_path, size=1 << 20) == (
-        UNKNOWN,
-        UNKNOWN,
-    )
+    assert profiler.storage_read_in_place(tmp_path, size=1 << 20) == NONE
     assert [p.name for p in tmp_path.iterdir()] == ["small.gguf"]
 
 
@@ -380,15 +385,108 @@ def test_tight_disk_without_a_big_model_file_is_unknown(tmp_path, monkeypatch):
 def test_in_place_figures_are_used_but_not_cached(stubbed, monkeypatch, tmp_path):
     # Pages another program maps stay in memory, so a read of the model file
     # can be too fast: it is not kept for 30 days.
-    monkeypatch.setattr(profiler, "storage_read", lambda d: (UNKNOWN, UNKNOWN))
+    monkeypatch.setattr(profiler, "storage_read", lambda d: NONE)
     calls = []
 
     def in_place(d):
         calls.append(d)
-        return Measure(3.0, "measured"), Measure(1000.0, "measured")
+        return Measure(3.0, "measured"), Measure(1000.0, "measured"), BLOCKS
 
     monkeypatch.setattr(profiler, "storage_read_in_place", in_place)
     assert profile_topology(tmp_path).storage.seq_read_gbs.value == 3.0
     assert not (tmp_path / "cfg" / "hardware.json").exists()
     profile_topology(tmp_path)
     assert len(calls) == 2
+
+
+def _file(tmp_path: Path, size: int) -> Path:
+    path = tmp_path / "probe.bin"
+    path.write_bytes(os.urandom(size))
+    return path
+
+
+# FS-003.6.15
+def test_block_probe_measures_without_pread(tmp_path, monkeypatch):
+    monkeypatch.delattr(profiler.os, "pread", raising=False)
+    size = 16 << 20
+    seq, iops, blocks = profiler._timed_reads(
+        _file(tmp_path, size), size, time.perf_counter() + 60
+    )
+    assert seq.source == iops.source == "measured"
+    assert set(blocks) == set(BLOCKS)
+    assert all(m.source == "measured" and m.value > 0 for m in blocks.values())
+
+
+# FS-003.6.15
+@pytest.mark.parametrize("threads", profiler.BLOCK_THREADS)
+def test_block_probe_reads_each_offset_once(tmp_path, monkeypatch, threads):
+    seeks = []
+    real_seek = os.lseek
+    monkeypatch.setattr(
+        profiler.os, "lseek", lambda fd, o, w: seeks.append(o) or real_seek(fd, o, w)
+    )
+    block = profiler.BLOCK_SIZES[0]
+    m = profiler._block_read(
+        _file(tmp_path, 4 << 20), 4 << 20, block, threads, time.perf_counter() + 60
+    )
+    assert m.source == "measured"
+    assert len(seeks) == len(set(seeks)) == (4 << 20) // block
+    assert all(o % block == 0 for o in seeks)
+
+
+# FS-003.6.15
+def test_late_block_probes_are_unknown_and_the_rest_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(profiler, "_RAND_BUDGET_S", 0.3)
+    monkeypatch.setattr(profiler, "_RAND_READS", 10**9)
+    size = 1 << 20
+    # The 4 KiB probe runs 0.3 s, so the deadline is past when blocks start.
+    seq, iops, blocks = profiler._timed_reads(
+        _file(tmp_path, size), size, time.perf_counter() + 0.2
+    )
+    assert seq.source == iops.source == "measured"
+    assert blocks and all(m == UNKNOWN for m in blocks.values())
+
+
+# FS-003.6.16
+def test_cache_without_block_figures_is_measured_again(stubbed, tmp_path):
+    profile_topology(tmp_path)
+    path = tmp_path / "cfg" / "hardware.json"
+    data = json.loads(path.read_text())
+    (key,) = data["entries"]
+    data["entries"][key]["values"] = {"ram": 1.0, "seq": 1.0, "iops": 1.0}
+    path.write_text(json.dumps(data))
+    t = profile_topology(tmp_path)
+    assert stubbed["storage"] == 2
+    assert t.storage.block_read_gbs == BLOCKS
+    assert list(json.loads(path.read_text())["entries"]) == [key]
+
+
+def test_block_figures_come_back_from_the_cache(stubbed, tmp_path):
+    profile_topology(tmp_path)
+    assert profile_topology(tmp_path).storage.block_read_gbs == BLOCKS
+    assert stubbed["storage"] == 1
+
+
+# FS-003.6.15
+def test_a_block_probe_left_too_little_time_is_unknown(tmp_path):
+    path = _file(tmp_path, 1 << 20)
+    soon = time.perf_counter() + profiler._BLOCK_BUDGET_S / 4
+    assert profiler._block_read(path, 1 << 20, 256 << 10, 1, soon) == UNKNOWN
+
+
+# FS-003.6.16
+def test_slow_disk_with_cut_block_probes_is_measured_once(
+    stubbed, monkeypatch, tmp_path
+):
+    def slow(model_dir):
+        stubbed["storage"] += 1
+        cut = {k: (m if k[0] == profiler.BLOCK_SIZES[0] else UNKNOWN)
+               for k, m in BLOCKS.items()}  # fmt: skip
+        return Measure(0.2, "measured"), Measure(5000.0, "measured"), cut
+
+    monkeypatch.setattr(profiler, "storage_read", slow)
+    first = profile_topology(tmp_path).storage.block_read_gbs
+    again = profile_topology(tmp_path).storage.block_read_gbs
+    assert stubbed["storage"] == 1
+    assert again == first
+    assert again[(profiler.BLOCK_SIZES[-1], 8)] == UNKNOWN

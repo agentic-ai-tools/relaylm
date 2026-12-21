@@ -180,6 +180,9 @@ class StubBackend:
     def endpoint(self):
         return f"http://127.0.0.1:1/{self.name}/v1"
 
+    def version(self, policy):
+        return None
+
 
 @pytest.fixture
 def machine(monkeypatch, tmp_path):
@@ -321,6 +324,9 @@ def test_storage_needs_differ_by_backend(podman, monkeypatch, tmp_path):
 
     monkeypatch.setattr(vllm_backend.shutil, "disk_usage", lambda p: Usage)
     monkeypatch.setattr(colibri, "find_coli", lambda config: Path("/usr/bin/coli"))
+    monkeypatch.setattr(
+        colibri.ColibriBackend, "_version_line", lambda self: "colibri 2.4.0"
+    )
     monkeypatch.setattr(colibri.sys, "platform", "linux")
     spec = find("Qwen/Qwen3-8B-AWQ")
     model = arch(spec.name, total=spec.params_b)
@@ -356,3 +362,79 @@ def test_llamacpp_finds_its_cached_gguf(podman, monkeypatch, tmp_path):
     cache.mkdir(parents=True)
     (cache / "Qwen_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf").write_text("")
     assert llama.can_run(model, plan) is None
+
+
+# FS-007.6.13
+def test_turn_profile_reads_colibri_profile(monkeypatch, tmp_path):
+    seen = []
+
+    def fake_json(url, body=None, timeout=30):
+        seen.append((url, timeout))
+        return {"seq": 2, "turns": [{"completion_tokens": 4}]}
+
+    monkeypatch.setattr(colibri, "_json", fake_json)
+    b = colibri.ColibriBackend(config={}, port=8123)
+    assert b.turn_profile() == {"seq": 2, "turns": [{"completion_tokens": 4}]}
+    assert seen == [("http://127.0.0.1:8123/profile", 5)]
+
+    def down(url, body=None, timeout=30):
+        raise OSError("refused")
+
+    monkeypatch.setattr(colibri, "_json", down)
+    assert b.turn_profile() is None
+    monkeypatch.setattr(colibri, "_json", lambda *a, **k: ["not", "a", "dict"])
+    assert b.turn_profile() is None
+
+
+# FS-007.6.19
+def test_container_version_is_the_image_of_the_policy(monkeypatch):
+    from relaylm.container import vllm as images
+
+    calls = []
+
+    def image_id(runtime, image):
+        calls.append(image)
+        return {images.LLAMACPP_CUDA_IMAGE: "sha256:cuda"}.get(image)
+
+    monkeypatch.setattr(vllm_backend, "_runtime", lambda: "podman")
+    monkeypatch.setattr(vllm_backend, "image_id", image_id)
+    llama = vllm_backend.ContainerBackend("llamacpp")
+    assert llama.version("all-gpu") == "sha256:cuda"
+    assert llama.version("all-gpu") == "sha256:cuda"
+    assert llama.version("ram-resident") is None  # CPU image not pulled
+    assert calls == [images.LLAMACPP_CUDA_IMAGE, images.LLAMACPP_IMAGE]
+    monkeypatch.setattr(vllm_backend, "_runtime", lambda: None)
+    assert vllm_backend.ContainerBackend("vllm").version("all-gpu") is None
+
+
+# FS-007.6.19
+@pytest.mark.parametrize(
+    ("out", "version"),
+    [("colibri 1.4.2\n", "1.4.2"), ("colibri unknown\n", None), ("", None)],
+)
+def test_colibri_version(monkeypatch, tmp_path, out, version):
+    import subprocess
+
+    seen = []
+
+    def run(args, **kw):
+        seen.append((args, kw.get("timeout")))
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(colibri, "find_coli", lambda config: tmp_path / "coli")
+    monkeypatch.setattr(colibri.subprocess, "run", run)
+    b = colibri.ColibriBackend(config={})
+    assert b.version("stream-experts") == version
+    b.version("ram-resident")
+    assert seen == [([str(tmp_path / "coli"), "--version"], 5)]
+
+
+def test_colibri_version_when_coli_fails(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(colibri, "find_coli", lambda config: tmp_path / "coli")
+    monkeypatch.setattr(colibri.subprocess, "run", boom)
+    assert colibri.ColibriBackend(config={}).version("stream-experts") is None
+    monkeypatch.setattr(colibri, "find_coli", lambda config: None)
+    assert colibri.ColibriBackend(config={}).version("stream-experts") is None

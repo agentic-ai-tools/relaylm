@@ -37,7 +37,7 @@ This follows the project principle that setup is one command and sizes itself: u
 
 ### In scope
 
-- A hardware memory topology (RAM bandwidth, GPU details, PCIe, NVMe sequential and random reads, free disk) measured by a profiler (FS-003).
+- A hardware memory topology (RAM bandwidth, GPU details, PCIe, NVMe sequential, random and block reads, free disk) measured by a profiler (FS-003).
 - Model architecture discovery from the model card and files: dense or MoE, parameters, experts, shared weights, KV cache, quantization (FS-004).
 - Placement policies, a memory planner, a performance estimator and a `relaylm fit` command that reports the largest useful model and its expected speed (FS-005).
 - An execution backend interface with adapters for vLLM, llama.cpp, cloud providers and Colibrì (FS-006).

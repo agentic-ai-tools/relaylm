@@ -57,10 +57,9 @@ def test_lookup_takes_the_median_of_the_last_five(log_dir):
     machine = replace(topo(), key="hw")
     plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
     assert telemetry.TelemetryHistory("llamacpp").lookup(model, plan, machine) == 4
-    assert telemetry.TelemetryHistory().lookup(model, plan, machine) == 4
     assert telemetry.TelemetryHistory("vllm").lookup(model, plan, machine) is None
     other = Plan("all-gpu", CTX, (("resident", "gpu", 4.0),))
-    assert telemetry.TelemetryHistory().lookup(model, other, machine) is None
+    assert telemetry.TelemetryHistory("llamacpp").lookup(model, other, machine) is None
 
 
 # FS-007.6.10
@@ -89,7 +88,8 @@ def test_local_model_paths_are_not_logged(log_dir, tmp_path):
     assert "alice" not in line and json.loads(line)["model"] == "qwen36"
     plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
     machine = replace(topo(), key="hw")
-    assert telemetry.TelemetryHistory().lookup(arch(str(folder)), plan, machine) == 7
+    history = telemetry.TelemetryHistory("llamacpp")
+    assert history.lookup(arch(str(folder)), plan, machine) == 7
 
 
 # FS-002.6.3
@@ -125,3 +125,200 @@ def test_clear_removes_both_files(log_dir):
     (log_dir / "telemetry.jsonl.1").write_text("{}\n")
     telemetry.clear()
     assert not os.listdir(log_dir)
+
+
+def _run(model="org/A", tps=4.0, predicted=(1.0, 3.0), version=None, **extra):
+    from relaylm.ami.estimator import ESTIMATOR_VERSION
+
+    return (
+        _event(tps)
+        | {
+            "model": model,
+            "predicted_tps": list(predicted),
+            "modeled_io_s": 0.5,
+            "active_params_b": 10.0,
+            "estimator_version": version or ESTIMATOR_VERSION,
+        }
+        | extra
+    )
+
+
+def _cal(hardware="hw", backend="llamacpp"):
+    plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
+    machine = replace(topo(), key=hardware)
+    return telemetry.TelemetryHistory(backend).calibration(plan, machine)
+
+
+# FS-007.6.11
+def test_record_keeps_the_prediction_and_no_text(log_dir):
+    telemetry.record(_run(io_s_per_token=0.2, compute_s_per_token=0.1))
+    line = json.loads((log_dir / "telemetry.jsonl").read_text())
+    assert line["predicted_tps"] == [1.0, 3.0]
+    assert (line["modeled_io_s"], line["active_params_b"]) == (0.5, 10.0)
+    assert (line["io_s_per_token"], line["compute_s_per_token"]) == (0.2, 0.1)
+    assert set(line) - KEYS == {
+        "predicted_tps", "modeled_io_s", "active_params_b", "estimator_version",
+        "io_s_per_token", "compute_s_per_token",
+    }  # fmt: skip
+
+
+# FS-007.6.12
+def test_calibration_ratio_from_another_model(log_dir):
+    telemetry.record(_run(tps=4.0, predicted=(1.0, 3.0)))  # twice the midpoint
+    cal = _cal()
+    assert cal.ratio == pytest.approx(2.0)
+    assert cal.io_scale is None and cal.compute_s_per_b is None
+
+
+# FS-007.6.12
+def test_calibration_from_measured_disk_and_compute(log_dir):
+    telemetry.record(_run(io_s_per_token=1.0, compute_s_per_token=0.2))
+    cal = _cal()
+    assert cal.io_scale == pytest.approx(2.0)  # 1.0 measured / 0.5 modeled
+    assert cal.compute_s_per_b == pytest.approx(0.02)
+    assert cal.ratio is None
+
+
+# FS-007.6.12
+def test_calibration_ignores_other_hardware_and_estimators(log_dir):
+    telemetry.record(_run(version=1))
+    telemetry.record(_run() | {"hardware": "other"})
+    telemetry.record(_run() | {"outcome": "too_slow"})
+    telemetry.record(_event(4.0))  # a line from before predictions were kept
+    assert _cal() is None
+    assert _cal(backend="colibri") is None
+
+
+# FS-007.6.12
+def test_a_measured_zero_disk_wait_is_kept(log_dir):
+    telemetry.record(_run(io_s_per_token=0.0))
+    assert _cal().io_scale == 0.0
+
+
+PLAN = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
+MACHINE = replace(topo(), key="hw")
+MODEL = arch("org/M")  # quant "test"
+
+
+def _history(backend="llamacpp", version=None):
+    return telemetry.TelemetryHistory(backend, lambda policy: version)
+
+
+def _aged(log_dir, days):
+    """Backdate every logged line by `days`."""
+    from datetime import UTC, datetime, timedelta
+
+    path = log_dir / "telemetry.jsonl"
+    when = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+    lines = [
+        json.loads(ln) | {"timestamp": when} for ln in path.read_text().splitlines()
+    ]
+    path.write_text("".join(json.dumps(ln) + "\n" for ln in lines))
+
+
+# FS-007.6.14
+def test_backends_never_share_history(log_dir):
+    telemetry.record(_event(40.0) | {"backend": "vllm"})
+    telemetry.record(_event(2.0) | {"backend": "colibri"})
+    assert _history("vllm").lookup(MODEL, PLAN, MACHINE) == 40
+    assert _history("colibri").lookup(MODEL, PLAN, MACHINE) == 2
+    telemetry.record(_run(tps=4.0) | {"backend": "vllm"})
+    assert _cal(backend="vllm").ratio == pytest.approx(2.0)
+    assert _cal(backend="colibri") is None
+
+
+# FS-007.6.15
+def test_another_engine_version_is_never_used(log_dir):
+    telemetry.record(_event(10.0) | {"backend_version": "A"})
+    assert _history(version="B").lookup(MODEL, PLAN, MACHINE) is None
+    telemetry.record(_event(5.0))  # an old line: no version
+    assert _history(version="B").lookup(MODEL, PLAN, MACHINE) == 5
+    telemetry.record(_event(7.0) | {"backend_version": "B"})
+    assert _history(version="B").lookup(MODEL, PLAN, MACHINE) == 7
+    assert _history(version=None).lookup(MODEL, PLAN, MACHINE) == 7  # median 5,7,10
+
+
+# FS-007.6.15
+def test_calibration_keeps_to_the_engine_version(log_dir):
+    telemetry.record(_run(backend_version="A"))
+    plan, machine = PLAN, MACHINE
+    assert _history(version="B").calibration(plan, machine) is None
+    assert _history(version="A").calibration(plan, machine).ratio == pytest.approx(2)
+
+
+# FS-007.6.16
+def test_other_hardware_is_never_used(log_dir):
+    telemetry.record(_event(10.0) | {"hardware": "other"})
+    telemetry.record(_run() | {"hardware": "other"})
+    assert _history().lookup(MODEL, PLAN, MACHINE) is None
+    assert _history().calibration(PLAN, MACHINE) is None
+
+
+# FS-007.6.17
+@pytest.mark.parametrize(
+    ("fields", "matches"),
+    [
+        ({"quant": "test"}, True),
+        ({}, True),  # recorded before quant was
+        ({"quant": "Q4_K_M"}, False),
+        ({"context": CTX // 2}, False),
+    ],
+)
+def test_quant_and_context_must_match(log_dir, fields, matches):
+    telemetry.record(_event(9.0) | fields)
+    found = _history().lookup(MODEL, PLAN, MACHINE)
+    assert found == (9.0 if matches else None)
+
+
+# FS-007.6.17
+@pytest.mark.parametrize(
+    ("recorded", "matches"), [(8.0, True), (12.4, True), (7.0, False), (None, True)]
+)
+def test_stream_cache_within_a_quarter_matches(log_dir, recorded, matches):
+    plan = Plan("stream-experts", CTX, (("experts", "nvme", 100.0),), cache_gb=10.0)
+    telemetry.record(_event(1.5, policy="stream-experts") | {"cache_gb": recorded})
+    found = _history().lookup(MODEL, plan, MACHINE)
+    assert found == (1.5 if matches else None)
+
+
+# FS-007.6.17
+def test_an_incompatible_run_still_calibrates(log_dir):
+    from relaylm.ami.estimator import estimate
+
+    telemetry.record(_run(model="org/M") | {"quant": "Q4_K_M"})
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.basis == "calibrated"
+
+
+# FS-007.6.18
+def test_missing_or_unusable_history_is_modeled(log_dir):
+    from relaylm.ami.estimator import estimate
+
+    assert estimate(PLAN, MODEL, MACHINE, _history()).basis == "modeled"
+    (log_dir / "telemetry.jsonl").write_text("not json\n")
+    telemetry.record(_run(outcome="failed_start"))
+    telemetry.record(_run(outcome="too_slow"))
+    telemetry.record({"model": "org/M", "decode_tps": 50.0, "outcome": "ok",
+                      "hardware": "hw"})  # a `relaylm bench` line  # fmt: skip
+    assert _history().lookup(MODEL, PLAN, MACHINE) is None
+    assert estimate(PLAN, MODEL, MACHINE, _history()).basis == "modeled"
+
+
+# FS-007.6.18
+@pytest.mark.parametrize(("days", "used"), [(30, True), (91, False)])
+def test_old_runs_are_skipped(log_dir, days, used):
+    telemetry.record(_run(tps=6.0))
+    _aged(log_dir, days)
+    assert (_history().lookup(arch("org/A"), PLAN, MACHINE) == 6.0) is used
+    assert (_history().calibration(PLAN, MACHINE) is not None) is used
+    args = (["org/A"], "hw", "llamacpp", "ram-resident")
+    assert (telemetry.latest_speed(*args) == 6.0) is used
+
+
+# FS-007.6.19
+def test_latest_speed_keeps_to_the_engine_version(log_dir):
+    telemetry.record(_event(6.0) | {"backend_version": "A"})
+    args = (["org/M"], "hw", "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args, version="A") == 6.0
+    assert telemetry.latest_speed(*args, version="B") is None
+    assert telemetry.latest_speed(*args) == 6.0

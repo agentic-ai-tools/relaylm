@@ -219,7 +219,23 @@ def _start_router(
     return mgr.endpoint_url, saved
 
 
-def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
+_RESTS_ON = {
+    "quant_bits": "size estimated",
+    "gpu_bandwidth": "GPU bandwidth guessed",
+    "nominal_gpu_bandwidth": "GPU spec sheet",
+}
+
+
+def _rests_on(est: "Estimate") -> list[str]:
+    """What a modeled range rests on, for the fit row (FS-005.3.21)."""
+    if est.basis == "measured":
+        return []
+    return [_RESTS_ON[a] for a in est.assumed if a in _RESTS_ON]
+
+
+def _logged_speed(
+    model: str, backend: str, gpu: bool, version: str | None = None
+) -> float | None:
     """The newest speed measured for `model` as setup serves it: same backend,
     same policy, this machine. A CPU run never decides for a GPU server."""
     from relaylm.ami import profiler, telemetry
@@ -233,7 +249,8 @@ def _logged_speed(model: str, backend: str, gpu: bool) -> float | None:
     # fit --start logs a speed under the key of the disk the model is on.
     for name in names:
         key = profiler.hardware_key(_model_disk(name, folder)[0])
-        if (tps := telemetry.latest_speed([name], key, backend, policy)) is not None:
+        tps = telemetry.latest_speed([name], key, backend, policy, version)
+        if tps is not None:
             return tps
     return None
 
@@ -428,7 +445,7 @@ def setup(
     """Bootstrap the local AI routing environment."""
     from relaylm.config.backup import create_backup
     from relaylm.config.loader import load_config, save_config
-    from relaylm.container.runtime import detect_runtime
+    from relaylm.container.runtime import detect_runtime, image_id
     from relaylm.hardware.detector import detect
     from relaylm.models.access import check_access, gated_help
     from relaylm.models.registry import REGISTRY, ModelSpec
@@ -907,7 +924,12 @@ def setup(
                 workers=workers,
                 team=team,
                 on_gpu=use_gpu,  # what the model server was started with
-                predicted_tok_s=_logged_speed(selected_specs[0].name, backend, use_gpu),
+                predicted_tok_s=_logged_speed(
+                    selected_specs[0].name,
+                    backend,
+                    use_gpu,
+                    image_id(rt, manager.image),  # the engine version it runs
+                ),
             )
             if started is None:
                 raise typer.Exit(code=1)
@@ -1159,7 +1181,6 @@ def fit(
 
     from relaylm.ami import analyzer, backends, catalog
     from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
-    from relaylm.ami.telemetry import TelemetryHistory
     from relaylm.config.loader import load_config
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -1174,7 +1195,6 @@ def fit(
     topo = _ami_topology(model_dir)
     folder = _ami_folder(model_dir)
     by_device = {profiler.device(folder): topo}  # one probe per disk
-    history = TelemetryHistory()  # measured speeds from any backend
     engines = _engines(model_dir)
 
     # (arch, hardware plan, its estimate, why none, backend's choice, reasons)
@@ -1204,7 +1224,8 @@ def fit(
     for arch in archs:
         here, on_disk = _model_topology(arch.name, folder, by_device)
         space[arch.name] = (on_disk, here.storage.free_gb)
-        best = plan_best(arch, here, MIN_CONTEXT_TOKENS, history)
+        # Hardware alone: modeled, since speeds belong to a backend (FS-005.3.19).
+        best = plan_best(arch, here, MIN_CONTEXT_TOKENS)
         if best is None:
             fits = any(plan_policies(arch, here, MIN_CONTEXT_TOKENS).values())
             why = "not enough data" if fits else "does not fit"
@@ -1240,6 +1261,7 @@ def fit(
                     "policy": plan.policy,
                     "decode_tps": list(est.decode_tps),
                     "basis": est.basis,
+                    "assumed": list(est.assumed),
                     "load_s": est.load_s,
                     "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
                     **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
@@ -1276,10 +1298,11 @@ def fit(
             tiers = "  ".join(
                 f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
             )
+            basis = ", ".join([est.basis, *_rests_on(est)])
             typer.echo(
                 f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
                 f"{backend.name:<8}  "
-                f"{low:.1f}-{high:.1f} tok/s ({est.basis})  {load}  {tiers}"
+                f"{low:.1f}-{high:.1f} tok/s ({basis})  {load}  {tiers}"
             )
         on_disk, free = space[arch.name]
         if not on_disk and arch.weights_gb > free:
@@ -1441,10 +1464,9 @@ def _engines(model_dir: Path | None) -> list[tuple[Any, Any]]:
     """The local backends with their own measured speeds; the order breaks ties."""
     from relaylm.ami import backends, telemetry
 
-    return [
-        (backends.get_backend(name, model_dir), telemetry.TelemetryHistory(name))
-        for name in ("vllm", "llamacpp", "colibri")
-    ]
+    names = ("vllm", "llamacpp", "colibri")
+    engines = [backends.get_backend(n, model_dir) for n in names]
+    return [(b, telemetry.TelemetryHistory(b.name, b.version)) for b in engines]
 
 
 def _model_disk(name: str, folder: Path) -> tuple[Path, bool]:
@@ -1481,6 +1503,25 @@ def _no_backend(name: str, reasons: dict[str, str]) -> None:
         typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
 
 
+def _turn_costs(before: Any, after: Any) -> dict[str, float]:
+    """Disk-wait and compute seconds per token over the turns a benchmark
+    added to a `/profile` (FS-007.3.16); empty when they cannot be read.
+    shortcut: a turn's figures include its prompt; the benchmark's are short."""
+    try:
+        added = int(after["seq"]) - int(before["seq"])
+        turns = after["turns"][-added:] if added > 0 else []
+        tokens = sum(t["completion_tokens"] for t in turns)
+        if not tokens:
+            return {}
+        compute = ("expert_matmul_s", "attention_s", "lm_head_s")
+        return {
+            "io_s_per_token": sum(t["expert_wait_s"] for t in turns) / tokens,
+            "compute_s_per_token": sum(t[k] for t in turns for k in compute) / tokens,
+        }
+    except (KeyError, TypeError, ValueError):
+        return {}
+
+
 def _start_on_best_backend(
     arch: "ModelArchitecture",
     model_dir: Path | None,
@@ -1489,7 +1530,7 @@ def _start_on_best_backend(
 ) -> None:
     """Start `arch` on the fastest backend; on a failed or slow start, stop it
     and try the next best plan, up to `_START_ATTEMPTS` in all."""
-    from relaylm.ami import backends, telemetry
+    from relaylm.ami import backends, estimator, telemetry
     from relaylm.ami import bench as ami_bench
     from relaylm.ami.backends.base import agent_refusal
 
@@ -1507,12 +1548,19 @@ def _start_on_best_backend(
         backend, plan, est = pick
         tried.add((backend.name, plan.policy))
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
+        warning = getattr(backend, "version_warning", None)
+        if warning and (note := warning()):
+            typer.echo(f"Warning: {note}.")
         outcome, tps, ttft = "failed_start", None, None
         result: ami_bench.BenchResult | None = None
+        costs: dict[str, float] = {}
+        profile = getattr(backend, "turn_profile", None)
         try:
             backend.start(backend.configure(arch, plan))
             typer.echo("Measuring speed...")
+            before = profile() if profile else None
             result = ami_bench.run(backend.endpoint())
+            costs = _turn_costs(before, profile() if profile else None)
             tps, ttft = result.decode_tps, result.ttft_s
             # An estimated speed may stop a start too; the output says so.
             outcome = "too_slow" if tps < est.decode_tps[0] / 2 else "ok"
@@ -1530,6 +1578,16 @@ def _start_on_best_backend(
                 "token_source": result and result.token_source,
                 "completion_tokens": result and result.completion_tokens,
                 "outcome": outcome,
+                # What the model predicted, so runs can calibrate it (FS-007.3.15).
+                "predicted_tps": est.modeled_tps and list(est.modeled_tps),
+                "modeled_io_s": est.io_s,
+                "active_params_b": arch.active_params_b,
+                "estimator_version": estimator.ESTIMATOR_VERSION,
+                # What identifies a comparable run (FS-007.3.19).
+                "backend_version": backend.version(plan.policy),
+                "quant": arch.quant[0],
+                "cache_gb": plan.cache_gb,
+                **costs,
             }
         )
         speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""

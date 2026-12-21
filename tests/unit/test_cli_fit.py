@@ -77,6 +77,7 @@ def test_fit_json(machine):
     assert {r["model"] for r in data["models"]} == {"dense-7b", "moe-700b"}
     row = next(r for r in data["models"] if r["model"] == "moe-700b")
     assert row["policy"] == "stream-experts" and row["basis"] == "modeled"
+    assert "hit_rate_skew" in row["assumed"]  # FS-005.6.15
     assert row["nvme_gb"] > 0 and row["decode_tps"][0] > 0
     assert data["context"] == MIN_CONTEXT_TOKENS
 
@@ -238,3 +239,30 @@ def test_download_space_is_judged_per_model(machine, monkeypatch):
     assert "not on disk" not in result.output
     rows = {r["model"]: r for r in json.loads(_fit(machine, "--json").output)["models"]}
     assert rows["moe-700b"]["on_disk"] is True and "download_gb" not in rows["moe-700b"]
+
+
+# FS-005.6.16
+def test_a_model_no_backend_runs_is_modeled_despite_logged_speeds(
+    machine, monkeypatch, tmp_path
+):
+    from relaylm.ami import telemetry
+
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path / "log")
+    telemetry.record({"hardware": "", "model": "dense-7b", "backend": "vllm",
+                      "policy": "all-gpu", "context": MIN_CONTEXT_TOKENS,
+                      "decode_tps": 999.0, "outcome": "ok"})  # fmt: skip
+    machine["backends"] = {}
+    data = json.loads(_fit(machine, "--json").output)
+    row = next(r for r in data["models"] if r["model"] == "dense-7b")
+    assert row["basis"] == "modeled"
+
+
+# FS-005.6.18
+def test_fit_names_what_a_range_rests_on(machine, monkeypatch):
+    from dataclasses import replace
+
+    guessed = replace(DENSE_7B, bits_source="assumed")
+    monkeypatch.setattr(catalog, "candidates", lambda: [guessed])
+    out = _fit(machine).output
+    row = next(ln for ln in out.splitlines() if "dense-7b" in ln)
+    assert "(modeled, GPU spec sheet, size estimated)" in row

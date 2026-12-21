@@ -10,12 +10,13 @@ import json
 import os
 import statistics
 import sys
-from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from relaylm.ami.analyzer import ModelArchitecture
+from relaylm.ami.estimator import ESTIMATOR_VERSION, Calibration
 from relaylm.ami.planner import Plan
 from relaylm.ami.profiler import MemoryTopology
 from relaylm.config.loader import CONFIG_DIR
@@ -27,6 +28,15 @@ _FIELDS = (
     "hardware", "model", "backend", "policy", "context",
     "decode_tps", "ttft_s", "outcome", "token_source", "completion_tokens",
 )  # fmt: skip
+# Written only when known: what was predicted, and the backend's own timings.
+_OPTIONAL = (
+    "predicted_tps", "modeled_io_s", "active_params_b", "estimator_version",
+    "io_s_per_token", "compute_s_per_token", "backend_version", "quant", "cache_gb",
+)  # fmt: skip
+# Older runs never predict a plan (FS-007.3.17); they stay in the file.
+MAX_AGE_DAYS = 90
+# A stream-experts run predicts a plan whose RAM expert cache is this close.
+CACHE_TOLERANCE = 0.25
 # Speeds from counted tokens; others (and old lines) counted stream events.
 _EXACT = ("server_timings", "usage")
 
@@ -53,6 +63,7 @@ def record(event: Mapping[str, Any]) -> None:
         # No backend reports peak memory yet.
         "peak_ram_gb": event.get("peak_ram_gb"),
         "peak_vram_gb": event.get("peak_vram_gb"),
+        **{k: event[k] for k in _OPTIONAL if event.get(k) is not None},
     }
     line = (json.dumps(doc) + "\n").encode()
     path = CONFIG_DIR / LOG
@@ -86,51 +97,129 @@ def _events() -> list[dict[str, Any]]:
     return events
 
 
-def latest_speed(
-    models: Iterable[str], hardware: str, backend: str, policy: str
-) -> float | None:
-    """The newest `ok` decode speed of any of `models` run on this hardware
-    by `backend` with `policy`, exact counts first; bench events (no backend)
-    never match."""
-    names = {model_id(m) for m in models}
-    matches = [
+def _when(event: Mapping[str, Any]) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(event["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+def _usable(
+    events: Iterable[dict[str, Any]],
+    want: Mapping[str, Any],
+    version: str | None,
+    fits: Callable[[dict[str, Any]], bool] = lambda e: True,
+) -> list[dict[str, Any]]:
+    """`ok` runs matching `want` and `fits`, at most MAX_AGE_DAYS old, of
+    `version` when it is known (runs that recorded none only when none of
+    `version` match), exact token counts first (FS-007.3.17)."""
+    cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
+    runs = [
         e
-        for e in _events()
+        for e in events
         if e.get("outcome") == "ok"
-        and e.get("hardware") == hardware
-        and e.get("model") in names
-        and e.get("backend") == backend
-        and e.get("policy") == policy
-        and isinstance(e.get("decode_tps"), int | float)
+        and _number(e.get("decode_tps"))
+        and all(e.get(k) == v for k, v in want.items())
+        and (at := _when(e)) is not None
+        and at >= cutoff
+        and fits(e)
     ]
-    return float(_exact_first(matches)[-1]["decode_tps"]) if matches else None
+    if version is not None:
+        runs = [e for e in runs if e.get("backend_version") == version] or [
+            e for e in runs if e.get("backend_version") is None
+        ]
+    return _exact_first(runs)
+
+
+def latest_speed(
+    models: Iterable[str],
+    hardware: str,
+    backend: str,
+    policy: str,
+    version: str | None = None,
+) -> float | None:
+    """The newest usable decode speed (FS-007.3.21) of any of `models` run on
+    this hardware by `backend` with `policy`; bench events (no backend) never
+    match."""
+    names = {model_id(m) for m in models}
+    want = {"hardware": hardware, "backend": backend, "policy": policy}
+    runs = _usable(_events(), want, version, lambda e: e.get("model") in names)
+    return float(runs[-1]["decode_tps"]) if runs else None
 
 
 class TelemetryHistory:
-    """Measured speeds for `estimate`; `backend=None` matches any backend."""
+    """One backend's measured speeds for `estimate`; never pooled (FS-007.3.17)."""
 
-    def __init__(self, backend: str | None = None) -> None:
+    def __init__(
+        self, backend: str, version: Callable[[str], str | None] | None = None
+    ) -> None:
         self.backend = backend
+        self.version = version  # the engine version a policy runs, or None
         self._events: list[dict[str, Any]] | None = None
+
+    def _runs(
+        self,
+        plan: Plan,
+        want: Mapping[str, Any],
+        fits: Callable[[dict[str, Any]], bool] = lambda e: True,
+    ) -> list[dict[str, Any]]:
+        if self._events is None:  # read once: fit looks up every catalog row
+            self._events = _events()
+        version = self.version(plan.policy) if self.version else None
+        want = {"backend": self.backend, "policy": plan.policy, **want}
+        return _usable(self._events, want, version, fits)
 
     def lookup(
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
     ) -> float | None:
-        if self._events is None:  # read once: fit looks up every catalog row
-            self._events = [e for e in _events() if e.get("outcome") == "ok"]
-        want: dict[str, Any] = {
+        def fits(e: dict[str, Any]) -> bool:
+            quant, cache = e.get("quant"), e.get("cache_gb")
+            if quant is not None and quant != arch.quant[0]:
+                return False
+            if plan.policy != "stream-experts" or not isinstance(cache, int | float):
+                return True
+            return bool(abs(cache - plan.cache_gb) <= CACHE_TOLERANCE * plan.cache_gb)
+
+        want = {
             "hardware": topology.key,
             "model": model_id(arch.name),
-            "policy": plan.policy,
             "context": plan.context,
         }
-        if self.backend is not None:
-            want["backend"] = self.backend
-        matches = [
-            e
-            for e in self._events
-            if all(e.get(k) == v for k, v in want.items())
-            and isinstance(e.get("decode_tps"), int | float)
-        ]
-        speeds = [e["decode_tps"] for e in _exact_first(matches)]
+        speeds = [e["decode_tps"] for e in self._runs(plan, want, fits)]
         return float(statistics.median(speeds[-5:])) if speeds else None
+
+    def calibration(self, plan: Plan, topology: MemoryTopology) -> Calibration | None:
+        """Corrections from this backend's last 5 usable runs of the policy on
+        this hardware, any model (FS-007.3.18); None without one."""
+        want = {"hardware": topology.key, "estimator_version": ESTIMATOR_VERSION}
+        runs = self._runs(plan, want)[-5:]
+
+        def median(num: str, den: str) -> float | None:
+            ratios = [
+                e[num] / e[den]
+                for e in runs
+                if _number(e.get(num)) and _number(e.get(den)) and e[den] > 0
+            ]
+            return float(statistics.median(ratios)) if ratios else None
+
+        io_scale = median("io_s_per_token", "modeled_io_s")
+        compute = median("compute_s_per_token", "active_params_b")
+        # 0 is a measurement (no disk wait), not a missing one.
+        if io_scale is not None or compute is not None:
+            return Calibration(io_scale=io_scale, compute_s_per_b=compute)
+        ratios = [
+            e["decode_tps"] / (sum(p) / 2)
+            for e in runs
+            if _number(e.get("decode_tps"))
+            and isinstance(p := e.get("predicted_tps"), list)
+            and len(p) == 2
+            and all(map(_number, p))
+            and sum(p) > 0
+        ]
+        ratio = float(statistics.median(ratios)) if ratios else None
+        return Calibration(ratio=ratio) if ratio else None
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)

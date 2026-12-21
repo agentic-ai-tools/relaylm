@@ -46,6 +46,11 @@ _STORAGE_PROBE_LIMIT_S = 10.0
 _SYNC_EVERY = 64 * (1 << 20)
 _RAND_READS = 4000
 _RAND_BUDGET_S = 2.0
+# Engines read experts as blocks of a size the model sets, several at once
+# (Colibrì reads with 8 threads); the estimator interpolates between sizes.
+BLOCK_SIZES = (256 << 10, 4 << 20, 16 << 20)
+BLOCK_THREADS = (1, 8)
+_BLOCK_BUDGET_S = 0.75
 # GB/s per PCIe lane after encoding overhead, by generation.
 _PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 
@@ -53,7 +58,8 @@ _PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 @dataclass(frozen=True)
 class Measure:
     value: float | None
-    source: str  # "measured", "nominal" or "unknown"
+    # "measured", "nominal" (a published figure), "assumed" (a guess) or "unknown"
+    source: str
 
 
 UNKNOWN = Measure(None, "unknown")
@@ -77,6 +83,13 @@ class StorageInfo:
     seq_read_gbs: Measure
     rand_read_iops: Measure
     free_gb: float
+    # GB/s by (block bytes, threads), random offsets aligned to the block.
+    block_read_gbs: dict[tuple[int, int], Measure] = field(default_factory=dict)
+
+
+Blocks = dict[tuple[int, int], Measure]
+Speeds = tuple[Measure, Measure, Blocks]  # sequential, 4 KiB IOPS, blocks
+NO_SPEEDS: Speeds = (UNKNOWN, UNKNOWN, {})
 
 
 @dataclass(frozen=True)
@@ -145,11 +158,10 @@ def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
 
 
 def gpu_bandwidth(name: str) -> Measure:
-    value = GPU_BANDWIDTH_GBS.get(name)
+    if value := GPU_BANDWIDTH_GBS.get(name):
+        return Measure(value, "nominal")
     # Every named GPU comes from nvidia-smi; old cards are named "Tesla ...".
-    if value is None and name != "unknown":
-        value = UNLISTED_NVIDIA_GBS
-    return Measure(value, "nominal") if value else UNKNOWN
+    return UNKNOWN if name == "unknown" else Measure(UNLISTED_NVIDIA_GBS, "assumed")
 
 
 def _gpu_links() -> list[tuple[str, int | None, int | None]]:
@@ -229,31 +241,83 @@ def _check_deadline(deadline: float) -> None:
         raise TimeoutError("storage probe took too long")
 
 
-def _timed_reads(path: Path, size: int, deadline: float) -> tuple[Measure, Measure]:
+def _drop_cache(fd: int) -> None:
+    if fadvise := getattr(os, "posix_fadvise", None):
+        fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def _read_at(fd: int, offset: int, n: int) -> bytes:
+    # Not os.pread: native Windows has none. One fd per thread keeps it safe.
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, n)
+
+
+def _block_read(
+    path: Path, size: int, block: int, threads: int, deadline: float
+) -> Measure:
+    """GB/s reading `block`-sized pieces of the first `size` bytes at random
+    aligned offsets, `threads` at once, each piece at most once."""
+    budget = min(_BLOCK_BUDGET_S, deadline - time.perf_counter())
+    offsets = [i * block for i in range(size // block)]
+    # A probe cut short measures thread start-up more than the disk.
+    if budget < _BLOCK_BUDGET_S / 2 or not offsets:
+        return UNKNOWN
+    random.Random(block * threads).shuffle(offsets)
+    todo = iter(offsets)  # next() on a list iterator is atomic under the GIL
+
+    def worker() -> int:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        done = 0
+        try:
+            while time.perf_counter() - start < budget:
+                offset = next(todo, None)
+                if offset is None:
+                    break
+                done += len(_read_at(fd, offset, block))
+        finally:
+            os.close(fd)
+        return done
+
     fd = os.open(path, os.O_RDONLY)
     try:
-        fadvise = getattr(os, "posix_fadvise", None)
-        if fadvise:
-            fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        _drop_cache(fd)
+    finally:
+        os.close(fd)
+    start = time.perf_counter()
+    with ThreadPoolExecutor(threads) as pool:
+        total = sum(pool.map(lambda _: worker(), range(threads)))
+    elapsed = time.perf_counter() - start
+    return Measure(total / elapsed / 1e9, "measured") if total and elapsed else UNKNOWN
+
+
+def _timed_reads(path: Path, size: int, deadline: float) -> Speeds:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        _drop_cache(fd)
         start = time.perf_counter()
         read = 0
         while read < size and (chunk := os.read(fd, min(1 << 20, size - read))):
             read += len(chunk)
             _check_deadline(deadline)
         seq = Measure(read / (time.perf_counter() - start) / 1e9, "measured")
-        if fadvise:
-            fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        _drop_cache(fd)
         rng = random.Random(0)
         blocks = max(size // 4096, 1)
         start = time.perf_counter()
         n = 0
         while n < _RAND_READS and time.perf_counter() - start < _RAND_BUDGET_S:
-            os.pread(fd, 4096, rng.randrange(blocks) * 4096)
+            _read_at(fd, rng.randrange(blocks) * 4096, 4096)
             n += 1
         iops = Measure(n / (time.perf_counter() - start), "measured")
-        return seq, iops
     finally:
         os.close(fd)
+    # Past the deadline a block probe is unknown; the figures above stay.
+    by_block = {
+        (b, t): _block_read(path, size, b, t, deadline)
+        for b in BLOCK_SIZES
+        for t in BLOCK_THREADS
+    }
+    return seq, iops, by_block
 
 
 def _writable_on_same_disk(model_dir: Path) -> Path | None:
@@ -286,33 +350,29 @@ def _no_page_cache_bypass(size: int) -> bool:
     return not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9
 
 
-def storage_read_in_place(
-    model_dir: Path, size: int = STORAGE_PROBE_BYTES
-) -> tuple[Measure, Measure]:
-    """(sequential GB/s, random 4 KiB IOPS) from the model's own largest file,
-    writing nothing: for a model on a disk too full for the probe file."""
+def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
+    """Disk speeds (FS-003.3.15) from the model's own largest file, writing
+    nothing: for a model on a disk too full for the probe file."""
     existing = _model_file(model_dir, size)
     if existing is None or _no_page_cache_bypass(size):
-        return UNKNOWN, UNKNOWN
+        return NO_SPEEDS
     try:
         return _timed_reads(
             existing, size, time.perf_counter() + _STORAGE_PROBE_LIMIT_S
         )
     except OSError:
-        return UNKNOWN, UNKNOWN
+        return NO_SPEEDS
 
 
-def storage_read(
-    model_dir: Path, size: int = STORAGE_PROBE_BYTES
-) -> tuple[Measure, Measure]:
-    """(sequential GB/s, random 4 KiB IOPS) from a temporary file in model_dir."""
+def storage_read(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
+    """Disk speeds (FS-003.3.15) from a temporary file in model_dir."""
     if shutil.disk_usage(model_dir).free < 2 * (1 << 30) + size:
-        return UNKNOWN, UNKNOWN
+        return NO_SPEEDS
     if _no_page_cache_bypass(size):
-        return UNKNOWN, UNKNOWN
+        return NO_SPEEDS
     probe_dir = _writable_on_same_disk(model_dir)
     if probe_dir is None:
-        return UNKNOWN, UNKNOWN
+        return NO_SPEEDS
     path = probe_dir / f".relaylm-probe-{os.getpid()}.tmp"
     deadline = time.perf_counter() + _STORAGE_PROBE_LIMIT_S
     try:
@@ -327,7 +387,7 @@ def storage_read(
                 _check_deadline(deadline)
         return _timed_reads(path, size, deadline)
     except OSError:
-        return UNKNOWN, UNKNOWN
+        return NO_SPEEDS
     finally:
         path.unlink(missing_ok=True)
 
@@ -354,11 +414,21 @@ def _cache_entries() -> dict[str, Any]:
         return {}
 
 
+def _block_key(block: int, threads: int) -> str:
+    return f"{block}x{threads}"
+
+
+# An entry missing any of these is measured again (FS-003.3.16).
+_CACHED = ("ram", "seq", "iops") + tuple(
+    _block_key(b, t) for b in BLOCK_SIZES for t in BLOCK_THREADS
+)
+
+
 def _load_cache(key: str) -> dict[str, float] | None:
     try:
         entry = _cache_entries()[key]
         if time.time() - entry["at"] < CACHE_MAX_AGE_S:
-            return {k: float(entry["values"][k]) for k in ("ram", "seq", "iops")}
+            return {k: float(entry["values"][k]) for k in _CACHED}
     except (KeyError, ValueError, TypeError):
         pass
     return None
@@ -398,25 +468,40 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         ram_bw, seq, iops = (
             Measure(cached[k], "measured") for k in ("ram", "seq", "iops")
         )
+        # 0 marks a block probe the time limit cut off.
+        by_block = {
+            (b, t): Measure(v, "measured")
+            if (v := cached[_block_key(b, t)])
+            else UNKNOWN
+            for b in BLOCK_SIZES
+            for t in BLOCK_THREADS
+        }
     else:
         # Up to ~10 s on a slow disk; stderr keeps JSON output clean.
         print("Measuring RAM and disk speed (once)...", file=sys.stderr)
         start = time.monotonic()
         ram_bw = _safe(ram_bandwidth, UNKNOWN)
-        seq, iops = _safe(lambda: storage_read(model_dir), (UNKNOWN, UNKNOWN))
+        seq, iops, by_block = _safe(lambda: storage_read(model_dir), NO_SPEEDS)
         in_time = time.monotonic() - start <= _MAX_CACHEABLE_PROBE_S
         if seq.value is None:
             # A full disk: read the model's own file. Pages another program has
             # mapped stay in memory and read too fast, so this is never cached.
-            seq, iops = _safe(
-                lambda: storage_read_in_place(model_dir), (UNKNOWN, UNKNOWN)
+            seq, iops, by_block = _safe(
+                lambda: storage_read_in_place(model_dir), NO_SPEEDS
             )
             in_time = False
         values = {"ram": ram_bw.value, "seq": seq.value, "iops": iops.value}
         known = {k: v for k, v in values.items() if v is not None}
-        # A failure may be temporary (a full disk), so it is tried again.
+        # A failure may be temporary (a full disk), so it is tried again; a
+        # block probe the limit cut off is kept as 0, so a slow disk is
+        # measured once.
         if in_time and len(known) == len(values):
-            _save_cache(key, known)
+            blocks = {
+                _block_key(b, t): by_block.get((b, t), UNKNOWN).value or 0.0
+                for b in BLOCK_SIZES
+                for t in BLOCK_THREADS
+            }
+            _save_cache(key, known | blocks)
     gpus = []
     for i, total in enumerate(hw.gpu_vram_gb):
         name, gen, width = links[i] if i < len(links) else ("unknown", None, None)
@@ -441,6 +526,6 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         ram_free_gb=hw.ram_available_gb,
         ram_bandwidth_gbs=ram_bw,
         gpus=gpus,
-        storage=StorageInfo(kind, seq, iops, free),
+        storage=StorageInfo(kind, seq, iops, free, by_block),
         key=key,
     )

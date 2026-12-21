@@ -28,6 +28,10 @@ STREAM = Plan(
 FAKE_COLI = """#!/usr/bin/env python3
 import http.server, json, os, signal, sys, tempfile, time
 args = sys.argv[1:]
+if args == ["--version"]:
+    sys.exit(print("colibri 2.4.0"))
+if args[0] == "doctor":
+    sys.exit(0)  # no report: the version's model types decide
 port = int(args[args.index("--port") + 1])
 pidfile = os.path.join(tempfile.gettempdir(), f"coli-serve-{port}.pid")
 if args[0] == "stop":
@@ -93,7 +97,8 @@ def test_can_run_reasons(monkeypatch, tmp_path):
     monkeypatch.setattr(colibri, "find_coli", lambda config: None)
     b = colibri.ColibriBackend(config={})
     assert "coli" in b.can_run(model, STREAM)
-    monkeypatch.setattr(colibri, "find_coli", lambda config: tmp_path / "coli")
+    coli = _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
     b = colibri.ColibriBackend(config={})
     assert b.can_run(model, STREAM) is None
     layers = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),), gpu_layers=4)
@@ -102,7 +107,7 @@ def test_can_run_reasons(monkeypatch, tmp_path):
 
 def _backend(monkeypatch, tmp_path, coli=None):
     monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path / "config")
-    coli = coli or tmp_path / "coli"
+    coli = coli or _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)
     monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.delenv("HF_HOME", raising=False)
@@ -139,10 +144,19 @@ def test_unrunnable_models_name_why(monkeypatch, tmp_path):
         b.configure(llama, STREAM)
 
 
+# `coli --version`, `coli doctor --json` and `coli import`, as v2.4.0 answers them.
 FAKE_IMPORT = """#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
-with open(os.environ["IMPORT_LOG"], "a") as f:
+if args == ["--version"]:
+    print(os.environ.get("COLI_VERSION", "colibri 2.4.0"))
+    sys.exit(int(os.environ.get("COLI_VERSION_RC", "0")))
+if args[0] == "doctor":
+    with open(os.environ.get("DOCTOR_LOG", os.devnull), "a") as f:
+        f.write(" ".join(args) + "\\n")
+    print(os.environ.get("DOCTOR_JSON", ""))
+    sys.exit(0)
+with open(os.environ.get("IMPORT_LOG", os.devnull), "a") as f:
     f.write(" ".join(args) + "\\n")
 if os.environ.get("IMPORT_FAIL"):
     os.makedirs(args[args.index("--out") + 1])
@@ -241,7 +255,8 @@ def test_restart_replaces_our_old_server(fake, tmp_path):
 # FS-006.6.5
 def test_start_refuses_a_port_held_by_another_server(monkeypatch, tmp_path):
     monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path / "config")
-    monkeypatch.setattr(colibri, "find_coli", lambda config: tmp_path / "coli")
+    coli = _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
     srv = _server({"content": "hi"})
     try:
         b = colibri.ColibriBackend(config={}, port=srv.server_port)
@@ -312,3 +327,106 @@ def test_tool_probe_and_refusal(monkeypatch):
     b = colibri.ColibriBackend(config={})
     assert b.capabilities().tool_calls is False
     assert base.agent_refusal(b) == "colibri cannot make tool calls"
+
+
+def _version_backend(monkeypatch, tmp_path, out, rc=0):
+    monkeypatch.setenv("COLI_VERSION", out)
+    monkeypatch.setenv("COLI_VERSION_RC", str(rc))
+    return _backend(monkeypatch, tmp_path)
+
+
+# FS-006.6.23: supported, older and unreadable versions
+@pytest.mark.parametrize(
+    ("out", "rc", "why"),
+    [
+        ("colibri 2.4.0", 0, None),
+        ("colibri v2.4.0", 0, None),
+        ("colibri 2.4.1", 0, None),
+        ("colibri 2.3.1", 0, "Colibrì 2.3.1 is older than 2.4.0"),
+        ("colibri unknown", 0, "could not read Colibrì's version"),
+        ("Colibri engine, build 7", 0, "could not read Colibrì's version"),
+        ("", 0, "could not read Colibrì's version"),
+        ("colibri 2.4.0", 1, "could not read Colibrì's version"),
+    ],
+)
+def test_version_gate(monkeypatch, tmp_path, out, rc, why):
+    b = _version_backend(monkeypatch, tmp_path, out, rc)
+    reason = b.can_run(arch(str(_model_dir(tmp_path))), STREAM)
+    assert reason is None if why is None else why in reason
+    if why:
+        with pytest.raises(ValueError, match="Colibrì"):
+            b.configure(arch(str(tmp_path / "my models" / "qwen3")), STREAM)
+
+
+# FS-006.6.24: a missing coli is still refused before any version check
+def test_missing_coli_names_coli_not_version(monkeypatch, tmp_path):
+    monkeypatch.setattr(colibri, "find_coli", lambda config: None)
+    b = colibri.ColibriBackend(config={})
+    assert "coli was not found" in b.can_run(arch(str(_model_dir(tmp_path))), STREAM)
+    assert b.version("stream-experts") is None
+
+
+# FS-006.6.25: architectures of v2.4.0
+@pytest.mark.parametrize("model_type", ["qwen3_moe", "deepseek_v4", "glm", "kimi_k3"])
+def test_supported_architectures(monkeypatch, tmp_path, model_type):
+    b = _backend(monkeypatch, tmp_path)
+    assert b.can_run(arch(str(_model_dir(tmp_path, model_type))), STREAM) is None
+
+
+def test_unsupported_architecture_names_type_and_version(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+    why = b.can_run(arch(str(_model_dir(tmp_path, "llama"))), STREAM)
+    assert "'llama'" in why and "2.4.0" in why
+
+
+# FS-006.6.26: each version runs its own row; an untested one the newest
+def test_capabilities_differ_by_version(monkeypatch, tmp_path):
+    monkeypatch.setattr(colibri, "MODEL_TYPES", {
+        (2, 4, 0): frozenset({"qwen3_moe"}),
+        (2, 6, 0): frozenset({"qwen3_moe", "newfam"}),
+    })  # fmt: skip
+    folder = _model_dir(tmp_path, "newfam")
+    for out, runs in [("colibri 2.5.9", False), ("colibri 2.6.0", True),
+                      ("colibri 3.0.0", True)]:  # fmt: skip
+        monkeypatch.setenv("COLI_VERSION", out)
+        b = _backend(monkeypatch, tmp_path)
+        why = b.can_run(arch(str(folder)), STREAM)
+        assert (why is None) is runs, (out, why)
+        if not runs:
+            assert "2.5.9" in why and "'newfam'" in why
+    assert b.version_warning() == (
+        "Colibrì 3.0.0 is newer than 2.6.0, the newest release RelayLM has tested"
+    )
+    assert b.version_warning() is None  # once per backend
+    assert _backend(monkeypatch, tmp_path).version_warning() is not None
+    monkeypatch.setenv("COLI_VERSION", "colibri 2.6.0")
+    assert _backend(monkeypatch, tmp_path).version_warning() is None
+
+
+def _doctor_report(status, summary):
+    check = {"id": "model.family", "status": status, "summary": summary}
+    report = {"schema_version": 1, "status": "error", "model": "m",
+              "mode": "standard", "checks": [check], "plan": None}  # fmt: skip
+    return json.dumps(report)
+
+
+# FS-006.6.27: `coli doctor` can refuse a model the version's row accepts
+def test_doctor_verdict_at_configure(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOCTOR_LOG", str(tmp_path / "doctor.log"))
+    b = _backend(monkeypatch, tmp_path)
+    model = arch(str(_model_dir(tmp_path)))
+    monkeypatch.setenv("DOCTOR_JSON", _doctor_report("fail", "unknown family qwen3"))
+    assert b.can_run(model, STREAM) is None  # fit's listing reads no doctor
+    with pytest.raises(ValueError, match="unknown family qwen3"):
+        b.configure(model, STREAM)
+    log = (tmp_path / "doctor.log").read_text().splitlines()
+    assert log == [
+        f"doctor --json --model {tmp_path / 'my models' / 'qwen3'} "
+        f"--ram 26 --ctx {CTX} --gpu none"
+    ]
+    for report in [_doctor_report("pass", "Qwen family is registered"),
+                   _doctor_report("skip", "needs config"), "not json", "",
+                   json.dumps({"schema_version": 2, "checks": []}),
+                   json.dumps({"schema_version": 1, "checks": ["odd"]})]:  # fmt: skip
+        monkeypatch.setenv("DOCTOR_JSON", report)
+        assert _model_arg(b.configure(model, STREAM)).endswith("qwen3"), report
