@@ -32,3 +32,11 @@ def _fresh_container_runtime():
     _vllm_backend._runtime.cache_clear()
     yield
     _vllm_backend._runtime.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _empty_endpoint_registry():
+    """endpoints.json lives in the shared temp home: no test sees another's."""
+    (CONFIG_DIR / "endpoints.json").unlink(missing_ok=True)
+    yield
+    (CONFIG_DIR / "endpoints.json").unlink(missing_ok=True)

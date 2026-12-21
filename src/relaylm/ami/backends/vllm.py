@@ -5,24 +5,29 @@ Same arguments and signature as setup, so a running container is reused."""
 import functools
 import os
 import shutil
+import time
 from pathlib import Path
 
 from relaylm.ami import artifacts
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import Capabilities, LaunchSpec, answers
+from relaylm.ami.endpoints import InferenceEndpoint, served_id
 from relaylm.ami.planner import Plan
 from relaylm.container.runtime import detect_runtime, image_id
 from relaylm.container.vllm import (
     _LLAMACPP_ENV,
     _MAX_MODEL_LEN_CAP,
+    CONTAINER_PORT,
     LLAMACPP_CUDA_IMAGE,
     LLAMACPP_IMAGE,
     LOCAL_PORT,
+    VLLM_ALIAS,
     VLLM_IMAGE,
     VLLMManager,
     VLLMOverrides,
     _tool_args,
     build_llamacpp_args,
+    running_context,
 )
 from relaylm.hardware.detector import detect
 from relaylm.models.registry import REGISTRY, ModelSpec
@@ -43,8 +48,7 @@ class ContainerBackend:
         self._manager: VLLMManager | None = None
         self._start: tuple[ModelSpec, bool, VLLMOverrides] | None = None
         self._created: str | None = None
-        # The registry model it serves: the router's model when it matches.
-        self.served_model: str | None = None
+        self._served: InferenceEndpoint | None = None
         self._versions: dict[str, str | None] = {}
 
     @property
@@ -121,7 +125,6 @@ class ContainerBackend:
             overrides = VLLMOverrides()
             args, env = _tool_args(spec.name), {}
         self._start = (spec, gpu, overrides)
-        self.served_model = spec.name
         signature = self._manager._signature([spec], gpu, overrides)
         return LaunchSpec(args, env, LOCAL_PORT, signature)
 
@@ -154,11 +157,26 @@ class ContainerBackend:
             timeout=_READY_TIMEOUT_S, container_id=container_id
         ):
             raise RuntimeError(f"{self._manager.label} did not become ready")
+        self._served = InferenceEndpoint(
+            self.name,
+            spec.name,
+            served_id(self.endpoint()) or spec.name,
+            self.endpoint(),
+            f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",  # the router's network
+            running_context(self._manager.runtime),
+            spec.params_b,
+            time.time(),
+            container_id=self._created,
+        )
+
+    def served(self) -> InferenceEndpoint | None:
+        return self._served
 
     def health(self) -> bool:
         return answers(self.endpoint())
 
     def stop(self) -> None:
+        self._served = None
         if self._manager is not None and self._created:
             self._manager.shutdown(self._created)
             self._created = None

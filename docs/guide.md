@@ -478,16 +478,20 @@ under `/mnt/c` in WSL2. Native Windows is not supported yet.
 `relaylm fit --start` then starts the largest useful model on the backend and
 placement `fit` printed for it (on a tie between backends, vLLM, then
 llama.cpp, then Colibrì) and prints its OpenAI URL. When no backend can run any
-model, it says why for each backend and exits with an error. It does not change the router: `relaylm
-setup` stays in charge of what your agents use, and `--start` refuses to
-replace a model server that runs with another config.
+model, it says why for each backend and exits with an error. With the LiteLLM
+router, the model it starts becomes the router's `local` model, and the model
+`relaylm setup` serves stays reachable under its own name (see [Routing to the
+started model](#routing-to-the-started-model)). `--start` refuses to replace a
+model server that runs with another config.
 
 #### Colibrì
 
 [Colibrì](https://github.com/JustVugg/colibri) runs large mixture-of-experts
 models from disk with little RAM. RelayLM needs Colibrì 2.4.0 or newer and
-runs `coli serve` as a host process on `127.0.0.1:8001`, with the RAM budget
-and context from the plan. RelayLM never installs Colibrì or downloads its
+runs `coli serve` as a host process on port 8001, with the RAM budget and
+context from the plan. It listens on `127.0.0.1`, or, when the prompt router
+runs in a container, on the gateway address of RelayLM's `relaylm` container
+network, so the router can reach it. RelayLM never installs Colibrì or downloads its
 models. Install it yourself:
 
 ```bash
@@ -532,16 +536,39 @@ After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use
 it. The server's output goes to `~/.config/relaylm/colibri.log`.
 
-Colibrì keeps running after `fit` ends, and RelayLM has no command to stop it
-yet. Stop it with:
+Colibrì keeps running after `fit` ends. Stop it, and take it out of the
+router, with:
 
 ```bash
-coli stop --port 8001
+relaylm stop colibri
 ```
 
-The prompt router does not use a Colibrì model yet: your coding agents keep
-using the model `relaylm setup` serves. Send requests to the OpenAI URL that
-`fit --start` prints (`http://127.0.0.1:8001/v1`) to use Colibrì directly.
+#### Routing to the started model
+
+RelayLM keeps a list of the model servers it started in
+`~/.config/relaylm/endpoints.json`. Each time it builds the router (`setup`,
+`providers add`, `fit --start`, `stop`), it checks that each server still
+answers with its model, drops the ones that do not, and says so. The server
+started last is the router's `local` model, which `relaylm-auto` also uses;
+the others are reachable by their model name, for example
+`"model": "Qwen/Qwen3-14B"`.
+
+- If the local server dies between two commands, `relaylm-auto` sends prompts
+  to your cloud provider; `local` returns an error and never leaves the machine.
+- `relaylm stop [colibri|vllm|llamacpp]` stops the servers `fit --start`
+  started (all of them without an argument) and rebuilds the router. The
+  server `relaylm setup` runs keeps running; run `relaylm setup` again to make
+  it the `local` model again.
+- With `--team --native`, `fit --start` and `stop` print the
+  `sudo relaylm setup --team --native --yes` command that applies the change.
+- When the router runs in a container but this host cannot listen on the
+  `relaylm` network's gateway (as can happen with rootless Podman, whose
+  networks live in their own namespace), Colibrì still starts on `127.0.0.1:8001` and `fit`
+  says the router cannot reach it. Use the OpenAI URL that `fit --start`
+  prints to use it directly.
+
+Colibrì has no API key. On the gateway address, other containers and programs
+on this machine can reach it, but other machines cannot.
 
 #### Measured speed
 

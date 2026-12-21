@@ -50,7 +50,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
     def log_message(self, *a):
         pass
-http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+host = args[args.index("--host") + 1]
+http.server.HTTPServer((host, port), H).serve_forever()
 """
 
 
@@ -430,3 +431,47 @@ def test_doctor_verdict_at_configure(monkeypatch, tmp_path):
                    json.dumps({"schema_version": 1, "checks": ["odd"]})]:  # fmt: skip
         monkeypatch.setenv("DOCTOR_JSON", report)
         assert _model_arg(b.configure(model, STREAM)).endswith("qwen3"), report
+
+
+ROUTED = {"container_runtime": "podman", "router": {"type": "litellm"}}
+
+
+def _routed(monkeypatch, tmp_path, gateway):
+    monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path / "config")
+    coli = _executable(tmp_path / "bin" / "coli", FAKE_COLI)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
+    monkeypatch.setattr(colibri, "network_gateway", lambda rt, name: gateway)
+    return colibri.ColibriBackend(config=ROUTED, port=_free_port())
+
+
+# FS-010.6.7
+# FS-010.6.1
+def test_container_router_reaches_colibri_on_the_gateway(monkeypatch, tmp_path):
+    b = _routed(monkeypatch, tmp_path, "127.0.0.2")  # bindable on Linux
+    model = arch(str(_model_dir(tmp_path)), total=235.0)
+    assert b.served() is None
+    try:
+        launch = b.configure(model, STREAM)
+        assert launch.args[launch.args.index("--host") + 1] == "127.0.0.2"
+        b.start(launch, poll=0.2)
+        ep = b.served()
+    finally:
+        b.stop()
+    url = f"http://127.0.0.2:{b.port}/v1"
+    assert (ep.backend, ep.model_id, ep.host_url, ep.router_url) == (
+        "colibri",
+        "fake",
+        url,
+        url,
+    )
+    assert (ep.context, ep.params_b, ep.container_id) == (CTX, 235.0, None)
+    assert ep.pid and b.unroutable is None
+
+
+# FS-010.6.7
+@pytest.mark.parametrize("gateway", [None, "203.0.113.7"])  # none, not on host
+def test_no_usable_gateway_keeps_loopback(monkeypatch, tmp_path, gateway):
+    b = _routed(monkeypatch, tmp_path, gateway)
+    launch = b.configure(arch(str(_model_dir(tmp_path))), STREAM)
+    assert launch.args[launch.args.index("--host") + 1] == "127.0.0.1"
+    assert "relaylm container network" in b.unroutable

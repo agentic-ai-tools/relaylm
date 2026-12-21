@@ -1,0 +1,94 @@
+---
+type: "Reference"
+title: "RelayLM threat model: router to started endpoints"
+description: "Threat model for the path FS-010 adds: the LiteLLM router container reaching model servers that RelayLM started, including Colibrì, which has no authentication, on the relaylm container network's gateway address, and the endpoints.json registry that decides where prompts go."
+tags: [relaylm, security]
+x-relaylm-artifact: threat-model
+---
+
+This first model covers only the trust boundary that FS-010 adds. The rest of RelayLM (cloud provider keys, the router's master key, agent configuration, the Bedrock forwarder) is not modelled here yet. Scores are after the listed controls.
+
+## Scope
+
+RelayLM's FS-010 release covers:
+
+- The LiteLLM router container sending prompts to local model servers: setup's vLLM or llama.cpp container, and a Colibrì host process started by `relaylm fit --start`.
+- The `endpoints.json` registry that chooses those servers.
+- `relaylm stop`.
+
+Out of scope:
+
+- Cloud providers and their keys.
+- The router's own API key.
+- Team mode's LAN-facing router port.
+- The contents of models.
+
+## Assets
+
+- Prompts and replies in flight: often source code, sometimes secrets pasted by the user.
+- The endpoint registry (`~/.config/relaylm/endpoints.json`), which decides where prompts go.
+- Local compute (CPU, RAM, NVMe bandwidth, GPU) that Colibrì uses.
+- Processes on the host that `relaylm stop` could end.
+
+## Data flow and trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph user[Developer machine, user account]
+    agent[Coding agent]
+    cli[relaylm CLI]
+    registry[(endpoints.json)]
+    coli[Colibri coli serve, gateway:8001]
+  end
+  subgraph net[relaylm container network]
+    router[LiteLLM router container]
+    vllm[vLLM or llama.cpp container]
+    other[Other containers on the network]
+  end
+  subgraph cloud[External]
+    provider[Cloud provider]
+  end
+  cli --> registry
+  cli --> router
+  agent -.-> router
+  router -.-> vllm
+  router -.-> coli
+  router -.-> provider
+  other -.-> coli
+```
+
+## STRIDE
+
+| ID | Component or boundary | Category | Threat | L | I | Risk | Control | Owner | Test |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| S-1 | Router to Colibrì | Spoofing | After Colibrì dies, another local program listens on gateway:8001, and the router sends it prompts | 1 | 4 | 4 Low | Each router build checks that the server lists the registered model id and that the pid is still `coli serve`; the gateway address is reachable only from this host | relaylm maintainers | `test_live_keeps_answering_coli_and_drops_the_rest` |
+| T-1 | endpoints.json | Tampering | A process running as the user rewrites `router_url` so prompts go to a server it controls | 1 | 4 | 4 Low | The file is in the user's config directory with the user's permissions, like `config.yml` and the keychain fallback; a process with that access already owns the account | relaylm maintainers | `test_malformed_registry_reads_empty` |
+| I-1 | Colibrì bind address | Information disclosure | Colibrì is bound to a LAN interface and other machines can use the model without a key | 1 | 3 | 3 Low | Binds only the gateway that `network inspect` reports for the `relaylm` network, after checking that it is a private address this host can bind; otherwise binds `127.0.0.1` | relaylm maintainers | `test_no_usable_gateway_keeps_loopback` |
+| I-2 | Router to cloud | Information disclosure | When the local server dies, `relaylm-auto` sends prompts meant for the local model to the cloud provider | 3 | 2 | 6 Medium | Accepted: the user configured that provider for `relaylm-auto`, which already sends hard prompts there; `local` never falls back (FS-010.3.9) | relaylm maintainers | `test_auto_falls_back_to_the_cloud_on_any_error` |
+| D-1 | Other containers to Colibrì | Denial of service | Another container on the `relaylm` network, or a local program, floods Colibrì, which has no key | 2 | 2 | 4 Low | Accepted: only RelayLM's own containers join that network, and local programs can already reach any local port | relaylm maintainers | |
+| E-1 | relaylm stop | Elevation of privilege | `stop` ends an unrelated process whose pid was recycled from Colibrì | 1 | 3 | 3 Low | `colibri.pid` is trusted only while `/proc/<pid>/cmdline` names `coli serve` (FS-006.3.6); the stop runs as the user | relaylm maintainers | `test_stop_ignores_a_pid_that_is_not_coli` |
+| R-1 | Router build | Repudiation | Nobody can tell which server answered a prompt after a dead endpoint was dropped | 2 | 1 | 2 Low | Accepted: each build prints the endpoints it dropped; the router logs the model name of each call | relaylm maintainers | |
+
+## STRIDE-AI
+
+| ID | Component | Layer | Category or added row | Threat | L | I | Risk | Control | OWASP LLM | Test |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| AI-1 | LiteLLM router | Infrastructure | Model Impersonation | A server poses as the registered local model and answers prompts with its own output | 1 | 4 | 4 Low | Live check of model id and pid at each build (S-1); registry writable only by the user (T-1) | LLM03 | `test_restart_keeps_a_running_colibri` |
+| AI-2 | Colibrì | Infrastructure | Resource Exhaustion | Unauthenticated requests from other local containers keep Colibrì busy, so agent prompts wait | 2 | 2 | 4 Low | Accepted: local-only reach (I-1); `relaylm stop colibri` ends it | LLM10 | |
+| AI-3 | LiteLLM router | Application | Provenance Loss | A reply cannot be traced to the server that produced it once endpoints change | 2 | 1 | 2 Low | Accepted: each non-primary endpoint keeps its own model name in the router config; builds print dropped endpoints | LLM09 | `test_other_endpoints_reachable_by_name` |
+
+## Attack chains
+
+| Chain | Steps (threat IDs) | End state | L | I | Risk | Breaking controls and their layers | Detection | Scenario test |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| C-1 | T-1, AI-1 | Prompts with source code go to a server an attacker runs | 1 | 4 | 4 Low | Registry under user-only permissions (Infrastructure); model id and pid check before each build (Application) | Build output names dropped or replaced endpoints | `test_dead_endpoint_is_dropped_at_the_next_build` |
+| C-2 | S-1, AI-1 | A local program takes over port 8001 after Colibrì dies and answers agent prompts | 1 | 4 | 4 Low | Model id and pid check (Application); gateway address unreachable from other machines (Infrastructure) | Build output names the dropped endpoint | `test_restart_keeps_a_running_colibri` |
+
+## Residual risk
+
+| ID | Risk | Register entry |
+| --- | --- | --- |
+
+## Review
+
+- 2026-12-20: first model, scoped to FS-010. Not yet reviewed by a second person; pull request to follow.

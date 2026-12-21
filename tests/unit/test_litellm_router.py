@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -422,9 +423,9 @@ class TestLengthRouting:
         )
         local = self._by_name(cfg)["local"]
         assert local["model_info"]["max_input_tokens"] > 0
-        fallbacks = cfg["router_settings"]["context_window_fallbacks"]
-        assert all("local" not in f for f in fallbacks)
-        assert "fallbacks" not in cfg["router_settings"]
+        rs = cfg["router_settings"]
+        assert all("local" not in f for f in rs["context_window_fallbacks"])
+        assert all("local" not in f for f in rs["fallbacks"])
 
     def test_local_only_refuses_long_prompts_without_fallback(self) -> None:
         cfg = litellm.build_litellm_config("m", {}, [], context_tokens=32768)
@@ -515,3 +516,60 @@ class TestTeam:
         assert kw["host"] == "0.0.0.0"
         assert kw["extra_args"][-2:] == ["--num_workers", "4"]
         assert mgr.endpoint_url == "http://127.0.0.1:4000/v1"
+
+
+def _ep(backend: str, port: int, model: str, started: float, url: str = "") -> Any:
+    from relaylm.ami.endpoints import InferenceEndpoint
+
+    host = f"http://127.0.0.1:{port}/v1"
+    return InferenceEndpoint(
+        backend, model, model, host, url or host, 32768, 700.0, started
+    )
+
+
+class TestEndpoints:
+    CLOUDS = {"anthropic": {}}
+
+    # FS-010.6.3
+    def test_auto_falls_back_to_the_cloud_on_any_error(self) -> None:
+        cfg = litellm.build_litellm_config(
+            "m", self.CLOUDS, ["anthropic"], context_tokens=16384
+        )
+        assert cfg["router_settings"]["fallbacks"] == [{"local-auto": ["anthropic"]}]
+
+    # FS-010.6.4
+    def test_other_endpoints_reachable_by_name(self) -> None:
+        other = _ep("vllm", 8000, "Qwen/Qwen3-14B", 1.0, litellm.CONTAINER_API_BASE)
+        cfg, _ = litellm.router_inputs(
+            "org/Big",
+            {},
+            32768,
+            api_base="http://10.89.0.1:8001/v1",
+            params_b=700.0,
+            others=[other],
+        )
+        by_name = {m["model_name"]: m for m in cfg["model_list"]}
+        assert by_name["local"]["litellm_params"] == {
+            "model": "hosted_vllm/org/Big",
+            "api_base": "http://10.89.0.1:8001/v1",
+        }
+        assert by_name["Qwen/Qwen3-14B"]["litellm_params"] == {
+            "model": "hosted_vllm/Qwen/Qwen3-14B",
+            "api_base": litellm.CONTAINER_API_BASE,
+        }
+        assert litellm.cloud_models(cfg) == []
+
+    def test_other_endpoint_never_shadows_a_reserved_name(self) -> None:
+        clash = _ep("vllm", 8000, "anthropic", 1.0)
+        cfg = litellm.build_litellm_config(
+            "m", {"anthropic": {}}, ["anthropic"], others=[clash]
+        )
+        names = [m["model_name"] for m in cfg["model_list"]]
+        assert names.count("anthropic") == 1
+        assert litellm.cloud_models(cfg) == ["anthropic"]
+
+    # FS-010.6.1
+    def test_known_params_skip_the_name_guess(self) -> None:
+        with patch.object(litellm, "resolve_specs") as guess:
+            litellm.router_inputs("org/Big", {}, 32768, params_b=700.0)
+        guess.assert_not_called()

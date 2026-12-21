@@ -118,3 +118,4 @@ None.
 - 2026-12-11: created.
 - 2026-12-11: implemented.
 - 2026-12-11: FS-001.3.7 names the `providers` command group; FS-001.3.8 requires a usable key, matching FS-001.3.4.
+- 2026-12-20: the FS-001.6.8 fixture gains `router_settings.fallbacks` (`local-auto` to the cloud on any error), added by FS-010.3.9; the rest of the fixture is unchanged.

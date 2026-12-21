@@ -1,12 +1,14 @@
 import json
+import time
 from unittest.mock import MagicMock
 
 import pytest
 from typer.testing import CliRunner
 
-from relaylm.ami import backends, bench, estimator, profiler, telemetry
-from relaylm.ami.backends import base
+from relaylm.ami import backends, bench, endpoints, estimator, profiler, telemetry
+from relaylm.ami.backends import base, colibri
 from relaylm.ami.planner import plan_policies
+from relaylm.cli import app as cli
 from relaylm.cli.app import app
 
 from .test_ami_bench import streaming_server
@@ -22,6 +24,7 @@ class Stub:
     def __init__(self, name, policies, url="http://127.0.0.1:1/v1", fail=False):
         self.name, self.policies, self.url, self.fail = name, policies, url, fail
         self.started, self.stopped, self.plan = False, False, None
+        self.ep = None  # what served() reports once started
 
     def capabilities(self):
         return base.Capabilities(tuple(self.policies), False, True, 0)
@@ -49,6 +52,9 @@ class Stub:
 
     def version(self, policy):
         return None
+
+    def served(self):
+        return self.ep if self.started else None
 
 
 @pytest.fixture
@@ -227,23 +233,46 @@ def routed(machine, monkeypatch):
         "relaylm.agents.detector.run_autoconfig", lambda: MagicMock(summary="")
     )
     monkeypatch.setattr(base, "answers", lambda url: True)
+    monkeypatch.setattr(endpoints, "CONFIG_DIR", machine)
+    # Every registered server answers with its own model id unless a test says not.
+    monkeypatch.setattr(endpoints, "served_id", lambda url: UP.get(url))
+    UP.clear()
     return config, router
 
 
-def _started(monkeypatch, served):
-    stub = Stub("llamacpp", ["all-gpu", "gpu-layers", "ram-resident", "stream-experts"])
-    stub.served_model = served
+UP: dict[str, str] = {}
+GATEWAY_URL = "http://10.89.0.1:8001/v1"
+
+
+def _ep(backend="colibri", model=BIG, url=GATEWAY_URL, started=None, **kw):
+    started = time.time() if started is None else started
+    UP[url] = model
+    return endpoints.InferenceEndpoint(
+        backend, model, model, url, url, 32768, 700.0, started, **kw
+    )
+
+
+def _started(monkeypatch, served, name="llamacpp", fail=False):
+    policies = ["all-gpu", "gpu-layers", "ram-resident", "stream-experts"]
+    stub = Stub(name, policies, fail=fail)
+    stub.ep = served
     _use(monkeypatch, stub)
     _fixed_estimate(monkeypatch, 5.0)
     _speeds(monkeypatch, {stub.url: 6.0})
     return runner.invoke(app, ["fit", BIG, "--start"])
 
 
+def _local(router):
+    litellm_config, _ = router.reconcile.call_args.args
+    by_name = {m["model_name"]: m for m in litellm_config["model_list"]}
+    return by_name["local"]["litellm_params"], by_name
+
+
 # FS-008.6.6
 # FS-008.6.7
 def test_fit_start_refreshes_the_router_from_the_measured_speed(routed, monkeypatch):
     _, router = routed
-    result = _started(monkeypatch, served=BIG)
+    result = _started(monkeypatch, served=_ep("llamacpp"))
     assert result.exit_code == 0, result.output
     router.remove.assert_called_once()
     litellm_config, _ = router.reconcile.call_args.args
@@ -260,19 +289,110 @@ def test_fit_start_refreshes_the_router_from_the_measured_speed(routed, monkeypa
 def test_fit_start_bad_override_keeps_the_router(routed, monkeypatch):
     config, router = routed
     config["routing"] = {"local_tiers": "SIMPLE"}
-    result = _started(monkeypatch, served=BIG)
+    result = _started(monkeypatch, served=_ep("llamacpp"))
     assert result.exit_code == 1
     assert "routing.local_tiers" in result.output
     router.remove.assert_not_called()
 
 
-# FS-008.6.6
-def test_fit_start_of_another_model_leaves_the_router(routed, monkeypatch):
-    _, router = routed
-    result = _started(monkeypatch, served=None)  # e.g. Colibrì
+SETUP = "Qwen/Qwen3-14B"
+
+
+# FS-010.6.1
+# FS-010.6.4
+def test_colibri_start_becomes_the_routed_model(routed, monkeypatch):
+    config, router = routed
+    config["models"] = [{"name": SETUP}]
+    result = _started(monkeypatch, served=_ep(), name="colibri")
     assert result.exit_code == 0, result.output
-    assert f"The router still serves {BIG}" in result.output
+    assert [e.backend for e in endpoints.load()] == ["colibri"]
+    local, by_name = _local(router)
+    assert local == {"model": f"hosted_vllm/{BIG}", "api_base": GATEWAY_URL}
+    # Setup's model, from config.yml, stays reachable by its name.
+    assert by_name[SETUP]["litellm_params"]["api_base"] == (
+        "http://relaylm-vllm:8000/v1"
+    )
+    assert "Local model: 6.0 tok/s (measured)" in result.output
+
+
+# FS-010.6.7
+def test_unreachable_colibri_runs_but_is_not_routed(routed, monkeypatch):
+    _, router = routed
+    stub_reason = "no gateway for the relaylm network"
+    monkeypatch.setattr(Stub, "unroutable", stub_reason, raising=False)
+    result = _started(monkeypatch, served=None, name="colibri")
+    assert result.exit_code == 0, result.output
+    assert f"The router cannot reach it: {stub_reason}" in result.output
+    assert endpoints.load() == []
+    router.reconcile.assert_not_called()
+
+
+# FS-010.6.2
+def test_failed_colibri_start_registers_nothing(routed, monkeypatch):
+    _, router = routed
+    result = _started(monkeypatch, served=_ep(), name="colibri", fail=True)
+    assert result.exit_code == 1
+    assert endpoints.load() == []
     router.remove.assert_not_called()
+    router.reconcile.assert_not_called()
+
+
+# FS-010.6.3
+def test_dead_endpoint_is_dropped_at_the_next_build(routed, monkeypatch, capsys):
+    config, router = routed
+    config["models"] = [{"name": SETUP}]
+    endpoints.register(_ep(pid=4242))
+    del UP[GATEWAY_URL]  # Colibrì died
+    monkeypatch.setattr(colibri, "is_ours", lambda pid: True)
+    assert cli._refresh_router(config, None)  # as `providers add` does
+    assert endpoints.load() == []
+    assert f"Dropped {BIG} on colibri: it no longer answers." in capsys.readouterr().out
+    local, _ = _local(router)
+    assert local["api_base"] == "http://relaylm-vllm:8000/v1"
+
+
+# FS-010.6.6
+@pytest.mark.parametrize("ours", [True, False])
+def test_restart_keeps_a_running_colibri(routed, monkeypatch, ours):
+    config, router = routed
+    config["models"] = [{"name": SETUP}]
+    endpoints.register(_ep(pid=4242))
+    monkeypatch.setattr(colibri, "is_ours", lambda pid: ours)
+    stub = Stub("colibri", [])
+    _use(monkeypatch, stub)
+    assert cli._refresh_router(config, None)
+    assert not stub.started  # a rebuild never starts a server
+    kept = [e.backend for e in endpoints.load()]
+    assert kept == (["colibri"] if ours else [])
+
+
+# FS-010.6.5
+def test_stop_removes_colibri_and_keeps_setup(routed, monkeypatch):
+    config, router = routed
+    config["models"] = [{"name": SETUP}]
+    url = "http://127.0.0.1:8000/v1"
+    endpoints.register(_ep("vllm", SETUP, url, started=1.0))
+    endpoints.register(_ep(pid=4242))
+    monkeypatch.setattr(colibri, "is_ours", lambda pid: True)
+    stub = Stub("colibri", [])
+    _use(monkeypatch, stub)
+    result = runner.invoke(app, ["stop"])
+    assert result.exit_code == 0, result.output
+    assert stub.stopped
+    assert [e.backend for e in endpoints.load()] == ["vllm"]
+    assert f"{SETUP} was started by `relaylm setup`; it keeps running." in (
+        result.output
+    )
+    local, by_name = _local(router)
+    assert local["api_base"] == url
+    assert BIG not in by_name
+
+
+def test_stop_with_nothing_registered(routed):
+    _, router = routed
+    result = runner.invoke(app, ["stop"])
+    assert result.exit_code == 0
+    assert "Nothing that relaylm fit --start started is running." in result.output
     router.reconcile.assert_not_called()
 
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from relaylm.ami.analyzer import ModelArchitecture
+from relaylm.ami.endpoints import InferenceEndpoint
 from relaylm.ami.planner import Plan
 
 
@@ -38,6 +39,8 @@ class InferenceBackend(Protocol):
     def endpoint(self) -> str: ...
     # The engine version a policy runs, to keep its measured speeds apart.
     def version(self, policy: str) -> str | None: ...
+    # What it serves once started, for the router (FS-010.3.3); None before.
+    def served(self) -> InferenceEndpoint | None: ...
 
 
 def answers(endpoint: str) -> bool:
