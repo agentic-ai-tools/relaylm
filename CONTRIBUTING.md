@@ -70,13 +70,31 @@ the code you changed uses:
 
 [Colibrì](https://github.com/JustVugg/colibri) is the out-of-core engine
 behind `relaylm fit`'s disk-streaming plans. RelayLM never installs it, so
-install it yourself, on Linux or in WSL2 (not native Windows):
+install it yourself, on Linux or in WSL2 (not native Windows).
+
+Colibrì needs Python 3.10 or newer: `start-here.sh` and `coli` both run the
+first `python3` on `PATH`, and many distros ship an older one. Install a
+current Python with [uv](https://docs.astral.sh/uv/) and make it that
+`python3` with a virtual environment, instead of changing the system Python:
+
+```bash
+uv python install 3.14
+uv venv --python 3.14 ~/.venvs/colibri
+source ~/.venvs/colibri/bin/activate
+python3 --version   # 3.14
+```
+
+Then install Colibrì from the same shell:
 
 ```bash
 git clone https://github.com/JustVugg/colibri ~/colibri
 cd ~/colibri && ./start-here.sh
 coli --version   # 2.4.0 or newer
 ```
+
+RelayLM runs `coli` directly, and `coli` uses whatever `python3` is on
+`PATH`, so activate the venv in every shell where you run `relaylm fit` or
+`relaylm fit --start`.
 
 RelayLM finds `coli` at `ami.colibri.path` in `config.yml`, then on `PATH`,
 then at `~/colibri/c/coli`. It also needs a model already on disk, on a

@@ -494,11 +494,18 @@ runs `coli serve` as a host process on port 8001, with the RAM budget and
 context from the plan. It listens on `127.0.0.1`, or, when the prompt router
 runs in a container, on the gateway address of RelayLM's `relaylm` container
 network, so the router can reach it. RelayLM never installs Colibrì or downloads its
-models. Install it yourself:
+models. It needs Python 3.10 or newer as the `python3` on your `PATH`. If
+your distro's is older, put a current one in a virtual environment with
+[uv](https://docs.astral.sh/uv/) and activate it, then install Colibrì:
 
 ```bash
+uv python install 3.14
+uv venv --python 3.14 ~/.venvs/colibri && source ~/.venvs/colibri/bin/activate
 git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh
 ```
+
+`coli` runs on the first `python3` on `PATH`, so activate that venv in the
+shell where you run `relaylm fit` and `fit --start` too.
 
 It runs on Linux and in WSL2, not native Windows. Keep its models on a local
 NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
