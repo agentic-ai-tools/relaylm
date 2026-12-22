@@ -6,7 +6,9 @@ with a canned chat completion, so no model or container is needed.
 
 import json
 import os
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -370,6 +372,23 @@ def test_browser_requests_are_refused(
             urllib.request.urlopen(req, timeout=10)
     assert err.value.code == 403
     assert router.requests == []  # nothing reached the model
+
+
+def test_a_refusal_arrives_when_the_body_comes_late(router: StubRouter) -> None:
+    # Windows drops the reply when a connection closes with input unread.
+    with (
+        Proxy(router.url, key="sk-master") as port,
+        socket.create_connection(("127.0.0.1", port), timeout=10) as conn,
+    ):
+        conn.sendall(
+            b"POST /openai/v1/chat/completions HTTP/1.1\r\n"
+            b"Host: rebound.example\r\nContent-Length: 16\r\n\r\n"
+        )
+        time.sleep(0.1)
+        conn.sendall(b'{"messages": []}')
+        time.sleep(0.1)
+        assert b" 403 " in conn.recv(4096)
+    assert router.requests == []
 
 
 def test_bedrock_target_forwards_resigned_and_returns_bedrocks_reply(

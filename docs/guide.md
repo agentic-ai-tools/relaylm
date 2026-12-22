@@ -440,7 +440,8 @@ the always-used weights in memory with the experts read from NVMe as needed.
 Each row shows the best placement a backend on this machine can run (vLLM,
 llama.cpp or Colibrì), that backend, a predicted decode speed range, and how
 much GPU, RAM and disk it uses. "Useful" means at least 16k tokens of context
-and at least `ami.min_tokens_per_s` (default 2) tokens per second.
+and at least `ami.min_tokens_per_s` (default 2) tokens per second at the start
+of a conversation.
 
 A model the hardware could hold but no backend here can run says
 `fits, but no backend can run it`, with one line per backend saying why: not
@@ -461,7 +462,10 @@ test file, the speed is read from the model's own file instead, without
 writing anything.
 
 The speeds are estimates from memory and disk bandwidth, shown as ranges and
-labelled `modeled`. Experts streamed from disk are timed with the disk's speed
+labelled `modeled`. The range is for the start of a conversation, which is what
+`fit --start` measures; `at full context` after it is the low end once all 16k
+tokens are in use, much slower for a small model (`full_context_tps` in
+`--json`). A measured speed shows no such figure. Experts streamed from disk are timed with the disk's speed
 at the size the engine reads them in, not its sequential speed; the range runs
 from a cold expert cache with no overlap of disk reads and compute (a fresh
 start) to a warm one with full overlap. After `fit --start` has measured a model on
@@ -556,7 +560,8 @@ Face, only Qwen3.6-style checkpoints, so `fit` says when a downloaded
 folder needs a GGUF or Colibrì's converter instead.
 
 A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
-`model.colibri` next to the file when you made one, and otherwise runs
+`model.colibri` next to the file when you made one (for a split GGUF, the name
+without `-00001-of-0000N`), and otherwise runs
 `coli import` itself the first time, into `~/.config/relaylm/colibri/`. The
 weights stay in the GGUF. If the import fails, `fit` shows coli's error and
 tries the next plan.

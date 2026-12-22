@@ -63,6 +63,8 @@ The estimator (FS-005) models speed from bandwidths and cannot know a machine's 
 - **FS-007.3.19** A `fit --start` event also records `backend_version` (FS-007.3.20, `null` when unknown), `quant` (`arch.quant[0]`) and `cache_gb` (the plan's RAM expert cache). The fields are additive and the schema version stays 1; a line without them is read as described in FS-007.3.17.
 - **FS-007.3.20** Every backend has `version(policy) -> str | None`. A container backend returns the local ID (`<runtime> image inspect --format {{.Id}}`) of the image that policy runs: vLLM's image, or llama.cpp's CUDA image for `all-gpu` and its CPU image otherwise, inspected once per image by each backend object. Colibrì returns the version in the first line of `coli --version` (`colibri <version>`), with a 5 s timeout, read once by each backend object. The cloud backend returns `None`. A missing image or runtime, a failed call, or `unknown` gives `None`.
 - **FS-007.3.21** `latest_speed(models, hardware, backend, policy, version=None)` (FS-008.3.9) applies the age and version rules of FS-007.3.17; `relaylm setup` passes its backend's version for its policy.
+- **FS-007.3.22** The `too_slow` check of FS-007.3.5 compares with `full_context_tps` (FS-005.3.24) instead of `low` when the estimate has one: engine overhead, which is not modeled, keeps a small model on a GPU well under its empty-context range.
+- **FS-007.3.23** The `ratio` of FS-007.3.18 leaves out a run under half the low bound of its `predicted_tps`: overhead limits such a run, and says nothing about other models. The run still gives its own model's measured speed.
 
 ## 4. Design
 
@@ -101,6 +103,8 @@ The log holds hardware identifiers (CPU and GPU names) and speeds, and never pro
 - **FS-007.6.17** Verifies FS-007.3.17, FS-007.3.19. An event with the plan's quant, context and a cache 20% smaller is a `measured` match; another quant, another context or a cache 30% smaller is not, and the estimate falls back to `calibrated`; an event without `quant` or `cache_gb` matches on the other fields.
 - **FS-007.6.18** Verifies FS-007.3.17. With no log, an unreadable line, only `failed_start` or `too_slow` events, or only a 91-day-old event, lookup and calibration return `None` and the estimate is `modeled`; a 30-day-old event is used; a `relaylm bench` line without backend never matches.
 - **FS-007.6.19** Verifies FS-007.3.20, FS-007.3.21. With the runtime stubbed, the llama.cpp backend's version is the CUDA image's ID for `all-gpu` and the CPU image's otherwise, and `None` without the image; one backend asked twice inspects once; Colibrì's `colibri 1.4.2` gives `1.4.2` and `colibri unknown` gives `None`; `latest_speed` skips an event of another version.
+- **FS-007.6.20** Verifies FS-007.3.22. A server at 31 tok/s with a `low` of 80 and a `full_context_tps` of 40 is `ok`.
+- **FS-007.6.21** Verifies FS-007.3.23. A run at 31 tok/s predicted at 80 to 120 gives no calibration; adding one at 60 gives `ratio` 0.6.
 
 ## 7. Decomposition and dependencies
 
@@ -122,3 +126,4 @@ None.
 - 2026-12-20: amended: tokens are counted from server timings or usage, not stream events (FS-007.3.9 to FS-007.3.13); a cut-off stream fails the benchmark.
 - 2026-12-20: FS-007.3.1 replaced by FS-007.3.14, and FS-007.3.15, FS-007.3.16 added: a measured run now corrects the estimate of other models on the same hardware, and Colibrì's per-turn timings split that correction into disk wait and compute.
 - 2026-12-20: FS-007.3.3 replaced by FS-007.3.17 and FS-007.3.15 by FS-007.3.18, and FS-007.3.19 to FS-007.3.21 added: review found that `fit` looked up speeds from any backend, and that a run's engine version, quantization and RAM cache were not recorded, so an image update or a re-quantized model reused old speeds, which also never aged.
+- 2026-12-22: FS-007.3.22 added with FS-005.3.24, so the higher `low` of small models does not stop them, and FS-007.3.23 added after a review, so those runs do not slow other models' estimates.

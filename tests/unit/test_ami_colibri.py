@@ -208,7 +208,8 @@ if os.environ.get("IMPORT_FAIL"):
 out = args[args.index("--out") + 1]
 os.makedirs(out, exist_ok=True)  # as tools/gguf_import.py does
 with open(os.path.join(out, "config.json"), "w") as f:
-    json.dump({"model_type": "qwen3_moe"}, f)
+    source = {"source": sys.argv[2]}
+    json.dump({"model_type": "qwen3_moe", "colibri_gguf": source}, f)
 with open(os.path.join(out, "gguf.json"), "w") as f:
     json.dump({"gguf": sys.argv[2]}, f)
 """
@@ -229,6 +230,51 @@ def test_gguf_is_imported_once(monkeypatch, tmp_path):
     assert _model_arg(b.configure(model, STREAM)) == folder
     log = (tmp_path / "imports.log").read_text().splitlines()
     assert log == [f"import {gguf} --out {folder}"]
+
+
+def _user_import(folder, source, gguf):
+    """What `coli import` of `source` leaves; `gguf` is the file it reads."""
+    folder.mkdir(exist_ok=True)
+    config = {"model_type": "qwen3_moe", "colibri_gguf": {"source": str(source)}}
+    (folder / "config.json").write_text(json.dumps(config))
+    (folder / "gguf.json").write_text(json.dumps({"gguf": gguf}))
+    return folder
+
+
+# FS-006.6.51
+def test_an_import_the_user_made_is_used(monkeypatch, tmp_path):
+    monkeypatch.setenv("IMPORT_LOG", str(tmp_path / "imports.log"))
+    b = _backend(monkeypatch, tmp_path)
+    parts = [tmp_path / f"m-Q4_K_M-0000{i}-of-00002.gguf" for i in (1, 2)]
+    for path in (*parts, tmp_path / "v1.5.gguf"):
+        path.write_text("GGUF")
+    # `coli import` leaves the part number out of the folder's name.
+    for gguf, name in ((parts[0], "m-Q4_K_M"), (tmp_path / "v1.5.gguf", "v1.5")):
+        folder = _user_import(tmp_path / f"{name}.colibri", gguf, str(gguf))
+        assert _model_arg(b.configure(arch(str(gguf)), STREAM)) == str(folder)
+    # `--mode copy` names the copy it wrote in the folder, not the GGUF.
+    gguf = tmp_path / "v1.5.gguf"
+    (folder / "model.colibri.gguf").write_text("GGUF")
+    _user_import(folder, gguf, "model.colibri.gguf")
+    assert _model_arg(b.configure(arch(str(gguf)), STREAM)) == str(folder)
+    assert not (tmp_path / "imports.log").exists()
+
+
+# FS-006.6.52
+def test_an_import_of_another_gguf_is_not_used(monkeypatch, tmp_path):
+    coli = _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)
+    b = _backend(monkeypatch, tmp_path, coli)
+    whole = tmp_path / "m.gguf"
+    parts = [tmp_path / f"m-0000{i}-of-00002.gguf" for i in (1, 2)]
+    for path in (whole, *parts):
+        path.write_text("GGUF")
+    # Both names give m.colibri.
+    folder = _user_import(tmp_path / "m.colibri", whole, str(whole))
+    assert _model_arg(b.configure(arch(str(whole)), STREAM)) == str(folder)
+    ours = _model_arg(b.configure(arch(str(parts[0])), STREAM))
+    assert ours.startswith(str(tmp_path / "config" / "colibri"))
+    with open(os.path.join(ours, "gguf.json")) as f:
+        assert json.load(f)["gguf"] == str(parts[0])
 
 
 # FS-006.6.14

@@ -68,7 +68,7 @@ providers:
 | `routing.complex_keywords` | list of strings | no | Prompts containing any of these go to the cloud model. Unset uses the built-in list; `[]` turns keyword routing off |
 | `routing.local_tiers` | list of strings | no | Complexity tiers (`SIMPLE`, `MEDIUM`, `COMPLEX`, `REASONING`) the local model serves when a cloud provider is set up. Unset picks them from the local model's size and device; `[]` sends every tier to the cloud. See [Local Tiers](#local-tiers) |
 | `ami.model_dir` | string | no | Folder `relaylm fit` measures the disk of, and the first place `fit --start` looks for a Colibrì model's files before the Hugging Face caches. Default `~/.cache/huggingface`, where the model servers download models. A folder you set must already exist |
-| `ami.min_tokens_per_s` | number | no | Slowest predicted decode speed `relaylm fit` still counts as useful. Default `2.0` |
+| `ami.min_tokens_per_s` | number | no | Slowest predicted decode speed, at the start of a conversation, `relaylm fit` still counts as useful. Default `2.0` |
 | `ami.colibri.path` | string | no | Path of Colibrì's `coli` for `relaylm fit --start`. Default: `coli` on `PATH`, then `~/colibri/c/coli` |
 
 ### Routing Keywords

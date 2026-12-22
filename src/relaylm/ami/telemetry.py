@@ -216,6 +216,8 @@ class TelemetryHistory:
             and len(p) == 2
             and all(map(_number, p))
             and sum(p) > 0
+            # Engine overhead held it back, not bandwidth: true of that model only.
+            and e["decode_tps"] >= p[0] / 2
         ]
         ratio = float(statistics.median(ratios)) if ratios else None
         return Calibration(ratio=ratio) if ratio else None

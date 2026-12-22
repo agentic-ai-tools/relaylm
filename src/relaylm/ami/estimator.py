@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from relaylm.ami.planner import Plan
 
 # Bump when the model below changes, so old runs stop calibrating it.
-ESTIMATOR_VERSION = 3
+ESTIMATOR_VERSION = 4
 # The low bound has a cold cache, as when `fit --start` measures a fresh start.
 # Routing is skewed, so a warm cache holding a share s of the experts hits more
 # often than s; until a run measures it, the high bound assumes twice as often.
@@ -52,13 +52,16 @@ class History(Protocol):
 
 @dataclass(frozen=True)
 class Estimate:
-    decode_tps: tuple[float, float]  # (low, high) tokens per second
+    # (low, high) tokens per second with an empty context, as benchmarks measure.
+    decode_tps: tuple[float, float]
     load_s: float | None
     basis: str  # "modeled", "calibrated" or "measured"
     assumed: tuple[str, ...] = ()  # inputs that fell back to a default
     io_s: float = 0.0  # modeled disk seconds per token of `low`, uncalibrated
     # The range before calibration or measurement: what telemetry compares with.
     modeled_tps: tuple[float, float] | None = None
+    # `low` once the context is full; None for a measured speed.
+    full_context_tps: float | None = None
 
 
 def _bandwidth(topo: MemoryTopology, tier: str) -> Measure:
@@ -140,18 +143,23 @@ def _model(
     history: History | None,
 ) -> Estimate | None:
     seq = topology.storage.seq_read_gbs.value
-    # Each token reads every resident weight, the KV cache, and its experts.
+    # Each token reads every resident weight, its experts, and the KV cache as
+    # far as it is filled: not at all in the range, all of it at full context.
     expert_share = arch.experts_per_token / arch.num_experts if arch.is_moe else 1.0
     reads = {"gpu": 0.0, "ram": 0.0}
+    kv = {"gpu": 0.0, "ram": 0.0}
     streamed = 0.0
     for part, tier, gb in plan.placements:
         read = gb * (expert_share if part == "experts" else 1.0)
-        if tier == "nvme":
+        if part == "kv":
+            kv[tier] += read
+        elif tier == "nvme":
             streamed += read
         else:
             reads[tier] += read
     low_s, high_s = (_seconds(reads, topology, e) for e in DECODE_EFFICIENCY)
-    if low_s is None or high_s is None:
+    kv_s = _seconds(kv, topology, DECODE_EFFICIENCY[0])
+    if low_s is None or high_s is None or kv_s is None:
         return None
     other = (low_s, high_s)
     assumed: list[str] = []
@@ -197,7 +205,9 @@ def _model(
         basis, speeds = "calibrated", calibrated
     elif cal and cal.ratio:
         basis, speeds = "calibrated", (raw[0] * cal.ratio, raw[1] * cal.ratio)
-    return Estimate(speeds, None, basis, tuple(assumed), io_low, raw)
+        kv_s /= cal.ratio
+    full = 1 / (1 / speeds[0] + kv_s)
+    return Estimate(speeds, None, basis, tuple(assumed), io_low, raw, full)
 
 
 Terms = tuple[tuple[float, float], tuple[float, float]]  # (rest, io) low, high
