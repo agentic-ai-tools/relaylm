@@ -68,11 +68,41 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _model_dir(tmp_path, model_type="qwen3_moe"):
+def _model_dir(tmp_path, model_type="qwen3_moe", meta=True, **config):
+    """A model folder; `meta`: as Colibrì's converter writes it."""
     d = tmp_path / "my models" / "qwen3"
     d.mkdir(parents=True)
-    (d / "config.json").write_text(json.dumps({"model_type": model_type}))
+    (d / "config.json").write_text(json.dumps({"model_type": model_type, **config}))
+    if meta:
+        (d / "qwen36_meta.json").write_text("{}")
     return d
+
+
+NATIVE = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(8)]
+
+
+# FS-006.6.30: a folder the qwen36 engine refuses is never planned on Colibrì
+@pytest.mark.parametrize(
+    "model_type, meta, config, refused",
+    [
+        ("qwen3_moe", False, {}, "GGUF"),  # a raw Qwen3 download
+        ("qwen3", False, {"layer_types": ["full_attention"] * 8}, "GGUF"),
+        ("qwen3_moe", True, {}, None),  # converted
+        ("qwen3_5_moe", False, {"layer_types": NATIVE}, None),  # Qwen3.6 as shipped
+        ("qwen3_5_moe", False, {"layer_types": NATIVE, "quantization": {}}, "MLX"),
+        ("glm", False, {}, None),  # another engine: not this rule
+    ],
+)
+def test_raw_folder_the_engine_refuses(
+    monkeypatch, tmp_path, model_type, meta, config, refused
+):
+    b = _backend(monkeypatch, tmp_path)
+    model = arch(str(_model_dir(tmp_path, model_type, meta, **config)))
+    why = b.can_run(model, STREAM)
+    if refused is None:
+        assert why is None
+    else:
+        assert refused in why and "my models" in why
 
 
 # FS-006.6.3
@@ -123,10 +153,11 @@ def _model_arg(launch):
 # FS-006.6.11
 def test_hub_id_runs_from_its_cached_snapshot(monkeypatch, tmp_path):
     b = _backend(monkeypatch, tmp_path)
-    snap = tmp_path / "hub" / "models--Qwen--Qwen3-30B-A3B" / "snapshots" / "abc"
+    snap = tmp_path / "hub" / "models--Qwen--Qwen3.6-35B-A3B" / "snapshots" / "abc"
     snap.mkdir(parents=True)
-    (snap / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
-    model = arch("Qwen/Qwen3-30B-A3B")
+    config = {"model_type": "qwen3_5_moe", "layer_types": NATIVE}
+    (snap / "config.json").write_text(json.dumps(config))
+    model = arch("Qwen/Qwen3.6-35B-A3B")
     assert b.can_run(model, STREAM) is None
     assert _model_arg(b.configure(model, STREAM)) == str(snap)
 
@@ -175,6 +206,8 @@ out = args[args.index("--out") + 1]
 os.makedirs(out)
 with open(os.path.join(out, "config.json"), "w") as f:
     json.dump({"model_type": "qwen3_moe"}, f)
+with open(os.path.join(out, "gguf.json"), "w") as f:
+    json.dump({"model": sys.argv[2]}, f)
 """
 
 

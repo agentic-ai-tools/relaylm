@@ -106,14 +106,17 @@ run `relaylm fit` or `relaylm fit --start`.
 RelayLM finds `coli` at `ami.colibri.path` in `config.yml`, then on `PATH`,
 then at `~/colibri/c/coli`. It also needs a model already on disk, on a
 local NVMe or SSD drive (not a network drive or `/mnt/c` in WSL2), for
-example `hf download Qwen/Qwen3-30B-A3B`. If you ran `coli setup` anyway, it
+preferably a GGUF, for example
+`hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*"`: Colibrì's
+engine refuses most Qwen3 models as Hugging Face publishes them, and
+`relaylm fit` says so. If you ran `coli setup` anyway, it
 serves on port 8000, RelayLM's model server port: run `coli stop --port 8000`
 before `relaylm setup`.
 
 Check that RelayLM sees it:
 
 ```bash
-relaylm fit Qwen/Qwen3-30B-A3B   # a row on colibri, or a line saying why not
+relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M"   # a colibri row, or why not
 ```
 
 The unit tests never run the real `coli`: `tests/unit/test_ami_colibri.py`

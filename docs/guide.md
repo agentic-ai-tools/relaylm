@@ -531,12 +531,17 @@ Colibrì runs model files already on your disk; RelayLM never downloads them.
   also serves that model on port 8000, the port of RelayLM's model server, so
   stop it with `coli stop --port 8000` before you run `relaylm setup` or
   `fit --start`.
-- A Hugging Face id, such as `Qwen/Qwen3-30B-A3B`, or a catalog GGUF entry,
-  found in `ami.model_dir` (or `--model-dir`), `HF_HUB_CACHE`, `HF_HOME/hub`,
-  `~/.cache/huggingface/hub` or `~/.cache/huggingface/llama.cpp`. Download
-  one with `hf download Qwen/Qwen3-30B-A3B`, or
-  `hf download unsloth/Qwen3-235B-A22B-GGUF --include "*Q4_K_M*"` for a GGUF.
-  A download that has not finished is not used.
+- A catalog GGUF entry, such as `"unsloth/Qwen3-30B-A3B-GGUF Q4_K_M"`, or a
+  Hugging Face id, found in `ami.model_dir` (or `--model-dir`),
+  `HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub` or
+  `~/.cache/huggingface/llama.cpp`. Download one with
+  `hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*"`. A download
+  that has not finished is not used.
+
+Prefer a GGUF. Colibrì's engine for Qwen3 and Qwen3.5 models (and Flint,
+Muse Spark and LFM3) doesn't read most of them as published on Hugging
+Face, only Qwen3.6-style checkpoints, so `fit` says when a downloaded
+folder needs a GGUF or Colibrì's converter instead.
 
 A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
 `model.colibri` next to the file when you made one, and otherwise runs

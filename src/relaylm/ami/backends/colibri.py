@@ -83,6 +83,41 @@ def _model_type(model_dir: Path) -> str | None:
         return None
 
 
+# The model types the qwen36 engine runs (c/family_registry.py, v2.4.0).
+_QWEN36_TYPES = frozenset({
+    "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_5", "qwen3_5_text", "qwen3_moe",
+    "qwen3", "flint", "muse_spark", "lfm3", "lfm3_vl",
+})  # fmt: skip
+
+
+def _format_reason(model_dir: Path, model_type: str) -> str | None:
+    """Why the qwen36 engine refuses this folder at load, as its config check
+    does (c/qwen36.c, v2.4.0); None for a folder a Colibrì tool wrote."""
+    if model_type not in _QWEN36_TYPES or any(
+        (model_dir / f).exists() for f in ("qwen36_meta.json", "gguf.json")
+    ):
+        return None
+    try:
+        config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None  # _model_type already refused it
+    get = (" Get a GGUF of it and pass the file (RelayLM imports it), or convert "
+           "it with Colibrì's converter.")  # fmt: skip
+    if isinstance(config.get("quantization"), dict) or "mlx_export" in config:
+        return f"{model_dir} is an MLX checkpoint, which Colibrì does not read.{get}"
+    kinds = config.get("layer_types")
+    native = isinstance(kinds, list) and kinds == [
+        "full_attention" if i % 4 == 3 else "linear_attention"
+        for i in range(len(kinds))
+    ]
+    if not native:
+        return (
+            f"{model_dir} is a {model_type} download as published, which "
+            f"Colibrì reads only as a GGUF or after conversion.{get}"
+        )
+    return None
+
+
 def _parse_version(line: str | None) -> tuple[int, int, int] | None:
     found = _VERSION.fullmatch((line or "").strip())
     return (int(found[1]), int(found[2]), int(found[3])) if found else None
@@ -285,7 +320,9 @@ class ColibriBackend:
         model_type = _model_type(found)
         if model_type is None:
             return None, f"{found} has no config.json with a model_type"
-        if why := self._type_reason(model_type, name):
+        if why := self._type_reason(model_type, name) or _format_reason(
+            found, model_type
+        ):
             return None, why
         return found, None
 
