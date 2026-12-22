@@ -524,6 +524,14 @@ def test_hub_split_gguf_counts_every_part(hub, monkeypatch):
     assert c.approximate and c.weights_gb == pytest.approx(4.0)
 
 
+# FS-004.6.12
+def test_a_gguf_named_as_a_split_of_zero_parts_is_one_file(tmp_path, hub):
+    path = tmp_path / "m-00001-of-00000.gguf"
+    path.write_bytes(split_gguf()[0])
+    assert analyze(str(path)).num_layers == 2
+    assert analyze("org/r/m-00001-of-00000.gguf").approximate  # not on the Hub
+
+
 # FS-004.6.11
 @pytest.mark.parametrize("raw", [b"", b"<html>", b"GGUF\x03\x00"])
 def test_damaged_local_gguf_is_a_clear_error(tmp_path, raw):

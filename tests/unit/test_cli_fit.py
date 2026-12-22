@@ -5,7 +5,7 @@ import pytest
 from typer.testing import CliRunner
 
 from relaylm.ami import analyzer, artifacts, backends, catalog, profiler, telemetry
-from relaylm.ami.backends.colibri import ColibriBackend
+from relaylm.ami.backends.colibri import ColibriBackend, find_coli
 from relaylm.cli.app import app
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -178,6 +178,17 @@ def test_a_name_with_an_unknown_home_is_just_a_name(machine, monkeypatch):
     assert f"no copy of {name}" in ColibriBackend(config={})._model(name)[1]
 
 
+# FS-006.6.50
+def test_a_setting_with_an_unknown_home_is_a_clear_message(machine, monkeypatch):
+    machine["config"] = {"ami": {"model_dir": "~no-such-user/models"}}
+    result = runner.invoke(app, ["fit"])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "no-such-user" in result.output
+    monkeypatch.setenv("HF_HOME", "~no-such-user/hf")
+    assert Path("~no-such-user/hf/hub") in artifacts.search_roots()
+    find_coli({"ami": {"colibri": {"path": "~no-such-user/coli"}}})  # never raises
+
+
 # FS-005.6.19
 @pytest.mark.parametrize(
     "name", ["unsloth/Qwen3-30B-A3B-GGUF Q4_K_M", "Qwen/Qwen3-8B Q4_K_M"]
@@ -306,6 +317,27 @@ def test_fit_names_what_a_range_rests_on(machine, monkeypatch):
     out = _fit(machine).output
     row = next(ln for ln in out.splitlines() if "dense-7b" in ln)
     assert "(modeled, GPU spec sheet, size estimated)" in row
+
+
+# FS-005.6.20
+def test_fit_says_when_a_size_is_an_estimate(machine, monkeypatch):
+    from dataclasses import replace
+
+    short = replace(DENSE_7B, approximate=True)  # such as a split part missing
+    huge = replace(arch("huge", total=90000.0), approximate=True)
+    monkeypatch.setattr(catalog, "candidates", lambda: [short, huge, MOE_700B])
+
+    def rows():
+        lines = _fit(machine).output.splitlines()
+        return [next(ln for ln in lines if n in ln) for n in ("dense-7b", "huge")]
+
+    ran, too_big = rows()
+    assert "(modeled, GPU spec sheet, size estimated)" in ran
+    assert too_big.endswith("does not fit (size estimated)")
+    data = json.loads(_fit(machine, "--json").output)["models"]
+    assert [m["size_estimated"] for m in data] == [True, True, False]
+    machine["backends"] = {}
+    assert rows()[0].endswith("no backend can run it (size estimated)")
 
 
 def _sized(result):

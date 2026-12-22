@@ -64,6 +64,7 @@ Weight placement today is one decision: `select_model` in `src/relaylm/models/se
 - **FS-005.3.20** A memory bandwidth, published or probed (FS-003.3.17), is a peak a decode does not reach: `estimate` reads the GPU and RAM tiers, and cached experts from RAM, at `DECODE_EFFICIENCY = (0.6, 0.85)` of their figure, the first factor for `low` and the second for `high`. The same factors on every tier keep a published GPU figure comparable with a measured RAM one when plans are ranked (FS-005.3.5); a plan that reads nothing from NVMe therefore has `high / low = 0.85 / 0.6`, not the equal bounds of FS-005.3.16. `assumed` names `nominal_gpu_bandwidth` when a GPU tier is read at a nominal figure, `gpu_bandwidth` when at an `assumed` one (which also gets the factors), and `quant_bits` when the model's `bits_source` is `assumed` (FS-004.3.10).
 - **FS-005.3.21** `relaylm fit` adds to the basis after a range the inputs it rests on: `size estimated` for `quant_bits`, `GPU bandwidth guessed` for `gpu_bandwidth`, and `GPU spec sheet` for `nominal_gpu_bandwidth`, for example `(modeled, GPU spec sheet)`. A measured basis shows none of them.
 - **FS-005.3.22** `relaylm fit` accepts the names it prints: a catalog name of the form `<model> <quant>`, such as `unsloth/Qwen3-30B-A3B-GGUF Q4_K_M`, takes its numbers from the catalog, without the network. A file or folder of that name comes first.
+- **FS-005.3.23** `relaylm fit` also shows `size estimated` for a model whose `approximate` is true (FS-004.3.1), and adds it in brackets to a row without a speed. `fit --json` gives each model `size_estimated`, true for `approximate` or `assumed` bits.
 
 ## 4. Design
 
@@ -103,6 +104,7 @@ Bandwidths used: GPU tier from the GPU memory bandwidth, RAM tier from the measu
 - **FS-005.6.17** Verifies FS-005.3.20. An `all-gpu` plan reading 10 GB a token on a nominal 1008 GB/s GPU gives 60.48 to 85.68 tok/s and names `nominal_gpu_bandwidth`; the same GPU `measured` gives the same range and names nothing; an `assumed` GPU names `gpu_bandwidth`; a model with `assumed` bits names `quant_bits`; on a nominal 288 GB/s GPU with 200 GB/s measured RAM, `plan_best` picks `all-gpu` for a 7B model.
 - **FS-005.6.18** Verifies FS-005.3.21. A `fit` row for a GPU plan on a table GPU ends `(modeled, GPU spec sheet)`, and one for a model with assumed bits shows `size estimated`.
 - **FS-005.6.19** Verifies FS-005.3.22. With the analyzer stubbed to fail, `relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M"` and `relaylm fit "Qwen/Qwen3-8B Q4_K_M"` each print the row of that catalog entry.
+- **FS-005.6.20** Verifies FS-005.3.23. For an `approximate` model, the row with a speed, the `does not fit` row and the `no backend can run it` row each show `size estimated`, and `size_estimated` is true in the JSON; it is false for an exact model.
 
 ## 7. Decomposition and dependencies
 
@@ -127,3 +129,4 @@ None.
 - 2026-12-20: FS-005.3.19 added: the hardware-only plan used a history of every backend, so one engine's speed could show for a model another engine would run.
 - 2026-12-20: FS-005.3.20 and FS-005.3.21 added: review found that a GPU's published peak bandwidth was used as its decode bandwidth (and, when only the GPU was discounted, that a measured RAM peak could outrank it), and that `fit` did not say when a range rested on a published figure, a guess or an assumed model size. The deprecation list now also names FS-005.3.4 and FS-005.6.3, replaced earlier.
 - 2026-12-22: FS-005.3.22 added: `fit` looked up its own `<model> <quant>` names on Hugging Face and reported them as not found, although the guide and `CONTRIBUTING.md` pass one.
+- 2026-12-22: FS-005.3.23 added after a review: nothing showed that a size was approximate, so a model with a missing part could be reported as fitting without a warning.

@@ -76,6 +76,7 @@ Only `config.json`, `generation_config.json`, `model.safetensors.index.json` and
 - **FS-004.6.9** Verifies FS-004.3.10. An unrecognized `quant_method` with an index `total_size` of a quarter of the counted parameters' 16-bit size derives 4 bits; the same config with no index and a stubbed Hub `model.safetensors` size derives them too, in one request, and a 429 for that request gives 16 bits `assumed` from the config, not the heuristic; a redirected request carries no token; with neither, it is 16 bits `assumed`. A missing dtype with no byte count is 16 bits `assumed`. compressed-tensors groups all at 4 bits are `exact`; groups of 4 and 8 bits derive from a byte count, or take 8 bits `assumed` without one. A GGUF file is `derived`.
 - **FS-004.6.10** Verifies FS-004.3.11. For a MoE in three parts, a local path to any part and the Hub name give the summed bytes, parameters and expert parameters, not `approximate`; with a later part missing the result is `approximate` and counts all the others; with the first part missing on disk an `AnalyzerError` names it; a second Hub call uses the saved card, and a saved card with only the first part's counts is fetched again.
 - **FS-004.6.11** Verifies FS-004.3.11. An empty, a non-GGUF and a cut-short local `.gguf` raise an `AnalyzerError` naming the file.
+- **FS-004.6.12** Verifies FS-004.3.11. A name ending in `-of-00000.gguf` is an ordinary file name, on disk and on the Hub.
 
 ## 7. Decomposition and dependencies
 
@@ -98,3 +99,4 @@ None.
 - 2026-12-20: FS-004.3.4 replaced by FS-004.3.10: review found that an unrecognized quantization was taken as 8 bits and mixed compressed-tensors widths as the narrowest, so a checkpoint without an index could be sized at half its real size and reported as fitting.
 - 2026-12-21: FS-004.3.11 added: a split GGUF was sized from its first part alone, so a model several times larger than memory could be reported as fitting.
 - 2026-12-22: FS-004.3.11 and FS-004.6.10 clarified after a review: without its first part a split GGUF has no answer (it was sized as a small dense model), and on the Hub the parts after a missing one still count.
+- 2026-12-22: FS-004.6.12 added after a review: a name that calls for 0 parts ended `fit` with a traceback.
