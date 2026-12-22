@@ -554,3 +554,35 @@ def test_a_malformed_block_list_is_refused(machine, value):
 def test_an_empty_block_list_blocks_nothing(machine, value):
     machine["config"] = {"ami": {"blocked_models": value}}
     assert _json(machine)[1]["moe-700b"]["status"] == "ok"
+
+
+# FS-005.6.31
+@pytest.mark.parametrize("speed", [5.0, None])
+def test_a_full_disks_speed_is_read_from_a_model_on_it(machine, monkeypatch, speed):
+    """`fit` profiles the model folder, whose own files are all in subfolders."""
+    machine["topo"] = topo(seq=None)
+    dirs = {n: machine["dir"] / n for n in ("dense-7b", "mid-30b", "moe-700b")}
+    for d in dirs.values():
+        d.mkdir()
+    for name in ("mid-30b", "moe-700b"):
+        with (dirs[name] / "m.gguf").open("wb") as f:
+            f.truncate(4096)
+    monkeypatch.setattr(profiler, "STORAGE_PROBE_BYTES", 4096)
+    monkeypatch.setattr(catalog, "candidates", lambda: [DENSE_7B, MID, MOE_700B])
+    _on_disk(monkeypatch, dirs)
+    want = topo(seq=speed).storage
+    read = []
+
+    def in_place(folder):
+        read.append(folder)
+        return want.seq_read_gbs, want.rand_read_iops, want.block_read_gbs
+
+    monkeypatch.setattr(profiler, "storage_read_in_place", in_place)
+    moe = _json(machine)[1]["moe-700b"]
+    assert moe["status"] == ("ok" if speed else "speed_unknown")
+    # One read per disk, of the first model with a file big enough to tell; a
+    # disk too slow for the limit is not tried again for every model on it.
+    assert read == [dirs["mid-30b"]]
+    read.clear()
+    _on_disk(monkeypatch, {})
+    assert _json(machine)[1]["moe-700b"]["status"] == "speed_unknown" and not read

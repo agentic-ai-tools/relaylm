@@ -17,7 +17,7 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
@@ -365,6 +365,18 @@ def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> S
         )
     except OSError:
         return NO_SPEEDS
+
+
+def read_in_place(topo: MemoryTopology, folder: Path) -> MemoryTopology | None:
+    """`topo` with its disk's speed read from a model file in `folder`; None
+    when no file there is big enough to tell."""
+    if _model_file(folder, STORAGE_PROBE_BYTES) is None:
+        return None
+    seq, iops, by_block = _safe(lambda: storage_read_in_place(folder), NO_SPEEDS)
+    storage = replace(
+        topo.storage, seq_read_gbs=seq, rand_read_iops=iops, block_read_gbs=by_block
+    )
+    return replace(topo, storage=storage)
 
 
 def storage_read(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:

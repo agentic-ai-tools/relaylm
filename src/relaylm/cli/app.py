@@ -1320,6 +1320,7 @@ def fit(
     topo = _ami_topology(model_dir)
     folder = _ami_folder(model_dir)
     by_device = {profiler.device(folder): topo}  # one probe per disk
+    read: set[int] = set()  # disks whose speed was read from a model's file
     engines = _engines(model_dir)
 
     # (arch, hardware plan, its estimate, backend's choice, reasons)
@@ -1366,7 +1367,7 @@ def fit(
     # or would be downloaded. Judged per model, never summed (FS-005.3.15).
     space: dict[str, tuple[bool, float]] = {}
     for arch in archs:
-        here, on_disk = _model_topology(arch.name, folder, by_device)
+        here, on_disk = _model_topology(arch.name, folder, by_device, read)
         space[arch.name] = (on_disk, here.storage.free_gb)
         # Hardware alone: modeled, since speeds belong to a backend (FS-005.3.19).
         best = plan_best(arch, here, MIN_CONTEXT_TOKENS)
@@ -1710,16 +1711,22 @@ def _model_disk(name: str, folder: Path) -> tuple[Path, bool]:
 
 
 def _model_topology(
-    name: str, folder: Path, by_device: dict[int, "MemoryTopology"]
+    name: str, folder: Path, by_device: dict[int, "MemoryTopology"], read: set[int]
 ) -> tuple["MemoryTopology", bool]:
     """The topology of the disk holding `name`'s files, and whether they are
-    there; one probe per disk."""
+    there; one probe per disk, and one read of a model's file, noted in `read`,
+    when that probe could not tell the speed (FS-005.3.33)."""
     from relaylm.ami import profiler
 
     disk, on_disk = _model_disk(name, folder)
     dev = profiler.device(disk)
     if dev not in by_device:
         by_device[dev] = profiler.profile_topology(disk)
+    topo = by_device[dev]
+    if on_disk and topo.storage.seq_read_gbs.value is None and dev not in read:
+        if found := profiler.read_in_place(topo, disk):
+            read.add(dev)
+            by_device[dev] = found
     return by_device[dev], on_disk
 
 
@@ -1769,7 +1776,7 @@ def _start_on_best_backend(
     attempts: list[str] = []
     for _ in range(_START_ATTEMPTS):
         # Read free RAM, VRAM and disk again: other programs may have changed them.
-        topo, _ = _model_topology(arch.name, _ami_folder(model_dir), {})
+        topo, _ = _model_topology(arch.name, _ami_folder(model_dir), {}, set())
         pick, reasons = backends.pick(arch, topo, context, engines, tried)
         if pick is None:
             if attempts:
