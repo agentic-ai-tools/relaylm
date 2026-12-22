@@ -273,6 +273,24 @@ def test_shards_split_across_drives(monkeypatch, tmp_path):
     assert local_artifact("org/m", [tmp_path]) is None
 
 
+# FS-006.6.48
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions"
+)
+def test_a_locked_drive_does_not_hide_the_next(monkeypatch, tmp_path):
+    folder = model_dir(tmp_path / "m", SHARDS[0], index=SHARDS)
+    locked, other = tmp_path / "locked", tmp_path / "drive2"
+    locked.mkdir()
+    other.mkdir()
+    safetensors(other / SHARDS[1])
+    monkeypatch.setenv("COLI_MODEL_DIRS", f"{locked};{other}")
+    locked.chmod(0)
+    try:
+        assert find_artifact(str(folder), []) == (folder, None)
+    finally:
+        locked.chmod(0o755)
+
+
 # FS-006.6.38, FS-006.6.39
 def test_pytorch_weights(tmp_path):
     folder = model_dir(tmp_path / "m")

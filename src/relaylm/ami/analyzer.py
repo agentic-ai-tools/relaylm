@@ -164,15 +164,16 @@ def _local_card(d: Path) -> dict[str, Any] | None:
 
 def _local_gguf(path: Path) -> tuple[dict[str, Any], int]:
     """The header and size of a GGUF file, over the parts of a split one here."""
+    first, *later = gguf_parts(path)
+    if not os.path.isfile(first):
+        raise AnalyzerError(f"{first} is missing: it holds the model's details")
     found = []
-    for part in filter(os.path.isfile, gguf_parts(path)):
+    for part in (first, *filter(os.path.isfile, later)):
         try:
             with part.open("rb") as f:
                 found.append((_read_gguf(f), part.stat().st_size))
         except (OSError, EOFError, ValueError, OverflowError) as exc:
             raise AnalyzerError(f"{part} cannot be read as a GGUF: {exc}") from exc
-    if not found:
-        raise AnalyzerError(f"{path} cannot be read as a GGUF")
     return _joined(found)
 
 
@@ -271,11 +272,10 @@ def _fetch_gguf(model: str) -> dict[str, Any] | None:
     for part in gguf_parts(Path(file)):
         ranges = (_LATER_PART_RANGE, *_GGUF_RANGES) if found else _GGUF_RANGES
         got = _fetch_part(f"{org}/{repo}", f"{folder}{slash}{part.name}", ranges)
-        if got is None:
-            break  # sized from the parts before it, and marked approximate
-        found.append(got)
-    if not found:
-        return None
+        if got:
+            found.append(got)
+        elif not found:
+            return None  # the first part holds the model's details
     header, size = _joined(found)
     return {"gguf": header, "size": size}
 

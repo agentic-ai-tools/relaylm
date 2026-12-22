@@ -309,7 +309,7 @@ class ColibriBackend:
         if problem:
             if problem.endswith(artifacts.NAME_A_FILE):
                 return None, problem
-            if os.path.exists(Path(name).expanduser()):
+            if os.path.exists(os.path.expanduser(name)):
                 return None, f"{problem}; restore its files or pass another copy"
             return None, (
                 f"{problem}; an unfinished download resumes with "

@@ -479,6 +479,10 @@ def test_local_split_gguf_counts_every_part(tmp_path):
     parts[2].unlink()
     a = analyze(str(parts[0]))
     assert a.approximate and a.total_params_b * 1e9 < SPLIT_TOTAL
+    # Only the first part says what the model is: without it there is no answer.
+    parts[0].unlink()
+    with pytest.raises(AnalyzerError, match="m-00001-of-00003.gguf"):
+        analyze(str(parts[1]))
 
 
 # FS-004.6.10
@@ -514,6 +518,10 @@ def test_hub_split_gguf_counts_every_part(hub, monkeypatch):
     missing.add(3)  # such as an n-gram table published apart
     b = analyze("org/other/m-00001-of-00003.gguf")
     assert b.approximate and b.weights_gb == pytest.approx(3.0)
+    missing.clear()
+    missing.add(2)  # the parts after a gap still count
+    c = analyze("org/gap/m-00001-of-00003.gguf")
+    assert c.approximate and c.weights_gb == pytest.approx(4.0)
 
 
 # FS-004.6.11

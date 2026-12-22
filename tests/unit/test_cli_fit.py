@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from relaylm.ami import analyzer, artifacts, backends, catalog, profiler
+from relaylm.ami import analyzer, artifacts, backends, catalog, profiler, telemetry
+from relaylm.ami.backends.colibri import ColibriBackend
 from relaylm.cli.app import app
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -157,6 +158,24 @@ def test_catalog_works_offline(monkeypatch):
             m.total_params_b, abs=0.2
         )
         assert 0 < m.active_params_b <= m.total_params_b
+
+
+# FS-006.6.49
+def test_a_name_with_an_unknown_home_is_just_a_name(machine, monkeypatch):
+    name = "~no-such-user/model"
+
+    def fake_analyze(name, **k):
+        if name.startswith("~"):
+            raise analyzer.AnalyzerError("was not found on Hugging Face")
+        return arch(name, total=7.0)
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+    result = _fit(machine, name, "org/good")
+    assert result.exit_code == 0, result.output
+    assert "was not found" in result.output and "org/good" in result.output
+    assert artifacts.find_artifact(name, []) == (None, None)
+    assert telemetry.model_id(name) == name
+    assert f"no copy of {name}" in ColibriBackend(config={})._model(name)[1]
 
 
 # FS-005.6.19

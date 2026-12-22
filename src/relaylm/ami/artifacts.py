@@ -47,7 +47,8 @@ def find_artifact(model: str, roots: Sequence[Path]) -> tuple[Path | None, str |
     GGUF entry `org/repo QUANT`.
     """
     why = None
-    local = Path(model).expanduser()
+    # Unlike Path.expanduser, leaves `~nobody/x` as it is instead of raising.
+    local = Path(os.path.expanduser(model))
     if os.path.exists(local):  # unlike Path.exists, never raises
         local = first_part(local)
         why = problem(local, _split_dirs())
@@ -203,7 +204,7 @@ def _folder_problem(folder: Path, elsewhere: Sequence[Path]) -> str | None:
 def _locate(path: Path, elsewhere: Sequence[Path]) -> Path:
     """`path`, or the file of that name on another drive when it is not there."""
     copies = (d / path.name for d in elsewhere)
-    return next((f for f in (path, *copies) if f.is_file()), path)
+    return next((f for f in (path, *copies) if os.path.isfile(f)), path)
 
 
 def _listed(index: Path) -> list[str]:

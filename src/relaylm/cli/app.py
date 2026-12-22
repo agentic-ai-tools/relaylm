@@ -1324,7 +1324,7 @@ def fit(
                 # Plan from the files that would be started: a local folder may be
                 # incomplete and a cached copy used, or a later split part named.
                 files = None
-                if os.path.exists(Path(name).expanduser()):
+                if os.path.exists(os.path.expanduser(name)):
                     roots = artifacts.search_roots(folder)
                     files = artifacts.local_artifact(name, roots)
                 elif name in listed:
