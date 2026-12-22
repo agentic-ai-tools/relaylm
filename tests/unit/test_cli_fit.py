@@ -586,3 +586,19 @@ def test_a_full_disks_speed_is_read_from_a_model_on_it(machine, monkeypatch, spe
     read.clear()
     _on_disk(monkeypatch, {})
     assert _json(machine)[1]["moe-700b"]["status"] == "speed_unknown" and not read
+
+
+# FS-007.6.25
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [("usage", "(measured)"), (None, "(measured, counted from stream events)")],
+)
+def test_fit_labels_a_speed_counted_from_events(machine, ran, source, label):
+    telemetry.record({"hardware": "", "model": "dense-7b", "backend": "vllm",
+                      "policy": "all-gpu", "context": MIN_CONTEXT_TOKENS,
+                      "decode_tps": 7.5, "outcome": "ok",
+                      "token_source": source})  # fmt: skip
+    assert f"7.5-7.5 tok/s {label}" in _fit(machine).output
+    row = _json(machine)[1]["dense-7b"]
+    assert row["basis"] == "measured"
+    assert ("stream_events" in row["assumed"]) is (source is None)

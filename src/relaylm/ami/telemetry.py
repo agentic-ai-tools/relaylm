@@ -183,9 +183,11 @@ class TelemetryHistory:
         want = {"backend": self.backend, "policy": plan.policy, **want}
         return _usable(self._events, want, version, fits, outcomes)
 
-    def lookup(
+    def _measured(
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
-    ) -> float | None:
+    ) -> list[dict[str, Any]]:
+        """The last 5 runs that measured this very plan."""
+
         def fits(e: dict[str, Any]) -> bool:
             if not _same_machine(e, topology.key):
                 return False
@@ -198,9 +200,19 @@ class TelemetryHistory:
 
         want = {"model": model_id(arch.name), "context": plan.context}
         # A run stopped as too slow measured this plan too (FS-007.3.26).
-        runs = self._runs(plan, want, fits, ("ok", "too_slow"))
-        speeds = [e["decode_tps"] for e in runs]
-        return float(statistics.median(speeds[-5:])) if speeds else None
+        return self._runs(plan, want, fits, ("ok", "too_slow"))[-5:]
+
+    def lookup(
+        self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
+    ) -> float | None:
+        speeds = [e["decode_tps"] for e in self._measured(arch, plan, topology)]
+        return float(statistics.median(speeds)) if speeds else None
+
+    def counted_events(
+        self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
+    ) -> bool:
+        runs = self._measured(arch, plan, topology)
+        return any(e.get("token_source") not in _EXACT for e in runs)
 
     def calibration(self, plan: Plan, topology: MemoryTopology) -> Calibration | None:
         """Corrections from this backend's last 5 usable runs of the policy on

@@ -133,6 +133,9 @@ class Ran:
     def lookup(self, arch, plan, topology):
         return 3.0
 
+    def counted_events(self, arch, plan, topology):
+        return False
+
     def calibration(self, plan, topology):
         return None
 
@@ -349,6 +352,9 @@ def test_history_replaces_the_model():
     class History:
         def lookup(self, arch, plan, topology):
             return 3.2
+
+        def counted_events(self, arch, plan, topology):
+            return False
 
         def calibration(self, plan, topology):
             raise AssertionError("a measured speed needs no calibration")

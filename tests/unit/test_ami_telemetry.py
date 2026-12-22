@@ -369,3 +369,20 @@ def test_a_line_without_a_readable_key_is_skipped(log_dir):
     telemetry.record(_event(6.0) | {"hardware": None})
     telemetry.record(_event(6.0) | {"hardware": 5})
     assert _history().lookup(MODEL, PLAN, MACHINE) is None
+
+
+# FS-007.6.25
+@pytest.mark.parametrize(
+    ("source", "tags"),
+    [("usage", ()), ("server_timings", ()), ("stream_events", ("stream_events",)),
+     (None, ("stream_events",))],
+)  # fmt: skip
+def test_a_speed_counted_from_events_says_so(log_dir, source, tags):
+    from relaylm.ami.estimator import estimate
+
+    telemetry.record(_event(6.0) | {"token_source": source})
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.basis == "measured" and est.assumed == tags
+    telemetry.record(_event(5.0) | {"token_source": "usage"})  # an exact run wins
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.assumed == () and est.decode_tps[0] in (5.0, 5.5)

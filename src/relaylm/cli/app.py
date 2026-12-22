@@ -308,9 +308,9 @@ def _size_note(arch: "ModelArchitecture") -> list[str]:
 
 
 def _rests_on(arch: "ModelArchitecture", est: "Estimate") -> list[str]:
-    """What a modeled range rests on, for the fit row (FS-005.3.21)."""
+    """What a speed rests on, for the fit row (FS-005.3.21, FS-007.3.27)."""
     if est.basis == "measured":
-        return []
+        return ["counted from stream events"] if "stream_events" in est.assumed else []
     return [_RESTS_ON[a] for a in est.assumed if a in _RESTS_ON] + _size_note(arch)
 
 
