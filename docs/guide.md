@@ -497,7 +497,8 @@ under `/mnt/c` in WSL2. Native Windows is not supported yet.
 placement `fit` printed for it (on a tie between backends, vLLM, then
 llama.cpp, then Colibrì) and prints its OpenAI URL. When no model is known to be
 useful but one can run at an unknown speed, it starts the largest of those and
-measures it, which may download the model first. When no backend can run any
+measures it, which may download the model first. One that failed to start last
+time gives way to the next; name it to try it again. When no backend can run any
 model, it says why for each backend and exits with an error. With the LiteLLM
 router, the model it starts becomes the router's `local` model, and the model
 `relaylm setup` serves stays reachable under its own name (see [Routing to the
@@ -634,9 +635,13 @@ whose speed was unknown is stopped only when it runs under
 on, and ranks the model by it. RelayLM reads free memory again before each
 start.
 
+If the machine was busy during that run, the low speed still counts, for 90
+days. `relaylm telemetry clear` deletes all measured speeds, so the next
+`fit --start` measures again.
+
 To stop `fit` from recommending a model that does not run well on your machine,
 whatever its speed, block it in `~/.config/relaylm/config.yml` by the name `fit`
-prints:
+prints, or by its path:
 
 ```yaml
 ami:

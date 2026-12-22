@@ -778,3 +778,23 @@ def test_a_plan_that_ran_too_slow_is_ranked_by_that_speed(machine, monkeypatch):
     _use(monkeypatch, slow)
     row = _row(machine)
     assert (row["decode_tps"], row["basis"]) == ([3.0, 3.0], "measured")
+
+
+# FS-006.6.58
+def test_a_model_that_failed_to_start_gives_way_to_the_next(machine, monkeypatch):
+    models = {m.name: m for m in (arch("small", total=7.0), arch("mid", total=30.0))}
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: models[n])
+    _topology(monkeypatch, topo(vram=0, ram=64, ram_bw=None))
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _speeds(monkeypatch, {"http://127.0.0.1:1/v1": 1000.0})
+
+    def start(*names, fail=False):
+        _use(monkeypatch, Stub("vllm", ["ram-resident"], fail=fail))
+        args = ["fit", *names, "--start", "--model-dir", str(machine)]
+        return runner.invoke(app, args).output
+
+    assert "Starting mid" in start("small", "mid", fail=True)
+    again = start("small", "mid")
+    assert "mid did not start last time" in again
+    assert "Starting small" in again and "Starting mid" not in again
+    assert "Starting mid" in start("mid")  # named alone, it is tried again

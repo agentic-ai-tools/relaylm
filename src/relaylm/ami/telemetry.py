@@ -160,6 +160,21 @@ def latest_speed(
     return float(runs[-1]["decode_tps"]) if runs else None
 
 
+def failed_last(model: str, hardware: str) -> bool:
+    """Whether the newest start of `model` on this machine never became ready."""
+    cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
+    outcomes = [
+        e.get("outcome")
+        for e in _events()
+        if e.get("model") == model_id(model)
+        and e.get("backend")
+        and _same_machine(e, hardware)
+        and (at := _when(e)) is not None
+        and at >= cutoff
+    ]
+    return outcomes[-1:] == ["failed_start"]
+
+
 class TelemetryHistory:
     """One backend's measured speeds for `estimate`; never pooled (FS-007.3.17)."""
 

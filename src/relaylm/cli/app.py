@@ -1270,6 +1270,20 @@ def restore(
 _BLOCKED = "blocked in config.yml (ami.blocked_models)"
 
 
+def _same_name(name: str) -> str:
+    """One form for every name of the same model files (FS-005.3.32)."""
+    from relaylm.models.registry import REGISTRY
+
+    path = os.path.expanduser(name)
+    if os.path.exists(path):
+        return os.path.normcase(os.path.realpath(path))
+    # llama.cpp serves a registry model's GGUF under its plain name too.
+    for spec in REGISTRY:
+        if spec.gguf and spec.name.casefold() == name.casefold():
+            name = f"{spec.name} {spec.gguf_quant}"
+    return name.casefold()
+
+
 @app.command()
 def fit(
     models: list[str] = typer.Argument(
@@ -1314,7 +1328,7 @@ def fit(
             "ami.blocked_models in config.yml must be a list of model names.", err=True
         )
         raise typer.Exit(code=1)
-    blocked = {b.casefold() for b in blocked}
+    blocked = {_same_name(b) for b in blocked}
     from relaylm.ami import profiler
 
     topo = _ami_topology(model_dir)
@@ -1340,7 +1354,7 @@ def fit(
         # `<model> <quant>` names exist only in the catalog, not on the Hub.
         listed = {a.name: a for a in catalog.candidates() if " " in a.name}
         for name in models:
-            if name.casefold() in blocked:
+            if _same_name(name) in blocked:
                 failures.append((name, "blocked", _BLOCKED))
                 continue
             try:
@@ -1359,7 +1373,7 @@ def fit(
     else:
         archs = []
         for arch in catalog.candidates():
-            if arch.name.casefold() in blocked:
+            if _same_name(arch.name) in blocked:
                 failures.append((arch.name, "blocked", _BLOCKED))
             else:
                 archs.append(arch)
@@ -1515,6 +1529,18 @@ def fit(
     )
     if start:
         chosen = winner or unknown
+        if unknown and not winner:
+            from relaylm.ami import telemetry
+
+            # One that cannot start stays of unknown speed: try the next.
+            untried = []
+            for r in run_rows:
+                here, _ = _model_topology(r[0].name, folder, by_device, read)
+                if not telemetry.failed_last(r[0].name, here.key):
+                    untried.append(r)
+            if (other := largest_speed_unknown(untried)) and other[0] != unknown[0]:
+                typer.echo(f"{unknown[0].name} did not start last time; skipping it.")
+                chosen = other
         if not chosen:
             stuck = [r for r in rows if r[1] and not r[3]]
             if fit_winner:

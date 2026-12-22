@@ -603,3 +603,21 @@ def test_fit_labels_a_speed_counted_from_events(machine, ran, source, label):
     row = _json(machine)[1]["dense-7b"]
     assert row["basis"] == "measured"
     assert ("stream_events" in row["assumed"]) is (source is None)
+
+
+# FS-005.6.30
+@pytest.mark.parametrize(
+    ("listed", "named"),
+    [
+        ("Qwen/Qwen3-8B Q4_K_M", "Qwen/Qwen3-8B"),
+        ("qwen/qwen3-8b", "Qwen/Qwen3-8B Q4_K_M"),
+        ("{dir}/foo", "{dir}/foo/"),
+        ("{dir}/foo", "{dir}/bar/../foo"),
+    ],
+)
+def test_another_name_for_a_blocked_model_is_blocked(machine, listed, named):
+    for d in ("foo", "bar"):
+        (machine["dir"] / d).mkdir()
+    listed, named = (n.format(dir=machine["dir"]) for n in (listed, named))
+    machine["config"] = {"ami": {"blocked_models": [listed]}}
+    assert _json(machine, named)[1][named]["status"] == "blocked"
