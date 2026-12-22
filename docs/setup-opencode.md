@@ -5,7 +5,7 @@ your local model. Complex ones go to a **free** model on
 [OpenRouter](https://openrouter.ai), so testing costs nothing.
 
 ```text
-OpenCode ──► RelayLM router (127.0.0.1:4000) ──► local vLLM model    (simple prompts)
+OpenCode ──► RelayLM router (127.0.0.1:4000) ──► local model         (simple prompts)
                                              └─► OpenRouter free     (complex prompts)
 ```
 

@@ -52,6 +52,10 @@ providers:
 | `install` | string | no | Team mode: `container` or `native` (systemd) |
 | `router.port` | int | no | Port agents connect to (router, or vLLM when `type: none`) |
 | `router.vllm_port` | int | no | vLLM port |
+| `router.context` | int | no | Written each time the router is built: the local model's context window, which autoconfig gives OpenCode's `local` model as its limit |
+| `router.auto_context` | int | no | Written each time the router is built: the smallest context window among the cloud models (or the local one without a cloud provider), OpenCode's limit for `relaylm-auto` |
+| `router.local_tok_s` | number | no | Written by setup and `fit --start` when they have a measured speed: the measured speed the router was last built with, which `providers add` and `stop` reuse. See [Local Tiers](#local-tiers) |
+| `router.local_tok_s_for` | string | no | Written with `router.local_tok_s`: the URL of the server that speed was measured on. A rebuild reuses the speed only while that server is the router's `local` model |
 | `providers` | object | no | Configured external providers |
 | `providers.{name}.enabled` | bool | yes | Whether provider is active |
 | `providers.{name}.base_url` | string | yes | Provider API base URL |
@@ -118,7 +122,8 @@ Under 2 tok/s every tier goes to the cloud. Setup then prints the speed
 first, for example `Local model: 6.0 tok/s (measured)`, and saves it as
 `router.local_tok_s` so `relaylm providers add` keeps the same split. A speed
 measured on the CPU never decides for a model setup runs on the GPU, and
-`relaylm bench` results are never used.
+`relaylm bench` results are never used. A model that `fit --start` started
+becomes the router's local model, and the speed it just measured decides.
 
 The other tiers go to the first cloud provider in `fallback.order`. Without
 a cloud provider every tier stays local. Setup prints the split, for
@@ -137,6 +142,19 @@ Then re-run `relaylm setup` to apply.
 The generated router config lives at `~/.config/relaylm/router/litellm.yml`.
 It holds no API keys; keys reach the router container as environment
 variables.
+
+## Other Files
+
+RelayLM writes these next to `config.yml`, in `~/.config/relaylm/`. None
+holds a key, prompt or reply.
+
+| File | Written by | Holds |
+|------|-----------|-------|
+| `endpoints.json` | `setup`, `fit --start`, `stop` | The model servers RelayLM started, which the router reaches. See [Routing to the started model](guide.md#routing-to-the-started-model) |
+| `telemetry.jsonl` | `fit --start`, `bench` | Measured speeds; `relaylm telemetry clear` deletes it. See [Measured speed](guide.md#measured-speed) |
+| `colibri.log` | `fit --start` | Colibrì's server output |
+| `colibri/` | `fit` | Colibrì folders that `coli import` made from GGUF files |
+| `backups/` | `setup`, `providers`, `autoconfig` | Copies of `config.yml` and agent config files from before RelayLM changed them |
 
 ## Example: Full Configuration with Multiple Providers
 
