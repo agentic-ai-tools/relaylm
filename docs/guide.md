@@ -457,8 +457,9 @@ could not measure the RAM, GPU or disk speed its estimate needs (a nearly full
 disk, for example) and has no earlier run to go by. It never counts as the
 largest useful model; `fit` names the largest such model on its own line when
 no useful model is as big. In `--json`, each row's `status` is `ok`,
-`speed_unknown`, `no_backend`, `does_not_fit` or `error`; rows without a speed
-also have `problem`, and `largest_speed_unknown` names that model.
+`speed_unknown`, `no_backend`, `does_not_fit`, `blocked` (see [Measured
+speed](#measured-speed)) or `error`; rows without a speed also have `problem`,
+and `largest_speed_unknown` names that model.
 
 Disk speed is measured on the disk each model's files are on (found as
 Colibrì finds them, see below), or on `ami.model_dir`'s disk for a model not
@@ -632,6 +633,19 @@ whose speed was unknown is stopped only when it runs under
 `ami.min_tokens_per_s`. Either way `fit` shows the measured speed from then
 on, and ranks the model by it. RelayLM reads free memory again before each
 start.
+
+To stop `fit` from recommending a model that does not run well on your machine,
+whatever its speed, block it in `~/.config/relaylm/config.yml` by the name `fit`
+prints:
+
+```yaml
+ami:
+  blocked_models:
+    - unsloth/Qwen3-30B-A3B-GGUF Q4_K_M
+```
+
+`fit` then lists it as blocked and never starts it, even when you name it.
+Remove the line to allow it again. `relaylm setup` does not read this list.
 
 Measure any running OpenAI-compatible server yourself:
 

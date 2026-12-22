@@ -512,3 +512,45 @@ def test_a_model_faster_than_modeled_is_the_largest_fit(machine, ran):
     data, _ = _json(machine)
     assert data["largest_useful"] == data["largest_fit"] == "moe-700b"
     assert "Largest model this hardware fits" not in _fit(machine).output
+
+
+# FS-005.6.30
+def test_a_blocked_model_is_never_recommended(machine, monkeypatch):
+    machine["config"] = {
+        "ami": {"min_tokens_per_s": 0.3, "blocked_models": ["MoE-700b"]}
+    }
+    data, rows = _json(machine)
+    assert data["largest_useful"] == data["largest_fit"] == "dense-7b"
+    assert rows["moe-700b"] == {
+        "model": "moe-700b",
+        "status": "blocked",
+        "problem": "blocked in config.yml (ami.blocked_models)",
+    }
+    out = _fit(machine).output
+    assert "blocked in config.yml (ami.blocked_models)" in out
+    assert "Largest useful model: dense-7b" in out
+
+    def analyze(name, **k):
+        raise AssertionError(f"{name} was looked up")
+
+    # Named, it stays blocked, without a look at the Hub, and never starts.
+    monkeypatch.setattr(analyzer, "analyze", analyze)
+    _, rows = _json(machine, "moe-700b")
+    assert rows["moe-700b"]["status"] == "blocked"
+    assert _fit(machine, "moe-700b", "--start").exit_code == 1
+
+
+# FS-005.6.30
+@pytest.mark.parametrize("value", ["moe-700b", [1], {"moe-700b": True}])
+def test_a_malformed_block_list_is_refused(machine, value):
+    machine["config"] = {"ami": {"blocked_models": value}}
+    result = _fit(machine)
+    assert result.exit_code == 1
+    assert "ami.blocked_models in config.yml must be a list" in result.output
+
+
+# FS-005.6.30
+@pytest.mark.parametrize("value", [None, []])
+def test_an_empty_block_list_blocks_nothing(machine, value):
+    machine["config"] = {"ami": {"blocked_models": value}}
+    assert _json(machine)[1]["moe-700b"]["status"] == "ok"

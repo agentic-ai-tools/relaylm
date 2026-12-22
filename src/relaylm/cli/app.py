@@ -1267,6 +1267,9 @@ def restore(
     typer.echo(f"Configuration restored from backup '{timestamp}'.")
 
 
+_BLOCKED = "blocked in config.yml (ami.blocked_models)"
+
+
 @app.command()
 def fit(
     models: list[str] = typer.Argument(
@@ -1305,6 +1308,13 @@ def fit(
     except (TypeError, ValueError):
         typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
         raise typer.Exit(code=1) from None
+    blocked = ami.get("blocked_models") or []
+    if not isinstance(blocked, list) or not all(isinstance(b, str) for b in blocked):
+        typer.echo(
+            "ami.blocked_models in config.yml must be a list of model names.", err=True
+        )
+        raise typer.Exit(code=1)
+    blocked = {b.casefold() for b in blocked}
     from relaylm.ami import profiler
 
     topo = _ami_topology(model_dir)
@@ -1322,12 +1332,16 @@ def fit(
             dict[str, str],
         ]
     ] = []
-    failures: list[tuple[str, str]] = []
+    # (name, status, why) of each model that is not planned
+    failures: list[tuple[str, str, str]] = []
     if models:
         archs = []
         # `<model> <quant>` names exist only in the catalog, not on the Hub.
         listed = {a.name: a for a in catalog.candidates() if " " in a.name}
         for name in models:
+            if name.casefold() in blocked:
+                failures.append((name, "blocked", _BLOCKED))
+                continue
             try:
                 # Plan from the files that would be started: a local folder may be
                 # incomplete and a cached copy used, or a later split part named.
@@ -1340,9 +1354,14 @@ def fit(
                     continue
                 archs.append(analyzer.analyze(name, files=files))
             except analyzer.AnalyzerError as exc:
-                failures.append((name, str(exc)))
+                failures.append((name, "error", str(exc)))
     else:
-        archs = catalog.candidates()
+        archs = []
+        for arch in catalog.candidates():
+            if arch.name.casefold() in blocked:
+                failures.append((arch.name, "blocked", _BLOCKED))
+            else:
+                archs.append(arch)
     # Per model: whether its files are on disk, and the free GB where they are
     # or would be downloaded. Judged per model, never summed (FS-005.3.15).
     space: dict[str, tuple[bool, float]] = {}
@@ -1403,7 +1422,8 @@ def fit(
                 }
             out.append(row)
         out += [
-            {"model": name, "status": "error", "problem": why} for name, why in failures
+            {"model": name, "status": status, "problem": why}
+            for name, status, why in failures
         ]
         doc = {
             "context": MIN_CONTEXT_TOKENS,
@@ -1416,7 +1436,7 @@ def fit(
         typer.echo(json.dumps(doc, indent=2))
         return
 
-    width = max([len(r[0].name) for r in rows] + [len(n) for n, _ in failures] + [5])
+    width = max([len(r[0].name) for r in rows] + [len(f[0]) for f in failures] + [5])
     for arch, plan, est, choice, reasons in rows:
         size = f"{arch.total_params_b:.1f}B"
         note = "".join(f" ({n})" for n in _size_note(arch))
@@ -1454,7 +1474,7 @@ def fit(
                 f"      not on disk: download needs {arch.weights_gb:.0f} GB, "
                 f"{free:.0f} GB free in {folder}"
             )
-    for name, why in failures:
+    for name, _, why in failures:
         typer.echo(f"  {name:<{width}}  {why}")
     typer.echo("")
     if winner and winner[1] and winner[2]:
