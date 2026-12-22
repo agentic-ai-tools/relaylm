@@ -75,6 +75,18 @@ def find_coli(config: Mapping[str, Any]) -> Path | None:
     return cloned if cloned.is_file() else None
 
 
+def _made_from(folder: Path, gguf: Path) -> bool:
+    """Whether `coli import` made `folder` from `gguf`: `m.gguf` and a split
+    `m-00001-of-00002.gguf` share a folder name."""
+    try:
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        # Not gguf.json: `--mode copy` names its own copy there.
+        source = Path(config["colibri_gguf"]["source"])
+    except (OSError, ValueError, LookupError, TypeError):
+        return False
+    return source.resolve() == gguf.resolve()
+
+
 def _model_type(model_dir: Path) -> str | None:
     try:
         config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
@@ -323,7 +335,12 @@ class ColibriBackend:
             )
         if found.is_file():
             imported = next(
-                (d for d in self._imports(found) if artifacts.problem(d) is None), None
+                (
+                    d
+                    for d in self._imports(found)
+                    if artifacts.problem(d) is None and _made_from(d, found)
+                ),
+                None,
             )
             if imported is None:
                 return found, None  # configure imports it
