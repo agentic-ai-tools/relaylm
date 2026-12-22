@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from unittest.mock import MagicMock, patch
 
@@ -521,6 +522,32 @@ def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
         }
     )
     assert cli._logged_speed("Qwen/Qwen3-8B-AWQ", "vllm", gpu=True) == 40.0
+
+
+# FS-006.6.42
+@pytest.mark.skipif(sys.platform == "win32", reason="Colibrì needs POSIX")
+def test_folder_without_weights_is_never_started(machine, monkeypatch):
+    log = machine / "coli.log"
+    coli = machine / "coli"
+    coli.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\necho "colibri 2.4.0"\n')
+    coli.chmod(0o755)
+    folder = machine / "glm-weightless"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"model_type": "glm"}))
+    model = arch(str(folder), total=7.0)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: model)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
+    backend = colibri.ColibriBackend(config={})
+    _use(monkeypatch, backend)
+    args = ["fit", str(folder), "--model-dir", str(machine)]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "no model weights" in result.output
+    row = json.loads(runner.invoke(app, [*args, "--json"]).output)["models"][0]
+    assert row["on_disk"] is False and row["backend"] is None
+    result = runner.invoke(app, [*args, "--start"])
+    assert result.exit_code == 1 and "Traceback" not in result.output
+    assert set(log.read_text().splitlines()) == {"--version"}
 
 
 class Profiled(Stub):

@@ -1,15 +1,23 @@
 """Where a model's files are on this machine, for engines that need them on
-disk (Colibrì). Reads folders only: no network, no subprocess (FS-006.3.11)."""
+disk (Colibrì), and whether they are all there. Reads folders and file headers
+only: no network, no subprocess (FS-006.3.11, FS-006.3.26)."""
 
 import json
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 from relaylm.models.registry import find
 
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+_NUMBERED = re.compile(r"(.+)-(\d+)-of-(\d+)\.(?:safetensors|bin)")
+# Weight files of a model folder, and the index that lists them.
+_LAYOUTS = (
+    ("*.safetensors", "model.safetensors.index.json"),
+    ("pytorch_model*.bin", "pytorch_model.bin.index.json"),
+)
+_MAX_HEADER = 512 << 20  # Colibrì's own limit for a safetensors header
 
 
 def search_roots(model_dir: Path | None = None) -> list[Path]:
@@ -25,34 +33,58 @@ def search_roots(model_dir: Path | None = None) -> list[Path]:
 
 
 def local_artifact(model: str, roots: Sequence[Path]) -> Path | None:
-    """The folder or GGUF file of `model` on disk, or None.
+    """The folder or GGUF file of `model` on disk when complete, or None."""
+    return find_artifact(model, roots)[0]
+
+
+def find_artifact(model: str, roots: Sequence[Path]) -> tuple[Path | None, str | None]:
+    """(the complete folder or GGUF file of `model`, None), or (None, why the
+    first match on disk is not usable; None when there is no match).
 
     `model` is a local path, `org/repo`, `org/repo/file.gguf`, or a catalog
     GGUF entry `org/repo QUANT`.
     """
+    why = None
     local = Path(model).expanduser()
     if local.exists():
-        return local
+        local = _first_part(local)
+        why = problem(local, _split_dirs())
+        if why is None:
+            return local, None
+    for found in _cached(model, roots):
+        bad = problem(found)
+        if bad is None:
+            return found, None
+        why = why or bad
+    return None, why
+
+
+def _split_dirs() -> list[Path]:
+    """The drives Colibrì reads the shards of one model from."""
+    named = re.split(r"[;,]", os.environ.get("COLI_MODEL_DIRS", ""))
+    return [Path(d.strip()) for d in named if d.strip()]
+
+
+def _cached(model: str, roots: Sequence[Path]) -> Iterator[Path]:
+    """What the caches hold under this name, complete or not, best first."""
     name, _, quant = model.partition(" ")
     if quant and (spec := find(name)) and spec.gguf:
         name = spec.gguf.rsplit("/", 1)[0]  # the catalog's "<model> <quant>"
     parts = name.split("/")
     if len(parts) < 2:
-        return None
+        return
     org, repo, file = parts[0], parts[1], "/".join(parts[2:])
     for root in roots:
         for snap in _snapshots(root / f"models--{org}--{repo}"):
             if file:
-                if (snap / file).is_file() and _parts_present(snap / file):
-                    return snap / file
+                if (snap / file).is_file():
+                    yield _first_part(snap / file)
             elif quant:
-                if gguf := _gguf(snap.rglob("*.gguf"), quant):
-                    return gguf
-            elif (snap / "config.json").is_file() and _weights_present(snap):
-                return snap
-        if quant and (gguf := _gguf(root.glob(f"{org}_{repo}_*.gguf"), quant)):
-            return gguf  # llama.cpp's own download cache
-    return None
+                yield from _ggufs(snap.rglob("*.gguf"), quant)
+            elif (snap / "config.json").is_file():
+                yield snap
+        if quant:  # llama.cpp's own download cache
+            yield from _ggufs(root.glob(f"{org}_{repo}_*.gguf"), quant)
 
 
 def _snapshots(repo_dir: Path) -> Iterator[Path]:
@@ -71,35 +103,135 @@ def _snapshots(repo_dir: Path) -> Iterator[Path]:
     yield from sorted(rest, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
-def _gguf(files: Iterator[Path], quant: str) -> Path | None:
-    """The single or first-part GGUF whose name carries `quant`, when complete."""
-    for f in sorted(files):
-        if quant.lower() not in f.name.lower():
-            continue
-        split = _SPLIT.search(f.name)
-        if (not split or split.group(1) == "00001") and _parts_present(f):
-            return f
+def _ggufs(files: Iterable[Path], quant: str) -> Iterable[Path]:
+    """The GGUFs whose name carries `quant`, a split one as its first part."""
+    named = (f for f in sorted(files) if quant.lower() in f.name.lower())
+    return dict.fromkeys(_first_part(f) for f in named)
+
+
+def _first_part(path: Path) -> Path:
+    return path.with_name(_SPLIT.sub(r"-00001-of-\2.gguf", path.name))
+
+
+def problem(path: Path, elsewhere: Sequence[Path] = ()) -> str | None:
+    """Why `path` is not a complete model folder or GGUF file, or None.
+
+    `elsewhere`: more folders that may hold its safetensors files."""
+    if path.is_dir():
+        return _folder_problem(path, elsewhere)
+    if path.suffix != ".gguf":
+        return f"{path} is not a model folder or a GGUF file"
+    return _gguf_problem(path, path)
+
+
+def _gguf_problem(gguf: Path, where: Path) -> str | None:
+    parts = [gguf]
+    if split := _SPLIT.search(gguf.name):
+        stem, total = gguf.name[: split.start()], int(split[2])
+        parts = [
+            gguf.with_name(f"{stem}-{i:05d}-of-{total:05d}.gguf")
+            for i in range(1, total + 1)
+        ]
+        # `coli import` links an n-gram table shipped apart as the last part.
+        if total > 1 and not parts[-1].is_file():
+            tables = ("*ngram*.gguf", "ngram/*ngram*.gguf")
+            if any(any(gguf.parent.glob(t)) for t in tables):
+                parts.pop()
+    return _files_problem(where, parts)
+
+
+def _folder_problem(folder: Path, elsewhere: Sequence[Path]) -> str | None:
+    link = folder / "gguf.json"  # `coli import` writes it last
+    if link.is_file():
+        try:
+            named = json.loads(link.read_text(encoding="utf-8"))["gguf"]
+            return _gguf_problem(folder / named, folder)
+        except (OSError, ValueError, LookupError, TypeError):
+            return f"{link} cannot be read"
+    for pattern, index in _LAYOUTS:
+        present: dict[str, Path] = {}
+        for d in (folder, *elsewhere):
+            for f in d.glob(pattern):
+                present.setdefault(f.name, f)
+        try:
+            listed = _listed(folder / index)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return f"{folder / index} cannot be read"
+        files = [present.get(name, folder / name) for name in listed]
+        # Colibrì's converter names its shards out-*; an index that lists none
+        # of the files beside them is the source checkpoint's.
+        converted = any(n.startswith("out-") for n in present)
+        if files and not (converted and not any(f.is_file() for f in files)):
+            return _files_problem(folder, files)
+        if present:
+            return _numbers_problem(folder, present) or _files_problem(
+                folder, list(present.values())
+            )
+    if any(folder.glob("*.gguf")) or any(folder.glob("*/*.gguf")):
+        return f"{folder} holds GGUF files, not a model folder; name the file to run"
+    return f"{folder} has no model weights (.safetensors files or a GGUF)"
+
+
+def _listed(index: Path) -> list[str]:
+    """The weight files an index names; none when there is no index."""
+    try:
+        weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
+    except FileNotFoundError:
+        return []
+    names = set((weight_map or {}).values())
+    if not all(isinstance(n, str) for n in names):
+        raise ValueError("a file name is not text")
+    return sorted(names)
+
+
+def _numbers_problem(folder: Path, names: Iterable[str]) -> str | None:
+    """Whether a `<stem>-<n>-of-<total>` sequence has gaps; some count from 0."""
+    found: dict[tuple[str, int], set[int]] = {}
+    for name in names:
+        if m := _NUMBERED.fullmatch(name):
+            found.setdefault((m[1], int(m[3])), set()).add(int(m[2]))
+    for (stem, total), numbers in found.items():
+        if len(numbers) < total:
+            return (
+                f"{folder} is incomplete: {total - len(numbers)} of {total} "
+                f"weight files missing ({stem}-*)"
+            )
     return None
 
 
-def _parts_present(gguf: Path) -> bool:
-    split = _SPLIT.search(gguf.name)
-    if not split:
-        return True
-    total, stem = int(split.group(2)), gguf.name[: split.start()]
-    return all(
-        (gguf.parent / f"{stem}-{i:05d}-of-{total:05d}.gguf").is_file()
-        for i in range(1, total + 1)
-    )
+def _files_problem(where: Path, files: Sequence[Path]) -> str | None:
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        return (
+            f"{where} is incomplete: {len(missing)} of {len(files)} "
+            f"weight files missing, first {missing[0].name}"
+        )
+    return next((why for f in files if (why := _file_problem(f))), None)
 
 
-def _weights_present(snap: Path) -> bool:
-    """False when the index lists a weight file the download has not finished."""
+def _file_problem(path: Path) -> str | None:
+    """Why a weight file is not whole, from its header and size alone.
+    shortcut: a GGUF cut after its first bytes passes; read its tensor table
+    when users hit that before the engine says so."""
     try:
-        index = json.loads((snap / "model.safetensors.index.json").read_text())
-        files = set((index.get("weight_map") or {}).values())
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError, AttributeError):
-        return False
-    return all((snap / f).is_file() for f in files)
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if path.suffix == ".gguf":
+                return None if f.read(4) == b"GGUF" else f"{path} is not a GGUF file"
+            needed = 1
+            if path.suffix == ".safetensors":
+                length = int.from_bytes(f.read(8), "little")
+                needed = 8 + length
+                if size >= needed and length <= _MAX_HEADER:
+                    header = json.loads(f.read(length))
+                    ends = (
+                        t["data_offsets"][1]
+                        for name, t in header.items()
+                        if name != "__metadata__"
+                    )
+                    needed += max(ends, default=0)
+                elif size >= needed:
+                    return f"{path} cannot be read"
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return f"{path} cannot be read"
+    return f"{path} is cut short" if size < needed else None

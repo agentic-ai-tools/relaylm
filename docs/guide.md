@@ -536,9 +536,16 @@ Colibrì runs model files already on your disk; RelayLM never downloads them.
   `HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub` or
   `~/.cache/huggingface/llama.cpp`. Download one with
   `hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*"`. A download
-  that has not finished is not used. If it fails with `Permission denied`,
+  that has not finished is not used, see below. If it fails with `Permission denied`,
   see [Permission Denied in the Hugging Face
   Cache](#permission-denied-in-the-hugging-face-cache).
+
+RelayLM uses a model only when all its weights are there: every file the
+index or the shard names call for, every part of a split GGUF, and no
+safetensors file shorter than its header says. A folder with only a
+`config.json` is not a model. When something is missing, `fit` names it. Run
+the same `hf download` command again to resume a download; for your own
+folder, restore the file or pass another copy.
 
 Prefer a GGUF. Colibrì's engine for Qwen3 and Qwen3.5 models (and Flint,
 Muse Spark and LFM3) doesn't read most of them as published on Hugging
