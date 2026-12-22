@@ -45,6 +45,12 @@ class History(Protocol):
         self, arch: ModelArchitecture, plan: "Plan", topology: MemoryTopology
     ) -> float | None: ...
 
+    def counted_events(
+        self, arch: ModelArchitecture, plan: "Plan", topology: MemoryTopology
+    ) -> bool:
+        """Whether `lookup`'s speed counted stream events, not tokens."""
+        ...
+
     def calibration(
         self, plan: "Plan", topology: MemoryTopology
     ) -> Calibration | None: ...
@@ -56,7 +62,7 @@ class Estimate:
     decode_tps: tuple[float, float]
     load_s: float | None
     basis: str  # "modeled", "calibrated" or "measured"
-    assumed: tuple[str, ...] = ()  # inputs that fell back to a default
+    assumed: tuple[str, ...] = ()  # what makes the figure less certain
     io_s: float = 0.0  # modeled disk seconds per token of `low`, uncalibrated
     # The range before calibration or measurement: what telemetry compares with.
     modeled_tps: tuple[float, float] | None = None
@@ -124,12 +130,14 @@ def estimate(
     measured = history.lookup(arch, plan, topology) if history is not None else None
     # A measured speed needs no calibration; the model is still kept for telemetry.
     modeled = _model(plan, arch, topology, None if measured else history)
-    if measured:
+    if history is not None and measured:
+        events = history.counted_events(arch, plan, topology)
         return Estimate(
             (measured, measured),
             load_s,
             "measured",
-            modeled.assumed if modeled else (),
+            (modeled.assumed if modeled else ())
+            + (("stream_events",) if events else ()),
             modeled.io_s if modeled else 0.0,
             modeled.modeled_tps if modeled else None,
         )

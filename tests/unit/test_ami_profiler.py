@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from relaylm.ami import profiler
 from relaylm.ami.profiler import Measure, MemoryTopology, profile_topology
 from relaylm.hardware.detector import HardwareProfile
 
+REAL_STORAGE_READ = profiler.storage_read
 UNKNOWN = Measure(None, "unknown")
 NONE = (UNKNOWN, UNKNOWN, {})
 BLOCKS = {
@@ -129,7 +131,7 @@ def test_storage_probe_gives_up_at_the_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(profiler.os, "posix_fadvise", lambda *a: None, raising=False)
     written = []
     monkeypatch.setattr(profiler.os, "fsync", written.append)
-    assert profiler.storage_read(tmp_path, size=1 << 30) == NONE
+    assert profiler.storage_read(tmp_path, size=1 << 30) == profiler.TOO_SLOW
     assert len(written) <= 2  # stopped long before the whole 1 GiB
     assert list(tmp_path.iterdir()) == []
 
@@ -362,6 +364,7 @@ def test_tight_disk_reads_the_model_file_instead(tmp_path, monkeypatch):
         return read[-1]
 
     monkeypatch.setattr(profiler.os, "read", spy)
+    monkeypatch.setattr(profiler, "_in_memory", lambda path, size: False)
     assert profiler.storage_read(tmp_path, size=1 << 20) == NONE
     seq, iops, _ = profiler.storage_read_in_place(tmp_path, size=1 << 20)
     assert seq.source == iops.source == "measured"
@@ -490,3 +493,82 @@ def test_slow_disk_with_cut_block_probes_is_measured_once(
     assert stubbed["storage"] == 1
     assert again == first
     assert again[(profiler.BLOCK_SIZES[-1], 8)] == UNKNOWN
+
+
+# FS-003.6.18
+def test_a_failed_gpu_query_keeps_the_hardware_key(stubbed, monkeypatch, tmp_path):
+    before = profile_topology(tmp_path)
+
+    def boom():
+        raise subprocess.TimeoutExpired("nvidia-smi", 10)
+
+    monkeypatch.setattr(profiler, "_gpu_links", boom)
+    after = profile_topology(tmp_path)
+    assert after == before  # the key, the GPU's name and its bandwidth
+    assert profiler.hardware_key(tmp_path) == before.key
+    assert stubbed == {"ram": 1, "storage": 1}  # the cached figures still match
+    # A query that works wins, also when it finds no GPU.
+    monkeypatch.setattr(profiler, "_gpu_links", lambda: [("Other GPU", 4, 16)])
+    assert "Other GPU" in profiler.hardware_key(tmp_path)
+    monkeypatch.setattr(profiler, "_gpu_links", lambda: [])
+    assert "GPU" not in profiler.hardware_key(tmp_path)
+
+
+# FS-003.6.18
+@pytest.mark.parametrize("text", ["[]", "not json", "[1]", "{}"])
+def test_damaged_gpu_names_are_ignored(stubbed, monkeypatch, tmp_path, text):
+    def boom():
+        raise OSError
+
+    monkeypatch.setattr(profiler, "_gpu_links", boom)
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / "cfg" / "gpu_links.json").write_text(text)
+    assert profile_topology(tmp_path).gpus[0].name == "unknown"
+
+
+# FS-003.6.19
+def test_a_disk_past_the_time_limit_is_slow_not_unknown(stubbed, monkeypatch, tmp_path):
+    def slow(*a, **k):
+        raise TimeoutError("storage probe took too long")
+
+    monkeypatch.setattr(profiler, "_no_page_cache_bypass", lambda size: False)
+    monkeypatch.setattr(profiler, "_timed_reads", slow)
+    speeds = REAL_STORAGE_READ(tmp_path, size=1 << 20)
+    assert speeds == profiler.TOO_SLOW and list(tmp_path.iterdir()) == []
+    assert 0 < speeds[0].value < 0.2 and speeds[0].source == "assumed"
+    monkeypatch.setattr(profiler, "storage_read", lambda d: profiler.TOO_SLOW)
+    assert profile_topology(tmp_path).storage.seq_read_gbs == speeds[0]
+    assert not (tmp_path / "cfg" / "hardware.json").exists()  # tried again
+
+
+# FS-003.6.20
+def test_a_model_file_held_in_memory_is_not_timed(monkeypatch, tmp_path):
+    (tmp_path / "m.gguf").write_bytes(b"x" * (1 << 20))
+    monkeypatch.setattr(profiler, "_no_page_cache_bypass", lambda size: False)
+    monkeypatch.setattr(profiler, "_in_memory", lambda path, size: True)
+    assert profiler.storage_read_in_place(tmp_path, size=1 << 20) == NONE
+
+
+# FS-003.6.20
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux only")
+def test_pages_another_program_maps_are_seen(tmp_path):
+    import mmap
+
+    path = tmp_path / "m.gguf"
+    with path.open("wb") as f:
+        f.write(b"x" * (1 << 20))
+        f.flush()
+        os.fsync(f.fileno())
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        assert sum(m[::4096]) and profiler._in_memory(path, 1 << 20)
+
+
+# FS-005.6.31
+def test_an_unreadable_model_folder_gives_no_speed(monkeypatch, tmp_path):
+    from .test_ami_planner import topo
+
+    def denied(*a):
+        raise PermissionError
+
+    monkeypatch.setattr(profiler, "_model_file", denied)
+    assert profiler.read_in_place(topo(seq=None), tmp_path) is None

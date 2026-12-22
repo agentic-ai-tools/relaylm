@@ -445,3 +445,62 @@ def test_colibri_version_when_coli_fails(monkeypatch, tmp_path):
     assert colibri.ColibriBackend(config={}).version("stream-experts") is None
     monkeypatch.setattr(colibri, "find_coli", lambda config: None)
     assert colibri.ColibriBackend(config={}).version("stream-experts") is None
+
+
+UNKNOWN = {"ram_bw": None, "gpu_bw": None}  # no bandwidth, so no estimate
+
+
+def _ran(backend, policy, tps, model="m"):
+    telemetry.record({"hardware": "", "model": model, "backend": backend,
+                      "policy": policy, "context": CTX, "decode_tps": tps,
+                      "outcome": "ok", "token_source": "usage"})  # fmt: skip
+
+
+def _pick(t, *engines):
+    pairs = [(StubBackend(n, p), telemetry.TelemetryHistory(n)) for n, p in engines]
+    return backends.pick(arch("m", total=7.0), t, CTX, pairs)
+
+
+@pytest.fixture
+def log(monkeypatch, tmp_path):
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
+
+
+# FS-006.6.53
+def test_an_unknown_speed_is_no_refusal(log):
+    t = topo(**UNKNOWN)
+    ram, every = ["ram-resident"], ["all-gpu", "ram-resident"]
+    (b, plan, est), why = _pick(t, ("vllm", ram), ("colibri", ram), ("llamacpp", []))
+    assert (b.name, plan.policy, est) == ("vllm", "ram-resident", None)
+    assert why == {"llamacpp": "no"}
+    (b, plan, _), _ = _pick(t, ("vllm", ram), ("llamacpp", every))
+    assert (b.name, plan.policy) == ("llamacpp", "all-gpu")
+    _ran("colibri", "ram-resident", 1.0)
+    (b, _, est), _ = _pick(t, ("vllm", every), ("colibri", ram))
+    assert b.name == "colibri" and est.basis == "measured"
+
+
+# FS-006.6.54
+@pytest.mark.parametrize("order", [1, -1])
+def test_the_fastest_measured_backend_wins(log, order):
+    _ran("vllm", "ram-resident", 4.0)
+    _ran("colibri", "ram-resident", 9.0)
+    ram = ["ram-resident"]
+    engines = [("vllm", ram), ("colibri", ram)][::order]
+    (b, _, est), _ = _pick(topo(**UNKNOWN), *engines)
+    assert b.name == "colibri" and est.decode_tps == (9.0, 9.0)
+    (_, _, est), _ = _pick(topo(**UNKNOWN), ("vllm", ram))
+    assert est.decode_tps == (4.0, 4.0)
+    # 3.5 GB a token at 60% of 35 GB/s is 6 tok/s.
+    slow_ram = topo(vram=0, ram_bw=35.0)
+    (_, _, est), _ = _pick(slow_ram, ("llamacpp", ram))
+    assert est.decode_tps[0] == pytest.approx(6.0)
+    (b, _, _), _ = _pick(slow_ram, ("llamacpp", ram), *engines)
+    assert b.name == "colibri"
+
+
+# FS-006.6.55
+def test_a_run_of_another_policy_does_not_make_a_plan_executable(log):
+    _ran("vllm", "all-gpu", 50.0)
+    choice, why = _pick(topo(vram=0), ("vllm", ["all-gpu"]))  # only RAM fits it
+    assert choice is None and why == {"vllm": "no"}

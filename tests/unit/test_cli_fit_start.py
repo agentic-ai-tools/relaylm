@@ -639,3 +639,162 @@ def test_untested_colibri_version_warns(machine, monkeypatch):
     result = _fit_start(machine)
     assert result.exit_code == 0, result.output
     assert "Warning: Colibrì 3.0.0 is newer than 2.4.0" in result.output
+
+
+NO_RAM_SPEED = topo(vram=0, ram=64, ram_bw=None)
+
+
+def _topology(monkeypatch, t):
+    monkeypatch.setattr(profiler, "profile_topology", lambda d, refresh=False: t)
+
+
+def _ran(backend, policy, tps):
+    telemetry.record({"hardware": "", "model": "org/Small-7B", "backend": backend,
+                      "policy": policy, "context": CTX, "decode_tps": tps,
+                      "outcome": "ok"})  # fmt: skip
+
+
+def _row(machine):
+    args = ["fit", "org/Small-7B", "--json", "--model-dir", str(machine)]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)["models"][0]
+
+
+# FS-006.6.56
+@pytest.mark.parametrize(
+    "t, policies, run, want",
+    [
+        (NO_RAM_SPEED, {"colibri": "ram-resident"}, 7.5, "colibri"),
+        (NO_RAM_SPEED, {"vllm": "ram-resident", "colibri": "ram-resident"}, None,
+         "vllm"),
+        (topo(), {"vllm": "all-gpu", "colibri": "ram-resident"}, 500.0, "colibri"),
+        (topo(), {"vllm": "gpu-layers"}, None, None),
+        (topo(), {}, None, None),
+    ],
+)  # fmt: skip
+def test_fit_and_start_decide_alike(machine, monkeypatch, t, policies, run, want):
+    _topology(monkeypatch, t)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    stubs = [Stub(n, [p]) for n, p in policies.items()]
+    _use(monkeypatch, *stubs)
+    _speeds(monkeypatch, {"http://127.0.0.1:1/v1": 1000.0})
+    if run:
+        _ran("colibri", "ram-resident", run)
+    row = _row(machine)
+    result = _fit_start(machine)
+    assert row["backend"] == want
+    if want:
+        assert result.exit_code == 0, result.output
+        starts = [ln for ln in result.output.splitlines() if ln.startswith("Starting")]
+        assert starts == [f"Starting org/Small-7B on {want} ({row['policy']})..."]
+    else:
+        assert result.exit_code == 1 and "Starting" not in result.output
+        assert "No backend can run org/Small-7B:" in result.output
+        assert "  colibri: no" in result.output
+
+
+# FS-006.3.34
+def test_no_backend_is_explained_without_a_speed(machine, monkeypatch):
+    _topology(monkeypatch, NO_RAM_SPEED)
+    _use(monkeypatch)
+    result = _fit_start(machine)
+    assert result.exit_code == 1
+    assert "No backend can run org/Small-7B:" in result.output
+
+
+# FS-006.6.57
+def test_a_known_useful_model_starts_before_an_unknown_one(machine, monkeypatch):
+    models = {m.name: m for m in (arch("small", total=7.0), arch("mid", total=30.0))}
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: models[n])
+    _topology(monkeypatch, topo(vram=8, ram=64, ram_bw=None))
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _use(monkeypatch, Stub("vllm", ["all-gpu"]), Stub("colibri", ["ram-resident"]))
+    _speeds(monkeypatch, {"http://127.0.0.1:1/v1": 1000.0})
+
+    def start(*names):
+        args = ["fit", *names, "--start", "--model-dir", str(machine)]
+        return runner.invoke(app, args).output
+
+    both = start("small", "mid")
+    assert "Starting small on vllm (all-gpu)..." in both and "Starting mid" not in both
+    alone = start("mid")
+    assert "The speed of mid is unknown; starting it to measure it." in alone
+    assert "Starting mid on colibri (ram-resident)..." in alone
+
+
+# FS-007.6.22
+def test_a_start_of_unknown_speed_is_a_measurement(machine, monkeypatch):
+    _topology(monkeypatch, NO_RAM_SPEED)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    routed = []
+    monkeypatch.setattr(cli, "_route_started", lambda b, tps: routed.append(tps))
+    stub = Stub("vllm", ["ram-resident"])
+    _use(monkeypatch, stub)
+    _speeds(monkeypatch, {stub.url: 5.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert stub.started and not stub.stopped and routed == [5.0]
+    assert _outcomes(machine) == ["ok"]
+    assert "predicted_tps" not in _last_line(machine)
+    assert "modeled_io_s" not in _last_line(machine)
+
+
+# FS-007.6.22
+def test_an_unknown_speed_under_the_minimum_is_stopped_and_kept(machine, monkeypatch):
+    _topology(monkeypatch, NO_RAM_SPEED)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    routed = []
+    monkeypatch.setattr(cli, "_route_started", lambda b, tps: routed.append(tps))
+    slow = Stub("vllm", ["ram-resident"], "http://slow/v1")
+    good = Stub("colibri", ["ram-resident"], "http://good/v1")
+    _use(monkeypatch, slow, good)
+    _speeds(monkeypatch, {"http://slow/v1": 1.5, "http://good/v1": 5.0})
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert "Under the minimum at 1.5 tok/s (minimum 2); stopping it." in result.output
+    assert slow.stopped and good.started and routed == [5.0]
+    assert _outcomes(machine) == ["ok", "ok"]
+    only = Stub("vllm", ["ram-resident"], "http://slow/v1")
+    _use(monkeypatch, only)
+    row = _row(machine)
+    assert row["decode_tps"] == [1.5, 1.5] and row["basis"] == "measured"
+    assert row["useful"] is False
+    assert _fit_start(machine).exit_code == 1 and not only.started
+
+
+# FS-007.6.24
+def test_a_plan_that_ran_too_slow_is_ranked_by_that_speed(machine, monkeypatch):
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    policies = ["all-gpu"]
+    slow = Stub("vllm", policies, "http://slow/v1")
+    good = Stub("llamacpp", policies, "http://good/v1")
+    _use(monkeypatch, slow, good)
+    _speeds(monkeypatch, {"http://slow/v1": 3.0, "http://good/v1": 1000.0})
+    assert _row(machine)["backend"] == "vllm"  # modeled alike: vLLM comes first
+    assert _fit_start(machine).exit_code == 0
+    assert _outcomes(machine) == ["too_slow", "ok"]
+    assert _row(machine)["backend"] == "llamacpp"
+    _use(monkeypatch, slow)
+    row = _row(machine)
+    assert (row["decode_tps"], row["basis"]) == ([3.0, 3.0], "measured")
+
+
+# FS-006.6.58
+def test_a_model_that_failed_to_start_gives_way_to_the_next(machine, monkeypatch):
+    models = {m.name: m for m in (arch("small", total=7.0), arch("mid", total=30.0))}
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: models[n])
+    _topology(monkeypatch, topo(vram=0, ram=64, ram_bw=None))
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    _speeds(monkeypatch, {"http://127.0.0.1:1/v1": 1000.0})
+
+    def start(*names, fail=False):
+        _use(monkeypatch, Stub("vllm", ["ram-resident"], fail=fail))
+        args = ["fit", *names, "--start", "--model-dir", str(machine)]
+        return runner.invoke(app, args).output
+
+    assert "Starting mid" in start("small", "mid", fail=True)
+    again = start("small", "mid")
+    assert "mid did not start last time" in again
+    assert "Starting small" in again and "Starting mid" not in again
+    assert "Starting mid" in start("mid")  # named alone, it is tried again

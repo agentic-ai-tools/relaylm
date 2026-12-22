@@ -30,7 +30,8 @@ def get_backend(name: str, model_dir: Path | None = None) -> InferenceBackend:
     raise ValueError(f"Unknown backend {name!r}; known: {', '.join(_NAMES)}")
 
 
-Choice = tuple[InferenceBackend, planner.Plan, estimator.Estimate]
+# No estimate: the backend can run the plan, at an unknown speed.
+Choice = tuple[InferenceBackend, planner.Plan, estimator.Estimate | None]
 
 
 def pick(
@@ -41,17 +42,20 @@ def pick(
     tried: Collection[tuple[str, str]] = (),
 ) -> tuple[Choice | None, dict[str, str]]:
     """The backend and plan with the best low speed that a backend can run,
-    and why each backend that runs none of the plans cannot (FS-006.3.16).
+    and why each backend that runs none of the plans cannot (FS-006.3.16). An
+    unknown speed is no refusal: it ranks below any known one (FS-006.3.33).
 
     `engines` pairs each backend with its own measured speeds; their order
     breaks ties.
     """
+    # shortcut: a plan known to be slow hides one of unknown speed; list both
+    # when users meet that case.
     plans = [p for p in planner.plan_policies(arch, topo, context).values() if p]
     choices: list[Choice] = []
     reasons: dict[str, str] = {}
     for backend, history in engines:
         limit = backend.capabilities().max_context
-        best: tuple[planner.Plan, estimator.Estimate] | None = None
+        best: tuple[planner.Plan, estimator.Estimate | None] | None = None
         why: set[str] = set()
         for plan in plans:
             if (backend.name, plan.policy) in tried:
@@ -60,14 +64,14 @@ def pick(
                 why.add(f"at most {limit} tokens of context")
             elif reason := backend.can_run(arch, plan):
                 why.add(reason)
-            elif (est := estimator.estimate(plan, arch, topo, history)) is None:
-                why.add("not enough data to estimate its speed")
-            elif best is None or est.decode_tps[0] > best[1].decode_tps[0]:
-                best = (plan, est)
+            else:
+                est = estimator.estimate(plan, arch, topo, history)
+                if best is None or planner.rank(plan, est) > planner.rank(*best):
+                    best = (plan, est)
         if best:
             choices.append((backend, *best))
         else:
             reasons[backend.name] = "; ".join(sorted(why)) or "no plan fits"
     # max() keeps the first of equal speeds, so the order of engines breaks ties.
-    choice = max(choices, key=lambda c: c[2].decode_tps[0]) if choices else None
+    choice = max(choices, key=lambda c: planner.rank(c[1], c[2])) if choices else None
     return choice, reasons

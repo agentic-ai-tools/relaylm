@@ -10,7 +10,7 @@ import json
 import os
 import statistics
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ from typing import Any
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.estimator import ESTIMATOR_VERSION, Calibration
 from relaylm.ami.planner import Plan
-from relaylm.ami.profiler import MemoryTopology
+from relaylm.ami.profiler import MemoryTopology, machine
 from relaylm.config.loader import CONFIG_DIR
 
 SCHEMA = 1
@@ -110,15 +110,16 @@ def _usable(
     want: Mapping[str, Any],
     version: str | None,
     fits: Callable[[dict[str, Any]], bool] = lambda e: True,
+    outcomes: Collection[str] = ("ok",),
 ) -> list[dict[str, Any]]:
-    """`ok` runs matching `want` and `fits`, at most MAX_AGE_DAYS old, of
-    `version` when it is known (runs that recorded none only when none of
-    `version` match), exact token counts first (FS-007.3.17)."""
+    """Runs with one of `outcomes` matching `want` and `fits`, at most
+    MAX_AGE_DAYS old, of `version` when it is known (runs that recorded none
+    only when none of `version` match), exact token counts first (FS-007.3.17)."""
     cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
     runs = [
         e
         for e in events
-        if e.get("outcome") == "ok"
+        if e.get("outcome") in outcomes
         and _number(e.get("decode_tps"))
         and all(e.get(k) == v for k, v in want.items())
         and (at := _when(e)) is not None
@@ -132,6 +133,13 @@ def _usable(
     return _exact_first(runs)
 
 
+def _same_machine(event: Mapping[str, Any], key: str) -> bool:
+    """Whatever the probe version: a new probe does not change what a run
+    measured (FS-007.3.25)."""
+    logged = event.get("hardware")
+    return isinstance(logged, str) and machine(logged) == machine(key)
+
+
 def latest_speed(
     models: Iterable[str],
     hardware: str,
@@ -143,9 +151,28 @@ def latest_speed(
     this hardware by `backend` with `policy`; bench events (no backend) never
     match."""
     names = {model_id(m) for m in models}
-    want = {"hardware": hardware, "backend": backend, "policy": policy}
-    runs = _usable(_events(), want, version, lambda e: e.get("model") in names)
+    want = {"backend": backend, "policy": policy}
+
+    def fits(e: dict[str, Any]) -> bool:
+        return e.get("model") in names and _same_machine(e, hardware)
+
+    runs = _usable(_events(), want, version, fits)
     return float(runs[-1]["decode_tps"]) if runs else None
+
+
+def failed_last(model: str, hardware: str) -> bool:
+    """Whether the newest start of `model` on this machine never became ready."""
+    cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
+    outcomes = [
+        e.get("outcome")
+        for e in _events()
+        if e.get("model") == model_id(model)
+        and e.get("backend")
+        and _same_machine(e, hardware)
+        and (at := _when(e)) is not None
+        and at >= cutoff
+    ]
+    return outcomes[-1:] == ["failed_start"]
 
 
 class TelemetryHistory:
@@ -163,17 +190,22 @@ class TelemetryHistory:
         plan: Plan,
         want: Mapping[str, Any],
         fits: Callable[[dict[str, Any]], bool] = lambda e: True,
+        outcomes: Collection[str] = ("ok",),
     ) -> list[dict[str, Any]]:
         if self._events is None:  # read once: fit looks up every catalog row
             self._events = _events()
         version = self.version(plan.policy) if self.version else None
         want = {"backend": self.backend, "policy": plan.policy, **want}
-        return _usable(self._events, want, version, fits)
+        return _usable(self._events, want, version, fits, outcomes)
 
-    def lookup(
+    def _measured(
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
-    ) -> float | None:
+    ) -> list[dict[str, Any]]:
+        """The last 5 runs that measured this very plan."""
+
         def fits(e: dict[str, Any]) -> bool:
+            if not _same_machine(e, topology.key):
+                return False
             quant, cache = e.get("quant"), e.get("cache_gb")
             if quant is not None and quant != arch.quant[0]:
                 return False
@@ -181,17 +213,26 @@ class TelemetryHistory:
                 return True
             return bool(abs(cache - plan.cache_gb) <= CACHE_TOLERANCE * plan.cache_gb)
 
-        want = {
-            "hardware": topology.key,
-            "model": model_id(arch.name),
-            "context": plan.context,
-        }
-        speeds = [e["decode_tps"] for e in self._runs(plan, want, fits)]
-        return float(statistics.median(speeds[-5:])) if speeds else None
+        want = {"model": model_id(arch.name), "context": plan.context}
+        # A run stopped as too slow measured this plan too (FS-007.3.26).
+        return self._runs(plan, want, fits, ("ok", "too_slow"))[-5:]
+
+    def lookup(
+        self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
+    ) -> float | None:
+        speeds = [e["decode_tps"] for e in self._measured(arch, plan, topology)]
+        return float(statistics.median(speeds)) if speeds else None
+
+    def counted_events(
+        self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
+    ) -> bool:
+        runs = self._measured(arch, plan, topology)
+        return any(e.get("token_source") not in _EXACT for e in runs)
 
     def calibration(self, plan: Plan, topology: MemoryTopology) -> Calibration | None:
         """Corrections from this backend's last 5 usable runs of the policy on
-        this hardware, any model (FS-007.3.18); None without one."""
+        this hardware, any model (FS-007.3.18); None without one. The whole key
+        must match: a prediction rests on the figures of its probe version."""
         want = {"hardware": topology.key, "estimator_version": ESTIMATOR_VERSION}
         runs = self._runs(plan, want)[-5:]
 

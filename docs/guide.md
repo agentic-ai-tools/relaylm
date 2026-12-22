@@ -452,6 +452,15 @@ model the hardware fits, so you know what installing a backend or downloading
 the model would get you. In `--json`, each row has `backend` (or `null`) and
 `backend_problems`, and `largest_fit` names that bigger model.
 
+A row that says `speed unknown (not enough data)` can run here, but RelayLM
+could not measure the RAM, GPU or disk speed its estimate needs (a nearly full
+disk, for example) and has no earlier run to go by. It never counts as the
+largest useful model; `fit` names the largest such model on its own line when
+no useful model is as big. In `--json`, each row's `status` is `ok`,
+`speed_unknown`, `no_backend`, `does_not_fit`, `blocked` (see [Measured
+speed](#measured-speed)) or `error`; rows without a speed also have `problem`,
+and `largest_speed_unknown` names that model.
+
 Disk speed is measured on the disk each model's files are on (found as
 Colibrì finds them, see below), or on `ami.model_dir`'s disk for a model not
 downloaded yet. A model already on disk needs no free space to stream from it.
@@ -486,7 +495,10 @@ under `/mnt/c` in WSL2. Native Windows is not supported yet.
 
 `relaylm fit --start` then starts the largest useful model on the backend and
 placement `fit` printed for it (on a tie between backends, vLLM, then
-llama.cpp, then Colibrì) and prints its OpenAI URL. When no backend can run any
+llama.cpp, then Colibrì) and prints its OpenAI URL. When no model is known to be
+useful but one can run at an unknown speed, it starts the largest of those and
+measures it, which may download the model first. One that failed to start last
+time gives way to the next; name it to try it again. When no backend can run any
 model, it says why for each backend and exits with an error. With the LiteLLM
 router, the model it starts becomes the router's `local` model, and the model
 `relaylm setup` serves stays reachable under its own name (see [Routing to the
@@ -617,8 +629,28 @@ on this machine can reach it, but other machines cannot.
 After `fit --start` starts a model, RelayLM measures it with three fixed
 prompts (none of your data) and keeps the median. If the model runs at under
 half the slowest predicted speed, or never becomes ready, RelayLM stops it and
-tries the next best backend and policy, up to three starts in all. It reads
-free memory again before each start.
+tries the next best backend and policy, up to three starts in all. A model
+whose speed was unknown is stopped only when it runs under
+`ami.min_tokens_per_s`. Either way `fit` shows the measured speed from then
+on, and ranks the model by it. RelayLM reads free memory again before each
+start.
+
+If the machine was busy during that run, the low speed still counts, for 90
+days. `relaylm telemetry clear` deletes all measured speeds, so the next
+`fit --start` measures again.
+
+To stop `fit` from recommending a model that does not run well on your machine,
+whatever its speed, block it in `~/.config/relaylm/config.yml` by the name `fit`
+prints, or by its path:
+
+```yaml
+ami:
+  blocked_models:
+    - unsloth/Qwen3-30B-A3B-GGUF Q4_K_M
+```
+
+`fit` then lists it as blocked and never starts it, even when you name it.
+Remove the line to allow it again. `relaylm setup` does not read this list.
 
 Measure any running OpenAI-compatible server yourself:
 
@@ -638,7 +670,8 @@ time to first token, tokens per second, the speed `fit` predicted, Colibrì's
 disk-wait and compute time per token, and whether the start worked. It never
 holds prompts, replies, keys or paths (a local model is logged by its folder
 name). `fit` uses these speeds in place of its
-estimate and marks them `(measured)`. A speed counts only for the backend that
+estimate and marks them `(measured)`, or `(measured, counted from stream
+events)` when the server gave no token count. A speed counts only for the backend that
 measured it, the same engine version (the local image, or `coli --version`),
 quantization and context, and for 90 days; older runs stay in the file but no
 longer predict anything. With the LiteLLM router, the model `fit --start`

@@ -4,18 +4,20 @@
 speed) on top of it, cached so they run rarely.
 """
 
+import contextlib
 import ctypes
 import json
 import os
 import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
@@ -38,6 +40,7 @@ _PROBE_VERSION = "v2"
 STORAGE_PROBE_BYTES = 1 << 30
 CACHE_FILE = "hardware.json"
 CACHE_MAX_AGE_S = 30 * 86400
+LINKS_FILE = "gpu_links.json"
 # Slower than this and the machine was busy, so the numbers are not kept.
 _MAX_CACHEABLE_PROBE_S = 20.0
 _STORAGE_PROBE_LIMIT_S = 10.0
@@ -90,6 +93,13 @@ class StorageInfo:
 Blocks = dict[tuple[int, int], Measure]
 Speeds = tuple[Measure, Measure, Blocks]  # sequential, 4 KiB IOPS, blocks
 NO_SPEEDS: Speeds = (UNKNOWN, UNKNOWN, {})
+# The probe hit its time limit: at best this fast, never "unknown", or a hard
+# disk would be offered for streaming (WSL2 cannot tell its kind).
+TOO_SLOW: Speeds = (
+    Measure(STORAGE_PROBE_BYTES / _STORAGE_PROBE_LIMIT_S / 1e9, "assumed"),
+    UNKNOWN,
+    {},
+)
 
 
 @dataclass(frozen=True)
@@ -350,6 +360,34 @@ def _no_page_cache_bypass(size: int) -> bool:
     return not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9
 
 
+class _IoVec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+_RWF_NOWAIT = 8  # Linux: read only what is in the page cache
+
+
+def _in_memory(path: Path, size: int) -> bool:
+    """Whether pages of the file stay in memory after a cache drop, as those
+    another program maps do: reading them says nothing about the disk."""
+    if sys.platform != "linux":
+        return False
+    # Not os.preadv: uv's Python builds have it without the flag.
+    preadv2 = getattr(ctypes.CDLL(None), "preadv2", None)
+    if preadv2 is None:
+        return False
+    preadv2.restype = ctypes.c_ssize_t
+    byte = ctypes.create_string_buffer(1)
+    vec = ctypes.byref(_IoVec(ctypes.addressof(byte), 1))
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _drop_cache(fd)
+        offsets = (ctypes.c_int64(i * size // 64) for i in range(64))
+        return any(preadv2(fd, vec, 1, at, _RWF_NOWAIT) > 0 for at in offsets)
+    finally:
+        os.close(fd)
+
+
 def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
     """Disk speeds (FS-003.3.15) from the model's own largest file, writing
     nothing: for a model on a disk too full for the probe file."""
@@ -357,11 +395,27 @@ def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> S
     if existing is None or _no_page_cache_bypass(size):
         return NO_SPEEDS
     try:
+        if _in_memory(existing, size):
+            return NO_SPEEDS
         return _timed_reads(
             existing, size, time.perf_counter() + _STORAGE_PROBE_LIMIT_S
         )
+    except TimeoutError:
+        return TOO_SLOW
     except OSError:
         return NO_SPEEDS
+
+
+def read_in_place(topo: MemoryTopology, folder: Path) -> MemoryTopology | None:
+    """`topo` with its disk's speed read from a model file in `folder`; None
+    when no file there can tell."""
+    seq, iops, by_block = _safe(lambda: storage_read_in_place(folder), NO_SPEEDS)
+    if seq.value is None:
+        return None
+    storage = replace(
+        topo.storage, seq_read_gbs=seq, rand_read_iops=iops, block_read_gbs=by_block
+    )
+    return replace(topo, storage=storage)
 
 
 def storage_read(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
@@ -386,6 +440,8 @@ def storage_read(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
                 os.fsync(f.fileno())
                 _check_deadline(deadline)
         return _timed_reads(path, size, deadline)
+    except TimeoutError:
+        return TOO_SLOW
     except OSError:
         return NO_SPEEDS
     finally:
@@ -403,6 +459,11 @@ def _cache_key(model_dir: Path, gpu_names: list[str]) -> str:
     dev = device(model_dir)
     # Bump the version when a probe changes, so old results are measured again.
     return "|".join([_PROBE_VERSION, _cpu_model(), *gpu_names, str(dev)])
+
+
+def machine(key: str) -> str:
+    """A hardware key without its probe version: what a measured speed depends on."""
+    return re.sub(r"^v\d+\|", "", key)
 
 
 def _cache_entries() -> dict[str, Any]:
@@ -450,8 +511,20 @@ def device(path: Path) -> int:
 
 
 def _links() -> list[tuple[str, int | None, int | None]]:
-    no_links: list[tuple[str, int | None, int | None]] = []
-    return _safe(_gpu_links, no_links)
+    """The GPUs' links, or the last ones read when nvidia-smi fails: the GPU
+    names are in the hardware key, so one failure would hide every logged run."""
+    path = CONFIG_DIR / LINKS_FILE
+    none: list[tuple[str, int | None, int | None]] = []
+    last = _safe(lambda: [(n, g, w) for n, g, w in json.loads(path.read_text())], none)
+    try:
+        links = _gpu_links()
+    except Exception:  # noqa: BLE001 - a probe must never stop setup
+        return last
+    if links and links != last:
+        with contextlib.suppress(OSError):
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(links))
+    return links
 
 
 def hardware_key(model_dir: Path) -> str:

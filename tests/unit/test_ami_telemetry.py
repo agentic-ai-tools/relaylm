@@ -298,21 +298,38 @@ def test_an_incompatible_run_still_calibrates(log_dir):
     assert est.basis == "calibrated"
 
 
-# FS-007.6.18
+# FS-007.6.24
 def test_missing_or_unusable_history_is_modeled(log_dir):
     from relaylm.ami.estimator import estimate
 
     assert estimate(PLAN, MODEL, MACHINE, _history()).basis == "modeled"
     (log_dir / "telemetry.jsonl").write_text("not json\n")
     telemetry.record(_run(outcome="failed_start"))
-    telemetry.record(_run(outcome="too_slow"))
     telemetry.record({"model": "org/M", "decode_tps": 50.0, "outcome": "ok",
                       "hardware": "hw"})  # a `relaylm bench` line  # fmt: skip
     assert _history().lookup(MODEL, PLAN, MACHINE) is None
     assert estimate(PLAN, MODEL, MACHINE, _history()).basis == "modeled"
 
 
-# FS-007.6.18
+# FS-007.6.24
+def test_a_too_slow_run_measures_its_own_plan_only(log_dir):
+    from relaylm.ami.estimator import estimate
+
+    slow = _run(tps=0.5, model="org/M", io_s_per_token=1.0, compute_s_per_token=0.2)
+    telemetry.record(slow | {"outcome": "too_slow"})
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.basis == "measured" and est.decode_tps == (0.5, 0.5)
+    assert _history().calibration(PLAN, MACHINE) is None
+    assert estimate(PLAN, arch("org/B"), MACHINE, _history()).basis == "modeled"
+    args = (["org/M"], "hw", "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args) is None  # routing keeps to ok runs
+    # One slow run, a busy machine say, is outvoted by the others.
+    telemetry.record(_event(6.0))
+    telemetry.record(_event(6.0))
+    assert _history().lookup(MODEL, PLAN, MACHINE) == 6.0
+
+
+# FS-007.6.24
 @pytest.mark.parametrize(("days", "used"), [(30, True), (91, False)])
 def test_old_runs_are_skipped(log_dir, days, used):
     telemetry.record(_run(tps=6.0))
@@ -330,3 +347,42 @@ def test_latest_speed_keeps_to_the_engine_version(log_dir):
     assert telemetry.latest_speed(*args, version="A") == 6.0
     assert telemetry.latest_speed(*args, version="B") is None
     assert telemetry.latest_speed(*args) == 6.0
+
+
+# FS-007.6.23
+def test_a_new_probe_version_keeps_measured_speeds(log_dir):
+    telemetry.record(_run(tps=6.0, model="org/M") | {"hardware": "v1|CPU|GPU|7"})
+    now = replace(topo(), key="v2|CPU|GPU|7")
+    assert _history().lookup(MODEL, PLAN, now) == 6.0
+    args = (["org/M"], now.key, "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args) == 6.0
+    # It was predicted from the old probe's figures: no correction for new ones.
+    assert _history().calibration(PLAN, now) is None
+    same = replace(now, key="v1|CPU|GPU|7")
+    assert _history().calibration(PLAN, same) is not None
+    for other in ("v2|CPU|GPU|8", "v2|CPU|7", "v2|v1|CPU|GPU|7"):
+        assert _history().lookup(MODEL, PLAN, replace(now, key=other)) is None
+
+
+# FS-007.6.23
+def test_a_line_without_a_readable_key_is_skipped(log_dir):
+    telemetry.record(_event(6.0) | {"hardware": None})
+    telemetry.record(_event(6.0) | {"hardware": 5})
+    assert _history().lookup(MODEL, PLAN, MACHINE) is None
+
+
+# FS-007.6.25
+@pytest.mark.parametrize(
+    ("source", "tags"),
+    [("usage", ()), ("server_timings", ()), ("stream_events", ("stream_events",)),
+     (None, ("stream_events",))],
+)  # fmt: skip
+def test_a_speed_counted_from_events_says_so(log_dir, source, tags):
+    from relaylm.ami.estimator import estimate
+
+    telemetry.record(_event(6.0) | {"token_source": source})
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.basis == "measured" and est.assumed == tags
+    telemetry.record(_event(5.0) | {"token_source": "usage"})  # an exact run wins
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.assumed == () and est.decode_tps[0] in (5.0, 5.5)

@@ -112,10 +112,7 @@ def _ram_resident(
 def _stream_experts(
     arch: ModelArchitecture, s: _Sizes, topo: MemoryTopology, ctx: int
 ) -> Plan | None:
-    storage = topo.storage
-    if not arch.is_moe or storage.kind in _NO_STREAM_KINDS:
-        return None
-    if storage.seq_read_gbs.value is None:
+    if not arch.is_moe or topo.storage.kind in _NO_STREAM_KINDS:
         return None
     if s.resident + s.kv <= s.gpu:
         hot = "gpu"
@@ -153,21 +150,28 @@ def plan_policies(
     return {name: _POLICY_FUNCS[name](arch, s, topo, context) for name in POLICIES}
 
 
+def rank(plan: Plan, est: Estimate | None) -> tuple[bool, float]:
+    """Orders plans: any known speed above an unknown one (FS-005.3.27), then
+    the low speed, or the policy order when it is unknown."""
+    if est is None:
+        return False, -POLICIES.index(plan.policy)
+    return True, est.decode_tps[0]
+
+
 def plan_best(
     arch: ModelArchitecture,
     topo: MemoryTopology,
     context: int,
     history: History | None = None,
-) -> tuple[Plan, Estimate] | None:
-    """The plan with the best low speed; a tie goes to the earlier policy."""
-    best: tuple[Plan, Estimate] | None = None
+) -> tuple[Plan, Estimate | None] | None:
+    """The plan with the best low speed; a tie goes to the earlier policy.
+    Without an estimate when its speed is unknown; None when no plan fits."""
+    best: tuple[Plan, Estimate | None] | None = None
     for plan in plan_policies(arch, topo, context).values():
         if plan is None:
             continue
         est = estimate(plan, arch, topo, history)
-        if est is not None and (
-            best is None or est.decode_tps[0] > best[1].decode_tps[0]
-        ):
+        if best is None or rank(plan, est) > rank(*best):
             best = (plan, est)
     return best
 
@@ -175,12 +179,14 @@ def plan_best(
 Row = tuple[ModelArchitecture, Plan | None, Estimate | None]
 
 
+def _enough_context(arch: ModelArchitecture, plan: Plan) -> bool:
+    # max_context 0 means the card did not say.
+    return min(plan.context, arch.max_context or plan.context) >= MIN_CONTEXT_TOKENS
+
+
 def is_useful(row: Row, min_tps: float) -> bool:
     arch, plan, est = row
-    if plan is None or est is None or plan.context < MIN_CONTEXT_TOKENS:
-        return False
-    # max_context 0 means the card did not say.
-    if arch.max_context and arch.max_context < MIN_CONTEXT_TOKENS:
+    if plan is None or est is None or not _enough_context(arch, plan):
         return False
     return est.decode_tps[0] >= min_tps
 
@@ -191,3 +197,9 @@ def largest_useful(rows: Sequence[Row], min_tps: float) -> Row | None:
     if not useful:
         return None
     return max(useful, key=lambda r: (r[0].total_params_b, r[2].decode_tps[0]))  # type: ignore[union-attr]
+
+
+def largest_speed_unknown(rows: Sequence[Row]) -> Row | None:
+    """The largest row that has a plan but no speed (FS-005.3.30)."""
+    unknown = [r for r in rows if r[1] and r[2] is None and _enough_context(r[0], r[1])]
+    return max(unknown, key=lambda r: r[0].total_params_b, default=None)
