@@ -48,6 +48,7 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
 - **FS-004.3.8** Fetched cards are cached under the config directory for 7 days. With `offline=True`, or when the network fails, a cached card is used; without one `analyze` raises an error that names the model.
 - **FS-004.3.9** `ModelArchitecture.moe_layers` is the number of layers holding routed experts: `num_hidden_layers` minus `first_k_dense_replace` from `config.json`, or `block_count` minus `leading_dense_block_count` from a GGUF header; 0 for a dense model. `expert_read_bytes(slices=3)` returns the bytes of one routed expert in one layer divided by `slices`: `expert_params_b × 1e9 × bits per weight / 8 / (num_experts × moe_layers × slices)`, the size of one read when an engine reads each expert's gate, up and down matrices apart; 0 for a dense model.
 - **FS-004.3.10** `ModelArchitecture.bits_source` says where `quant`'s bits per weight come from: `exact` (declared: a known `torch_dtype`, AWQ or GPTQ `bits`, FP8, bitsandbytes, MXFP4, or compressed-tensors groups that all declare the same `num_bits`), `derived` (bytes on disk over parameters: a GGUF file, a registry model, or an unknown format with a byte count) or `assumed` (a fallback). An unrecognized `quant_method`, compressed-tensors groups of different widths, and a missing or unrecognized dtype have no declared bits: with a byte count, bits are its size in bits over the parameters counted from the config, `derived`, when that gives 1 to 32 bits; otherwise 16 bits, `assumed`, and for mixed groups the widest declared width, `assumed`, so a model is never sized smaller than it may be. The byte count is the safetensors index `total_size`, or for a checkpoint without an index the size of its single `model.safetensors`: the local file, or the total in the Content-Range of a one-byte Hub request; a failed request (rate limit, server error, network) leaves no byte count and never fails the analysis. `HF_TOKEN` is sent to the Hub only, never with the redirect a download answers with. Total parameters are as in FS-004.3.4: `total_size` over the bytes per weight, else the config count. No unrecognized format is ever taken as 8 bits.
+- **FS-004.3.11** A split GGUF (`-0000n-of-0000N.gguf`) is sized from all its parts, whichever part is named: the metadata is the first part's, and the parameters, expert parameters and bytes are the sums over the parts, on disk or on the Hub. A part that is not there (such as an n-gram table published apart) is left out and the result is `approximate`. A saved card that counted only the first part is read again. A local GGUF that cannot be read raises an `AnalyzerError` naming the file.
 
 ## 4. Design
 
@@ -60,7 +61,7 @@ Reuse: `find` and `heuristic_spec` from `src/relaylm/models/registry.py`, `check
 
 ## 5. Security and reliability
 
-Only `config.json`, `generation_config.json`, `model.safetensors.index.json` and GGUF headers (the first few MiB, by range request) are fetched; a file over 5 MiB (other than GGUF) is refused. A Hub token is sent only to the Hub. Cache entries are JSON, read with a schema check, never executed. A malformed card yields the heuristic path, not a crash.
+Only `config.json`, `generation_config.json`, `model.safetensors.index.json` and GGUF headers (the first few MiB of each part, by range request) are fetched; a file over 5 MiB (other than GGUF) is refused. A Hub token is sent only to the Hub. Cache entries are JSON, read with a schema check, never executed. A malformed card yields the heuristic path, not a crash.
 
 ## 6. Acceptance criteria
 
@@ -73,6 +74,8 @@ Only `config.json`, `generation_config.json`, `model.safetensors.index.json` and
 - **FS-004.6.7** Verifies FS-004.3.8. A second `analyze` within 7 days uses the cache; with the network stubbed to fail and a cached card it succeeds; with neither it raises an error naming the model.
 - **FS-004.6.8** Verifies FS-004.3.9. For the MLA MoE fixture, `moe_layers` is its layer count minus its `first_k_dense_replace`, and `expert_read_bytes(1)` is three times `expert_read_bytes(3)` and equals one expert's parameters times its bits over 8; for the dense fixture both are 0.
 - **FS-004.6.9** Verifies FS-004.3.10. An unrecognized `quant_method` with an index `total_size` of a quarter of the counted parameters' 16-bit size derives 4 bits; the same config with no index and a stubbed Hub `model.safetensors` size derives them too, in one request, and a 429 for that request gives 16 bits `assumed` from the config, not the heuristic; a redirected request carries no token; with neither, it is 16 bits `assumed`. A missing dtype with no byte count is 16 bits `assumed`. compressed-tensors groups all at 4 bits are `exact`; groups of 4 and 8 bits derive from a byte count, or take 8 bits `assumed` without one. A GGUF file is `derived`.
+- **FS-004.6.10** Verifies FS-004.3.11. For a MoE in three parts, a local path to any part and the Hub name give the summed bytes, parameters and expert parameters, not `approximate`; with a part missing the result is `approximate`; a second Hub call uses the saved card, and a saved card with only the first part's counts is fetched again.
+- **FS-004.6.11** Verifies FS-004.3.11. An empty, a non-GGUF and a cut-short local `.gguf` raise an `AnalyzerError` naming the file.
 
 ## 7. Decomposition and dependencies
 
@@ -93,3 +96,4 @@ None.
 - 2026-12-19: implemented.
 - 2026-12-20: FS-004.3.9 added: the estimator needs the size of one expert read (FS-005.3.16).
 - 2026-12-20: FS-004.3.4 replaced by FS-004.3.10: review found that an unrecognized quantization was taken as 8 bits and mixed compressed-tensors widths as the narrowest, so a checkpoint without an index could be sized at half its real size and reported as fitting.
+- 2026-12-21: FS-004.3.11 added: a split GGUF was sized from its first part alone, so a model several times larger than memory could be reported as fitting.

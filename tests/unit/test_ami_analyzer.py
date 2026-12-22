@@ -386,7 +386,6 @@ def test_rate_limit_is_not_saved_as_no_card(hub):
     assert analyze("org/Busy-14B").approximate is False
 
 
-# FS-004.6.5
 # FS-006.6.45
 def test_a_later_hub_split_part_reads_the_first(monkeypatch):
     asked = []
@@ -398,6 +397,7 @@ def test_a_later_hub_split_part_reads_the_first(monkeypatch):
     assert a.name == "org/r/Q4/m-00002-of-00003.gguf"
 
 
+# FS-004.6.5
 def test_missing_local_gguf_is_a_clear_error(hub):
     with pytest.raises(AnalyzerError, match="models/typo.gguf"):
         analyze("models/typo.gguf")
@@ -439,6 +439,90 @@ def test_hub_gguf_retries_a_long_header_and_reads_the_size(hub, monkeypatch):
     assert a.weights_gb == pytest.approx(7.7)
     assert a.quant[0] == "Q8_0"
     assert a.total_params_b * 1e9 == 64 * 100 + 64 * 64
+
+
+def split_gguf() -> list[bytes]:
+    """A MoE in 3 parts, as llama.cpp splits it: only the first has the details."""
+    meta = {
+        "qwen3moe.block_count": 2,
+        "qwen3moe.embedding_length": 64,
+        "qwen3moe.expert_count": 4,
+        "qwen3moe.expert_used_count": 2,
+        "general.file_type": 15,
+    }
+    tensors = [
+        {"token_embd.weight": [64, 100]},
+        {"blk.0.ffn_up_exps.weight": [64, 16, 4]},
+        {"blk.1.ffn_up_exps.weight": [64, 16, 4], "output.weight": [64, 100]},
+    ]
+    return [
+        gguf_bytes("qwen3moe", {**(meta if i == 0 else {}), "split.count": 3}, t)
+        for i, t in enumerate(tensors)
+    ]
+
+
+SPLIT_TOTAL, SPLIT_EXPERTS = 2 * 6400 + 2 * 4096, 2 * 4096
+
+
+# FS-004.6.10
+def test_local_split_gguf_counts_every_part(tmp_path):
+    parts = [tmp_path / f"m-0000{i}-of-00003.gguf" for i in (1, 2, 3)]
+    for path, raw in zip(parts, split_gguf(), strict=True):
+        path.write_bytes(raw + b"x" * 1000)
+    size = sum(p.stat().st_size for p in parts)
+    for named in parts:
+        a = analyze(str(named))
+        assert a.weights_gb == pytest.approx(size / 1e9)
+        assert a.total_params_b * 1e9 == pytest.approx(SPLIT_TOTAL)
+        assert a.expert_params_b * 1e9 == pytest.approx(SPLIT_EXPERTS)
+        assert (a.is_moe, a.num_layers, a.approximate) == (True, 2, False)
+    parts[2].unlink()
+    a = analyze(str(parts[0]))
+    assert a.approximate and a.total_params_b * 1e9 < SPLIT_TOTAL
+
+
+# FS-004.6.10
+def test_hub_split_gguf_counts_every_part(hub, monkeypatch):
+    raws = split_gguf()
+    asked, missing = [], set()
+
+    def ranged(req, timeout=None):
+        i = int(req.full_url.split("-0000")[1][0])
+        asked.append(i)
+        if i in missing:
+            raise urllib.error.HTTPError(req.full_url, 404, "err", {}, io.BytesIO())
+        resp = io.BytesIO(raws[i - 1])
+        resp.headers = {"Content-Range": f"bytes 0-9/{i}000000000"}
+        return resp
+
+    monkeypatch.setattr(analyzer.urllib.request, "urlopen", ranged)
+    name = "org/r/Q4/m-00001-of-00003.gguf"
+    a = analyze(name)
+    assert asked == [1, 2, 3]
+    assert a.weights_gb == pytest.approx(6.0) and not a.approximate
+    assert a.total_params_b * 1e9 == pytest.approx(SPLIT_TOTAL)
+    assert analyze(name).weights_gb == a.weights_gb and len(asked) == 3  # cached
+
+    # A card saved by an older RelayLM holds the first part alone: read again.
+    path = analyzer._cache_path(name)
+    saved = json.loads(path.read_text())
+    del saved["card"]["gguf"]["parts"]
+    saved["card"]["size"] = 1
+    path.write_text(json.dumps(saved))
+    assert analyze(name).weights_gb == a.weights_gb and len(asked) == 6
+
+    missing.add(3)  # such as an n-gram table published apart
+    b = analyze("org/other/m-00001-of-00003.gguf")
+    assert b.approximate and b.weights_gb == pytest.approx(3.0)
+
+
+# FS-004.6.11
+@pytest.mark.parametrize("raw", [b"", b"<html>", b"GGUF\x03\x00"])
+def test_damaged_local_gguf_is_a_clear_error(tmp_path, raw):
+    path = tmp_path / "m.gguf"
+    path.write_bytes(raw)
+    with pytest.raises(AnalyzerError, match="m.gguf"):
+        analyze(str(path))
 
 
 # FS-004.6.3

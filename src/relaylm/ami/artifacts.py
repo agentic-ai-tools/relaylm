@@ -145,23 +145,29 @@ def problem(path: Path, elsewhere: Sequence[Path] = ()) -> str | None:
         return f"{path} cannot be read"
 
 
+def gguf_parts(gguf: Path) -> list[Path]:
+    """Every part a split GGUF's name calls for, in order; else the file alone."""
+    split = _SPLIT.search(gguf.name)
+    if not split:
+        return [gguf]
+    stem, total = gguf.name[: split.start()], int(split[2])
+    return [
+        gguf.with_name(f"{stem}-{i:05d}-of-{total:05d}.gguf")
+        for i in range(1, total + 1)
+    ]
+
+
 def _gguf_problem(gguf: Path, where: Path) -> str | None:
-    parts = [gguf]
-    if split := _SPLIT.search(gguf.name):
-        stem, total = gguf.name[: split.start()], int(split[2])
-        parts = [
-            gguf.with_name(f"{stem}-{i:05d}-of-{total:05d}.gguf")
-            for i in range(1, total + 1)
-        ]
-        # `coli import` links an n-gram table shipped apart as the last part.
-        if total > 1 and not parts[-1].is_file():
-            tables = {
-                t
-                for pattern in ("*ngram*.gguf", "ngram/*ngram*.gguf")
-                for t in gguf.parent.glob(pattern)
-            }
-            if any(_file_problem(t) is None for t in tables.difference(parts)):
-                parts.pop()
+    parts = gguf_parts(gguf)
+    # `coli import` links an n-gram table shipped apart as the last part.
+    if len(parts) > 1 and not parts[-1].is_file():
+        tables = {
+            t
+            for pattern in ("*ngram*.gguf", "ngram/*ngram*.gguf")
+            for t in gguf.parent.glob(pattern)
+        }
+        if any(_file_problem(t) is None for t in tables.difference(parts)):
+            parts.pop()
     return _files_problem(where, parts)
 
 
