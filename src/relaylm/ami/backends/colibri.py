@@ -129,12 +129,14 @@ def _dotted(version: tuple[int, int, int]) -> str:
 
 def _download_hint(name: str) -> str:
     """The `hf download` command for a Hub name, or a plain hint for a path."""
-    repo, _, quant = name.partition(" ")
+    repo, quant = artifacts.hub_name(name)
     parts = repo.split("/")
     if len(parts) < 2 or name.startswith(("/", ".", "~")):
         return "Colibrì's `coli setup`"
     repo_id, file = "/".join(parts[:2]), "/".join(parts[2:])
     if file:
+        if all_parts := artifacts.every_part(file):
+            return f'hf download {repo_id} --include "{all_parts}"'
         return f"hf download {repo_id} {file}"
     if quant:
         return f'hf download {repo_id} --include "*{quant}*"'
@@ -303,7 +305,16 @@ class ColibriBackend:
 
     def _model(self, name: str) -> tuple[Path | None, str | None]:
         """(the folder, or a GGUF still to import, to run; why not)."""
-        found = artifacts.local_artifact(name, self.roots)
+        found, problem = artifacts.find_artifact(name, self.roots)
+        if problem:
+            if problem.endswith(artifacts.NAME_A_FILE):
+                return None, problem
+            if os.path.exists(Path(name).expanduser()):
+                return None, f"{problem}; restore its files or pass another copy"
+            return None, (
+                f"{problem}; an unfinished download resumes with "
+                f"`{_download_hint(name)}`"
+            )
         if found is None:
             return None, (
                 f"no copy of {name} on this machine (looked in "
@@ -311,12 +322,18 @@ class ColibriBackend:
                 f"`{_download_hint(name)}`, or pass its folder or GGUF file"
             )
         if found.is_file():
-            if found.suffix != ".gguf":
-                return None, f"Colibrì runs a model folder or a GGUF file, not {found}"
-            imported = next((d for d in self._imports(found) if d.is_dir()), None)
+            imported = next(
+                (d for d in self._imports(found) if artifacts.problem(d) is None), None
+            )
             if imported is None:
                 return found, None  # configure imports it
             found = imported
+        if any(found.glob("pytorch_model*.bin")) and not (
+            any(found.glob("*.safetensors")) or (found / "gguf.json").is_file()
+        ):
+            return None, (
+                f"{found} has PyTorch .bin weights, which Colibrì does not read"
+            )
         model_type = _model_type(found)
         if model_type is None:
             return None, f"{found} has no config.json with a model_type"

@@ -12,6 +12,7 @@ import pytest
 from relaylm.ami.backends import base, colibri
 from relaylm.ami.planner import Plan
 
+from .test_ami_artifacts import safetensors
 from .test_ami_planner import arch
 
 # Colibrì runs as a host process on Linux and WSL2; native Windows is deferred.
@@ -73,6 +74,7 @@ def _model_dir(tmp_path, model_type="qwen3_moe", meta=True, **config):
     d = tmp_path / "my models" / "qwen3"
     d.mkdir(parents=True)
     (d / "config.json").write_text(json.dumps({"model_type": model_type, **config}))
+    safetensors(d / "model.safetensors")
     if meta:
         (d / "qwen36_meta.json").write_text("{}")
     return d
@@ -157,6 +159,7 @@ def test_hub_id_runs_from_its_cached_snapshot(monkeypatch, tmp_path):
     snap.mkdir(parents=True)
     config = {"model_type": "qwen3_5_moe", "layer_types": NATIVE}
     (snap / "config.json").write_text(json.dumps(config))
+    safetensors(snap / "model.safetensors")
     model = arch("Qwen/Qwen3.6-35B-A3B")
     assert b.can_run(model, STREAM) is None
     assert _model_arg(b.configure(model, STREAM)) == str(snap)
@@ -203,11 +206,11 @@ if os.environ.get("IMPORT_FAIL"):
     print("unknown GGUF architecture: foo", file=sys.stderr)
     sys.exit(1)
 out = args[args.index("--out") + 1]
-os.makedirs(out)
+os.makedirs(out, exist_ok=True)  # as tools/gguf_import.py does
 with open(os.path.join(out, "config.json"), "w") as f:
     json.dump({"model_type": "qwen3_moe"}, f)
 with open(os.path.join(out, "gguf.json"), "w") as f:
-    json.dump({"model": sys.argv[2]}, f)
+    json.dump({"gguf": sys.argv[2]}, f)
 """
 
 
@@ -217,7 +220,7 @@ def test_gguf_is_imported_once(monkeypatch, tmp_path):
     monkeypatch.setenv("IMPORT_LOG", str(tmp_path / "imports.log"))
     b = _backend(monkeypatch, tmp_path, coli)
     gguf = tmp_path / "m-Q4_K_M.gguf"
-    gguf.write_text("")
+    gguf.write_text("GGUF")
     model = arch(str(gguf))
     assert b.can_run(model, STREAM) is None
     folder = _model_arg(b.configure(model, STREAM))
@@ -235,11 +238,71 @@ def test_failed_import_leaves_nothing(monkeypatch, tmp_path):
     monkeypatch.setenv("IMPORT_FAIL", "1")
     b = _backend(monkeypatch, tmp_path, coli)
     gguf = tmp_path / "m.gguf"
-    gguf.write_text("")
+    gguf.write_text("GGUF")
     with pytest.raises(RuntimeError, match="unknown GGUF architecture"):
         b.configure(arch(str(gguf)), STREAM)
     assert list((tmp_path / "config" / "colibri").iterdir()) == []
     assert not (tmp_path / "config" / "colibri.pid").exists()
+
+
+# FS-006.6.40
+def test_interrupted_import_is_imported_again(monkeypatch, tmp_path):
+    monkeypatch.setenv("IMPORT_LOG", str(tmp_path / "imports.log"))
+    b = _backend(monkeypatch, tmp_path)
+    gguf = tmp_path / "m.gguf"
+    gguf.write_text("GGUF")
+    model = arch(str(gguf))
+    folder = colibri.Path(_model_arg(b.configure(model, STREAM)))
+    (folder / "gguf.json").unlink()  # written last: the import did not finish
+    assert _model_arg(b.configure(model, STREAM)) == str(folder)
+    assert len((tmp_path / "imports.log").read_text().splitlines()) == 2
+    gguf.unlink()
+    why = b.can_run(arch(str(folder)), STREAM)
+    assert "m.gguf" in why and "missing" in why
+
+
+# FS-006.6.40, FS-006.6.37
+def test_incomplete_model_says_what_to_do(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+    folder = _model_dir(tmp_path, "glm")
+    (folder / "model.safetensors").unlink()
+    why = b.can_run(arch(str(folder)), STREAM)
+    assert "no model weights" in why and "pass another copy" in why
+    assert "hf download" not in why
+    (folder / "pytorch_model.bin").write_text("x")
+    assert "PyTorch .bin weights" in b.can_run(arch(str(folder)), STREAM)
+    snap = tmp_path / "hub" / "models--org--m" / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps({"model_type": "glm"}))
+    why = b.can_run(arch("org/m"), STREAM)
+    assert "no model weights" in why and "`hf download org/m`" in why
+
+
+# FS-006.6.47
+def test_recovery_advice_fetches_what_is_missing(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+
+    def snapshot(repo, *files):
+        snap = tmp_path / "hub" / f"models--{repo.replace('/', '--')}/snapshots/abc"
+        for name in files:
+            (snap / name).parent.mkdir(parents=True, exist_ok=True)
+            (snap / name).write_text("GGUF")
+
+    snapshot("org/m-GGUF", "Q4/m-Q4_K_M-00001-of-00003.gguf", "config.json")
+    why = b.can_run(arch("org/m-GGUF/Q4/m-Q4_K_M-00001-of-00003.gguf"), STREAM)
+    assert '`hf download org/m-GGUF --include "Q4/m-Q4_K_M-*-of-00003.gguf"`' in why
+    # The catalog names a registry GGUF by its base model; the file is elsewhere.
+    snapshot("Qwen/Qwen3-8B-GGUF", "Qwen3-8B-Q4_K_M-00001-of-00002.gguf")
+    why = b.can_run(arch("Qwen/Qwen3-8B Q4_K_M"), STREAM)
+    assert '`hf download Qwen/Qwen3-8B-GGUF --include "*Q4_K_M*"`' in why
+    # Nothing is missing: name the file, never download the whole repo.
+    why = b.can_run(arch("org/m-GGUF"), STREAM)
+    assert "GGUF file" in why and "hf download" not in why
+    local = tmp_path / "ggufs"
+    local.mkdir()
+    (local / "m.gguf").write_text("GGUF")
+    why = b.can_run(arch(str(local)), STREAM)
+    assert "GGUF file" in why and "restore" not in why
 
 
 # FS-006.6.4

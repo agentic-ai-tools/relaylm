@@ -8,6 +8,8 @@ from relaylm.ami import analyzer, artifacts, backends, catalog, profiler
 from relaylm.cli.app import app
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
+from .test_ami_analyzer import gguf_bytes, gguf_header
+from .test_ami_artifacts import model_dir
 from .test_ami_backends import StubBackend
 from .test_ami_planner import DENSE_7B, MOE_700B, arch, topo
 
@@ -84,7 +86,7 @@ def test_fit_json(machine):
 
 # FS-005.6.8
 def test_fit_named_models_and_failures(machine, monkeypatch):
-    def fake_analyze(name, offline=False):
+    def fake_analyze(name, **k):
         if name == "org/Gone":
             raise analyzer.AnalyzerError("'org/Gone' was not found on Hugging Face")
         return arch(name, total=7.0)
@@ -266,3 +268,34 @@ def test_fit_names_what_a_range_rests_on(machine, monkeypatch):
     out = _fit(machine).output
     row = next(ln for ln in out.splitlines() if "dense-7b" in ln)
     assert "(modeled, GPU spec sheet, size estimated)" in row
+
+
+def _sized(result):
+    assert result.exit_code == 0, result.output
+    row = json.loads(result.output)["models"][0]
+    return row["model"], row["total_params_b"], row["on_disk"]
+
+
+# FS-006.6.45: the plan is made from the files that would be started
+def test_a_later_split_part_is_sized_from_the_first(machine):
+    first = machine["dir"] / "m-00001-of-00002.gguf"
+    later = machine["dir"] / "m-00002-of-00002.gguf"
+    first.write_bytes(gguf_header())
+    later.write_bytes(gguf_bytes("", {}, {"x": [8]}))
+    want = analyzer.analyze(str(first)).total_params_b
+    assert _sized(_fit(machine, str(later), "--json")) == (str(later), want, True)
+
+
+# FS-006.6.45
+def test_a_shadowed_cached_model_is_sized_from_the_cache(machine, monkeypatch):
+    monkeypatch.chdir(machine["dir"])
+    Path("org/m").mkdir(parents=True)
+    snap = model_dir(
+        machine["dir"] / "models--org--m" / "snapshots" / "abc", "model.safetensors"
+    )
+    config = {"hidden_size": 4096, "num_hidden_layers": 40, "vocab_size": 32000}
+    config |= {"num_attention_heads": 32, "intermediate_size": 11008}
+    (snap / "config.json").write_text(json.dumps(config))
+    want = analyzer.analyze(str(snap)).total_params_b
+    assert want != analyzer.analyze("org/m").total_params_b
+    assert _sized(_fit(machine, "org/m", "--json")) == ("org/m", want, True)

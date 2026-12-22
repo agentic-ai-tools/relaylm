@@ -20,6 +20,7 @@ from relaylm.container.vllm import (
 from relaylm.hardware.detector import HardwareProfile
 from relaylm.models.registry import find
 
+from .test_ami_artifacts import safetensors
 from .test_ami_planner import arch, topo
 
 runner = CliRunner()
@@ -191,7 +192,7 @@ def machine(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: {})
     small = arch("org/Small-7B", total=7.0)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: small)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: small)
     # FS-007 benchmarks every start: fast enough here, logged to tmp.
     monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(
@@ -240,7 +241,7 @@ def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
     big = arch(str(model_dir), total=700.0, resident=20.0, experts=256, per_token=8)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: big)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: big)
     monkeypatch.setattr(
         profiler, "profile_topology", lambda d, refresh=False: topo(vram=0, ram=32)
     )
@@ -342,6 +343,11 @@ def test_storage_needs_differ_by_backend(podman, monkeypatch, tmp_path):
     snap.mkdir(parents=True)
     (snap / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
     (snap / "qwen36_meta.json").write_text("{}")  # as Colibrì's converter writes
+    # FS-006.6.41: a config alone is not a download
+    assert f"vllm must download {spec.weights_gb:.0f} GB" in vllm.can_run(
+        model, gpu_plan
+    )
+    safetensors(snap / "model.safetensors")
     assert vllm.can_run(model, gpu_plan) is None  # cached: nothing to download
     assert coli.can_run(model, plan) is None
 
@@ -361,7 +367,7 @@ def test_llamacpp_finds_its_cached_gguf(podman, monkeypatch, tmp_path):
     assert f"llamacpp must download {spec.gguf_gb:.0f} GB" in llama.can_run(model, plan)
     cache = tmp_path / ".cache" / "huggingface" / "llama.cpp"
     cache.mkdir(parents=True)
-    (cache / "Qwen_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf").write_text("")
+    (cache / "Qwen_Qwen3-8B-GGUF_Qwen3-8B-Q4_K_M.gguf").write_text("GGUF")
     assert llama.can_run(model, plan) is None
 
 

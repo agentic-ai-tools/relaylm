@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from unittest.mock import MagicMock, patch
 
@@ -66,7 +67,7 @@ def machine(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: {})
     small = arch("org/Small-7B", total=7.0)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: small)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: small)
     return tmp_path
 
 
@@ -167,7 +168,7 @@ def test_all_attempts_fail(machine, monkeypatch):
 # FS-007.6.6
 def test_start_plans_from_a_fresh_read(machine, monkeypatch):
     moe = arch("org/MoE-30B", total=30.0, resident=3.0, experts=128, per_token=8)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: moe)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: moe)
     reads = iter([topo(vram=0, ram=64), topo(vram=0, ram=12)])
     monkeypatch.setattr(
         profiler, "profile_topology", lambda d, refresh=False: next(reads)
@@ -220,7 +221,7 @@ def routed(machine, monkeypatch):
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: config)
     monkeypatch.setattr("relaylm.config.loader.save_config", lambda c: None)
     big = arch(BIG, total=700.0, resident=20.0, experts=256, per_token=8)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: big)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: big)
     monkeypatch.setattr(
         "relaylm.ami.planner.largest_useful", lambda rows, min_tps: rows[0]
     )
@@ -521,6 +522,32 @@ def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
         }
     )
     assert cli._logged_speed("Qwen/Qwen3-8B-AWQ", "vllm", gpu=True) == 40.0
+
+
+# FS-006.6.42
+@pytest.mark.skipif(sys.platform == "win32", reason="Colibrì needs POSIX")
+def test_folder_without_weights_is_never_started(machine, monkeypatch):
+    log = machine / "coli.log"
+    coli = machine / "coli"
+    coli.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\necho "colibri 2.4.0"\n')
+    coli.chmod(0o755)
+    folder = machine / "glm-weightless"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"model_type": "glm"}))
+    model = arch(str(folder), total=7.0)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: model)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
+    backend = colibri.ColibriBackend(config={})
+    _use(monkeypatch, backend)
+    args = ["fit", str(folder), "--model-dir", str(machine)]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "no model weights" in result.output
+    row = json.loads(runner.invoke(app, [*args, "--json"]).output)["models"][0]
+    assert row["on_disk"] is False and row["backend"] is None
+    result = runner.invoke(app, [*args, "--start"])
+    assert result.exit_code == 1 and "Traceback" not in result.output
+    assert set(log.read_text().splitlines()) == {"--version"}
 
 
 class Profiled(Stub):
