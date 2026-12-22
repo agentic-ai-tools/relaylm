@@ -93,6 +93,13 @@ class StorageInfo:
 Blocks = dict[tuple[int, int], Measure]
 Speeds = tuple[Measure, Measure, Blocks]  # sequential, 4 KiB IOPS, blocks
 NO_SPEEDS: Speeds = (UNKNOWN, UNKNOWN, {})
+# The probe hit its time limit: at best this fast, never "unknown", or a hard
+# disk would be offered for streaming (WSL2 cannot tell its kind).
+TOO_SLOW: Speeds = (
+    Measure(STORAGE_PROBE_BYTES / _STORAGE_PROBE_LIMIT_S / 1e9, "assumed"),
+    UNKNOWN,
+    {},
+)
 
 
 @dataclass(frozen=True)
@@ -353,6 +360,34 @@ def _no_page_cache_bypass(size: int) -> bool:
     return not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9
 
 
+class _IoVec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+_RWF_NOWAIT = 8  # Linux: read only what is in the page cache
+
+
+def _in_memory(path: Path, size: int) -> bool:
+    """Whether pages of the file stay in memory after a cache drop, as those
+    another program maps do: reading them says nothing about the disk."""
+    if sys.platform != "linux":
+        return False
+    # Not os.preadv: uv's Python builds have it without the flag.
+    preadv2 = getattr(ctypes.CDLL(None), "preadv2", None)
+    if preadv2 is None:
+        return False
+    preadv2.restype = ctypes.c_ssize_t
+    byte = ctypes.create_string_buffer(1)
+    vec = ctypes.byref(_IoVec(ctypes.addressof(byte), 1))
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _drop_cache(fd)
+        offsets = (ctypes.c_int64(i * size // 64) for i in range(64))
+        return any(preadv2(fd, vec, 1, at, _RWF_NOWAIT) > 0 for at in offsets)
+    finally:
+        os.close(fd)
+
+
 def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
     """Disk speeds (FS-003.3.15) from the model's own largest file, writing
     nothing: for a model on a disk too full for the probe file."""
@@ -360,19 +395,23 @@ def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> S
     if existing is None or _no_page_cache_bypass(size):
         return NO_SPEEDS
     try:
+        if _in_memory(existing, size):
+            return NO_SPEEDS
         return _timed_reads(
             existing, size, time.perf_counter() + _STORAGE_PROBE_LIMIT_S
         )
+    except TimeoutError:
+        return TOO_SLOW
     except OSError:
         return NO_SPEEDS
 
 
 def read_in_place(topo: MemoryTopology, folder: Path) -> MemoryTopology | None:
     """`topo` with its disk's speed read from a model file in `folder`; None
-    when no file there is big enough to tell."""
-    if _model_file(folder, STORAGE_PROBE_BYTES) is None:
-        return None
+    when no file there can tell."""
     seq, iops, by_block = _safe(lambda: storage_read_in_place(folder), NO_SPEEDS)
+    if seq.value is None:
+        return None
     storage = replace(
         topo.storage, seq_read_gbs=seq, rand_read_iops=iops, block_read_gbs=by_block
     )
@@ -401,6 +440,8 @@ def storage_read(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> Speeds:
                 os.fsync(f.fileno())
                 _check_deadline(deadline)
         return _timed_reads(path, size, deadline)
+    except TimeoutError:
+        return TOO_SLOW
     except OSError:
         return NO_SPEEDS
     finally:

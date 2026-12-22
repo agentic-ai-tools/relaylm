@@ -564,25 +564,26 @@ def test_a_full_disks_speed_is_read_from_a_model_on_it(machine, monkeypatch, spe
     dirs = {n: machine["dir"] / n for n in ("dense-7b", "mid-30b", "moe-700b")}
     for d in dirs.values():
         d.mkdir()
-    for name in ("mid-30b", "moe-700b"):
-        with (dirs[name] / "m.gguf").open("wb") as f:
-            f.truncate(4096)
-    monkeypatch.setattr(profiler, "STORAGE_PROBE_BYTES", 4096)
     monkeypatch.setattr(catalog, "candidates", lambda: [DENSE_7B, MID, MOE_700B])
     _on_disk(monkeypatch, dirs)
-    want = topo(seq=speed).storage
+    want = topo(seq=speed).storage if speed else None
     read = []
 
     def in_place(folder):
         read.append(folder)
+        if folder == dirs["dense-7b"]:
+            return profiler.NO_SPEEDS  # no file that can tell
+        if want is None:
+            return profiler.TOO_SLOW
         return want.seq_read_gbs, want.rand_read_iops, want.block_read_gbs
 
     monkeypatch.setattr(profiler, "storage_read_in_place", in_place)
     moe = _json(machine)[1]["moe-700b"]
-    assert moe["status"] == ("ok" if speed else "speed_unknown")
-    # One read per disk, of the first model with a file big enough to tell; a
+    assert moe["status"] == "ok" and moe["useful"] is False
+    assert moe["decode_tps"][0] > 0.1 if speed else moe["decode_tps"][0] < 0.01
+    # One timed read per disk, of the first model with a file that can tell; a
     # disk too slow for the limit is not tried again for every model on it.
-    assert read == [dirs["mid-30b"]]
+    assert read == [dirs["dense-7b"], dirs["mid-30b"]]
     read.clear()
     _on_disk(monkeypatch, {})
     assert _json(machine)[1]["moe-700b"]["status"] == "speed_unknown" and not read
