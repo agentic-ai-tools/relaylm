@@ -1267,7 +1267,8 @@ def restore(
 def fit(
     models: list[str] = typer.Argument(
         None,
-        help="Models to check (Hub ids, folders or GGUF files); default: the catalog",
+        help="Models to check (Hub ids, catalog names, folders or GGUF files); "
+        "default: the catalog",
     ),
     as_json: bool = typer.Option(False, "--json", help="Print one JSON document"),
     model_dir: Path | None = typer.Option(
@@ -1316,6 +1317,8 @@ def fit(
     failures: list[tuple[str, str]] = []
     if models:
         archs = []
+        # `<model> <quant>` names exist only in the catalog, not on the Hub.
+        listed = {a.name: a for a in catalog.candidates() if " " in a.name}
         for name in models:
             try:
                 # Plan from the files that would be started: a local folder may be
@@ -1324,6 +1327,9 @@ def fit(
                 if os.path.exists(Path(name).expanduser()):
                     roots = artifacts.search_roots(folder)
                     files = artifacts.local_artifact(name, roots)
+                elif name in listed:
+                    archs.append(listed[name])
+                    continue
                 archs.append(analyzer.analyze(name, files=files))
             except analyzer.AnalyzerError as exc:
                 failures.append((name, str(exc)))

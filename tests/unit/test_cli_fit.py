@@ -13,6 +13,8 @@ from .test_ami_artifacts import model_dir
 from .test_ami_backends import StubBackend
 from .test_ami_planner import DENSE_7B, MOE_700B, arch, topo
 
+CANDIDATES = catalog.candidates  # the real one: `machine` stubs it
+
 runner = CliRunner()
 
 
@@ -155,6 +157,23 @@ def test_catalog_works_offline(monkeypatch):
             m.total_params_b, abs=0.2
         )
         assert 0 < m.active_params_b <= m.total_params_b
+
+
+# FS-005.6.19
+@pytest.mark.parametrize(
+    "name", ["unsloth/Qwen3-30B-A3B-GGUF Q4_K_M", "Qwen/Qwen3-8B Q4_K_M"]
+)
+def test_a_catalog_name_can_be_passed_back(machine, monkeypatch, name):
+    listed = {a.name: a for a in CANDIDATES()}
+    monkeypatch.setattr(catalog, "candidates", CANDIDATES)
+
+    def no_hub(*a, **k):
+        raise analyzer.AnalyzerError("was not found on Hugging Face")
+
+    monkeypatch.setattr(analyzer, "analyze", no_hub)
+    (row,) = json.loads(_fit(machine, name, "--json").output)["models"]
+    assert row["model"] == name
+    assert row["total_params_b"] == listed[name].total_params_b
 
 
 # FS-006.6.16
