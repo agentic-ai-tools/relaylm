@@ -4,6 +4,7 @@
 speed) on top of it, cached so they run rarely.
 """
 
+import contextlib
 import ctypes
 import json
 import os
@@ -38,6 +39,7 @@ _PROBE_VERSION = "v2"
 STORAGE_PROBE_BYTES = 1 << 30
 CACHE_FILE = "hardware.json"
 CACHE_MAX_AGE_S = 30 * 86400
+LINKS_FILE = "gpu_links.json"
 # Slower than this and the machine was busy, so the numbers are not kept.
 _MAX_CACHEABLE_PROBE_S = 20.0
 _STORAGE_PROBE_LIMIT_S = 10.0
@@ -450,8 +452,20 @@ def device(path: Path) -> int:
 
 
 def _links() -> list[tuple[str, int | None, int | None]]:
-    no_links: list[tuple[str, int | None, int | None]] = []
-    return _safe(_gpu_links, no_links)
+    """The GPUs' links, or the last ones read when nvidia-smi fails: the GPU
+    names are in the hardware key, so one failure would hide every logged run."""
+    path = CONFIG_DIR / LINKS_FILE
+    none: list[tuple[str, int | None, int | None]] = []
+    last = _safe(lambda: [(n, g, w) for n, g, w in json.loads(path.read_text())], none)
+    try:
+        links = _gpu_links()
+    except Exception:  # noqa: BLE001 - a probe must never stop setup
+        return last
+    if links and links != last:
+        with contextlib.suppress(OSError):
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(links))
+    return links
 
 
 def hardware_key(model_dir: Path) -> str:

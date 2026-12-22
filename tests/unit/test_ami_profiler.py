@@ -490,3 +490,34 @@ def test_slow_disk_with_cut_block_probes_is_measured_once(
     assert stubbed["storage"] == 1
     assert again == first
     assert again[(profiler.BLOCK_SIZES[-1], 8)] == UNKNOWN
+
+
+# FS-003.6.18
+def test_a_failed_gpu_query_keeps_the_hardware_key(stubbed, monkeypatch, tmp_path):
+    before = profile_topology(tmp_path)
+
+    def boom():
+        raise subprocess.TimeoutExpired("nvidia-smi", 10)
+
+    monkeypatch.setattr(profiler, "_gpu_links", boom)
+    after = profile_topology(tmp_path)
+    assert after == before  # the key, the GPU's name and its bandwidth
+    assert profiler.hardware_key(tmp_path) == before.key
+    assert stubbed == {"ram": 1, "storage": 1}  # the cached figures still match
+    # A query that works wins, also when it finds no GPU.
+    monkeypatch.setattr(profiler, "_gpu_links", lambda: [("Other GPU", 4, 16)])
+    assert "Other GPU" in profiler.hardware_key(tmp_path)
+    monkeypatch.setattr(profiler, "_gpu_links", lambda: [])
+    assert "GPU" not in profiler.hardware_key(tmp_path)
+
+
+# FS-003.6.18
+@pytest.mark.parametrize("text", ["[]", "not json", "[1]", "{}"])
+def test_damaged_gpu_names_are_ignored(stubbed, monkeypatch, tmp_path, text):
+    def boom():
+        raise OSError
+
+    monkeypatch.setattr(profiler, "_gpu_links", boom)
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / "cfg" / "gpu_links.json").write_text(text)
+    assert profile_topology(tmp_path).gpus[0].name == "unknown"
