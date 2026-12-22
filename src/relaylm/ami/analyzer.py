@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from relaylm.ami.artifacts import first_part
+from relaylm.ami.artifacts import first_part, gguf_parts
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.models.access import check_access, gated_help
 from relaylm.models.registry import ModelSpec, find, heuristic_spec
@@ -28,6 +28,8 @@ MAX_CARD_BYTES = 5 * (1 << 20)
 CACHE_MAX_AGE_S = 7 * 86400
 # A GGUF header holds the vocabulary too; 8 MiB covers most, 64 MiB the rest.
 _GGUF_RANGES = (8 << 20, 64 << 20)
+# The later parts of a split GGUF hold no vocabulary, only tensor names.
+_LATER_PART_RANGE = 1 << 20
 # Every published Hub repo has this file, so it tells "no config" from "no repo".
 _ALWAYS_THERE = ".gitattributes"
 # shortcut: registry entries carry no context length; every one of them
@@ -130,11 +132,10 @@ def analyze(
         return ModelArchitecture.from_spec(spec)
     local = files or Path(model)
     if os.path.isfile(local) and local.suffix == ".gguf":
-        with local.open("rb") as f:
-            return _from_gguf(model, _read_gguf(f), local.stat().st_size)
+        return _from_gguf(model, *_local_gguf(local))
     if os.path.isdir(local):
         return _from_card(model, _local_card(local))
-    # A split GGUF's first part describes the whole model.
+    # A split GGUF is saved under its first part, whichever part is named.
     head, slash, file = model.rpartition("/")
     first = f"{head}{slash}{first_part(Path(file)).name}" if file else model
     card = _cached_card(first, offline)
@@ -159,6 +160,32 @@ def _local_card(d: Path) -> dict[str, Any] | None:
         return card if _valid(card) else None
     except (OSError, ValueError):
         return None
+
+
+def _local_gguf(path: Path) -> tuple[dict[str, Any], int]:
+    """The header and size of a GGUF file, over the parts of a split one here."""
+    found = []
+    for part in filter(os.path.isfile, gguf_parts(path)):
+        try:
+            with part.open("rb") as f:
+                found.append((_read_gguf(f), part.stat().st_size))
+        except (OSError, EOFError, ValueError, OverflowError) as exc:
+            raise AnalyzerError(f"{part} cannot be read as a GGUF: {exc}") from exc
+    if not found:
+        raise AnalyzerError(f"{path} cannot be read as a GGUF")
+    return _joined(found)
+
+
+def _joined(parts: list[tuple[dict[str, Any], int]]) -> tuple[dict[str, Any], int]:
+    """One header and size for a split GGUF: the first part's metadata, and the
+    tensors and bytes of them all."""
+    header = {
+        "meta": parts[0][0]["meta"],
+        "total": sum(h["total"] for h, _ in parts),
+        "experts": sum(h["experts"] for h, _ in parts),
+        "parts": len(parts),
+    }
+    return header, sum(size for _, size in parts)
 
 
 def _get(
@@ -239,8 +266,26 @@ def _fetch_gguf(model: str) -> dict[str, Any] | None:
             f"No GGUF file at '{model}' (a Hub GGUF is org/repo/file.gguf)."
         )
     org, repo, filename = parts
-    for size in _GGUF_RANGES:
-        got = _get(f"{org}/{repo}", filename, size, byte_range=size)
+    folder, slash, file = filename.rpartition("/")
+    found: list[tuple[dict[str, Any], int]] = []
+    for part in gguf_parts(Path(file)):
+        ranges = (_LATER_PART_RANGE, *_GGUF_RANGES) if found else _GGUF_RANGES
+        got = _fetch_part(f"{org}/{repo}", f"{folder}{slash}{part.name}", ranges)
+        if got is None:
+            break  # sized from the parts before it, and marked approximate
+        found.append(got)
+    if not found:
+        return None
+    header, size = _joined(found)
+    return {"gguf": header, "size": size}
+
+
+def _fetch_part(
+    repo: str, filename: str, ranges: tuple[int, ...]
+) -> tuple[dict[str, Any], int] | None:
+    """(header, file size) of one GGUF file on the Hub; None without a usable one."""
+    for size in ranges:
+        got = _get(repo, filename, size, byte_range=size)
         if got is None:
             return None
         body, content_range = got
@@ -251,7 +296,7 @@ def _fetch_gguf(model: str) -> dict[str, Any] | None:
         except ValueError:
             return None
         total = content_range.rpartition("/")[2]
-        return {"gguf": header, "size": int(total) if total.isdigit() else len(body)}
+        return header, int(total) if total.isdigit() else len(body)
     return None
 
 
@@ -260,7 +305,14 @@ def _sized(total_size: int) -> dict[str, Any]:
     return {"metadata": {"total_size": total_size}}
 
 
+def _split_count(header: dict[str, Any]) -> int:
+    return int((header.get("meta") or {}).get("split.count", 1))
+
+
 def _valid(card: Any) -> bool:
+    gguf = card.get("gguf") if isinstance(card, dict) else None
+    if isinstance(gguf, dict) and "parts" not in gguf and _split_count(gguf) > 1:
+        return False  # saved before every part was counted
     return (
         isinstance(card, dict)
         and isinstance(card.get("config"), dict)
@@ -513,9 +565,6 @@ def _from_gguf(name: str, header: dict[str, Any], size: int) -> ModelArchitectur
     active = resident + (expert_params * per_token / experts if is_moe else 0)
     ftype = meta.get("general.file_type")
     method = _GGUF_FILE_TYPES.get(ftype, f"gguf-type-{ftype}")
-    # shortcut: a split GGUF lists only its first part's tensors here; marked
-    # approximate until the other parts' headers are read too.
-    split = int(meta.get("split.count", 1)) > 1
     return ModelArchitecture(
         name=name,
         is_moe=is_moe,
@@ -533,7 +582,8 @@ def _from_gguf(name: str, header: dict[str, Any], size: int) -> ModelArchitectur
         max_context=key("context_length"),
         quant=(method, size * 8 / total if total else 0.0),
         weights_gb=size / 1e9,
-        approximate=split,
+        # A part that is not there is missing from the counts.
+        approximate=_split_count(header) > header.get("parts", 1),
         kv_latent_dim=latent + rope if latent else 0,
         moe_layers=key("block_count") - key("leading_dense_block_count")
         if is_moe
