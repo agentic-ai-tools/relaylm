@@ -536,7 +536,9 @@ Colibrì runs model files already on your disk; RelayLM never downloads them.
   `HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub` or
   `~/.cache/huggingface/llama.cpp`. Download one with
   `hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*"`. A download
-  that has not finished is not used.
+  that has not finished is not used. If it fails with `Permission denied`,
+  see [Permission Denied in the Hugging Face
+  Cache](#permission-denied-in-the-hugging-face-cache).
 
 Prefer a GGUF. Colibrì's engine for Qwen3 and Qwen3.5 models (and Flint,
 Muse Spark and LFM3) doesn't read most of them as published on Hugging
@@ -1249,6 +1251,26 @@ start at boot and restart after a crash.
 A model that `relaylm fit --start` started, such as Colibrì, doesn't restart
 either. Setup notices it no longer answers, says so, and routes without it;
 run `relaylm fit --start` again to bring it back.
+
+### Permission Denied in the Hugging Face Cache
+
+**Error**: `hf download` fails with `Permission denied` under
+`~/.cache/huggingface`.
+
+**Cause**: RelayLM's model containers run as root and share that folder.
+With Docker running containers as root (Docker Engine on Linux or in WSL2),
+the folder and the models the container downloads belong to root. Rootless
+Podman is not affected.
+
+**Solution**: give the folder back to your user. The containers can still
+write to it:
+
+```bash
+sudo chown -R "$USER": ~/.cache/huggingface
+```
+
+A model a container downloads later is root's again, so run it again if
+`hf download` fails on that model.
 
 ### Container Runtime Not Found
 
