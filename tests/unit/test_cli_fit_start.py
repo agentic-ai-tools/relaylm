@@ -761,3 +761,20 @@ def test_an_unknown_speed_under_the_minimum_is_stopped_and_kept(machine, monkeyp
     assert row["decode_tps"] == [1.5, 1.5] and row["basis"] == "measured"
     assert row["useful"] is False
     assert _fit_start(machine).exit_code == 1 and not only.started
+
+
+# FS-007.6.24
+def test_a_plan_that_ran_too_slow_is_ranked_by_that_speed(machine, monkeypatch):
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    policies = ["all-gpu"]
+    slow = Stub("vllm", policies, "http://slow/v1")
+    good = Stub("llamacpp", policies, "http://good/v1")
+    _use(monkeypatch, slow, good)
+    _speeds(monkeypatch, {"http://slow/v1": 3.0, "http://good/v1": 1000.0})
+    assert _row(machine)["backend"] == "vllm"  # modeled alike: vLLM comes first
+    assert _fit_start(machine).exit_code == 0
+    assert _outcomes(machine) == ["too_slow", "ok"]
+    assert _row(machine)["backend"] == "llamacpp"
+    _use(monkeypatch, slow)
+    row = _row(machine)
+    assert (row["decode_tps"], row["basis"]) == ([3.0, 3.0], "measured")

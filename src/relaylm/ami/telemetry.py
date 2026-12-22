@@ -10,7 +10,7 @@ import json
 import os
 import statistics
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -110,15 +110,16 @@ def _usable(
     want: Mapping[str, Any],
     version: str | None,
     fits: Callable[[dict[str, Any]], bool] = lambda e: True,
+    outcomes: Collection[str] = ("ok",),
 ) -> list[dict[str, Any]]:
-    """`ok` runs matching `want` and `fits`, at most MAX_AGE_DAYS old, of
-    `version` when it is known (runs that recorded none only when none of
-    `version` match), exact token counts first (FS-007.3.17)."""
+    """Runs with one of `outcomes` matching `want` and `fits`, at most
+    MAX_AGE_DAYS old, of `version` when it is known (runs that recorded none
+    only when none of `version` match), exact token counts first (FS-007.3.17)."""
     cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
     runs = [
         e
         for e in events
-        if e.get("outcome") == "ok"
+        if e.get("outcome") in outcomes
         and _number(e.get("decode_tps"))
         and all(e.get(k) == v for k, v in want.items())
         and (at := _when(e)) is not None
@@ -174,12 +175,13 @@ class TelemetryHistory:
         plan: Plan,
         want: Mapping[str, Any],
         fits: Callable[[dict[str, Any]], bool] = lambda e: True,
+        outcomes: Collection[str] = ("ok",),
     ) -> list[dict[str, Any]]:
         if self._events is None:  # read once: fit looks up every catalog row
             self._events = _events()
         version = self.version(plan.policy) if self.version else None
         want = {"backend": self.backend, "policy": plan.policy, **want}
-        return _usable(self._events, want, version, fits)
+        return _usable(self._events, want, version, fits, outcomes)
 
     def lookup(
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
@@ -195,7 +197,9 @@ class TelemetryHistory:
             return bool(abs(cache - plan.cache_gb) <= CACHE_TOLERANCE * plan.cache_gb)
 
         want = {"model": model_id(arch.name), "context": plan.context}
-        speeds = [e["decode_tps"] for e in self._runs(plan, want, fits)]
+        # A run stopped as too slow measured this plan too (FS-007.3.26).
+        runs = self._runs(plan, want, fits, ("ok", "too_slow"))
+        speeds = [e["decode_tps"] for e in runs]
         return float(statistics.median(speeds[-5:])) if speeds else None
 
     def calibration(self, plan: Plan, topology: MemoryTopology) -> Calibration | None:

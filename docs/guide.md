@@ -629,8 +629,9 @@ prompts (none of your data) and keeps the median. If the model runs at under
 half the slowest predicted speed, or never becomes ready, RelayLM stops it and
 tries the next best backend and policy, up to three starts in all. A model
 whose speed was unknown is stopped only when it runs under
-`ami.min_tokens_per_s`; `fit` shows its measured speed from then on. RelayLM
-reads free memory again before each start.
+`ami.min_tokens_per_s`. Either way `fit` shows the measured speed from then
+on, and ranks the model by it. RelayLM reads free memory again before each
+start.
 
 Measure any running OpenAI-compatible server yourself:
 

@@ -298,21 +298,38 @@ def test_an_incompatible_run_still_calibrates(log_dir):
     assert est.basis == "calibrated"
 
 
-# FS-007.6.18
+# FS-007.6.24
 def test_missing_or_unusable_history_is_modeled(log_dir):
     from relaylm.ami.estimator import estimate
 
     assert estimate(PLAN, MODEL, MACHINE, _history()).basis == "modeled"
     (log_dir / "telemetry.jsonl").write_text("not json\n")
     telemetry.record(_run(outcome="failed_start"))
-    telemetry.record(_run(outcome="too_slow"))
     telemetry.record({"model": "org/M", "decode_tps": 50.0, "outcome": "ok",
                       "hardware": "hw"})  # a `relaylm bench` line  # fmt: skip
     assert _history().lookup(MODEL, PLAN, MACHINE) is None
     assert estimate(PLAN, MODEL, MACHINE, _history()).basis == "modeled"
 
 
-# FS-007.6.18
+# FS-007.6.24
+def test_a_too_slow_run_measures_its_own_plan_only(log_dir):
+    from relaylm.ami.estimator import estimate
+
+    slow = _run(tps=0.5, model="org/M", io_s_per_token=1.0, compute_s_per_token=0.2)
+    telemetry.record(slow | {"outcome": "too_slow"})
+    est = estimate(PLAN, MODEL, MACHINE, _history())
+    assert est.basis == "measured" and est.decode_tps == (0.5, 0.5)
+    assert _history().calibration(PLAN, MACHINE) is None
+    assert estimate(PLAN, arch("org/B"), MACHINE, _history()).basis == "modeled"
+    args = (["org/M"], "hw", "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args) is None  # routing keeps to ok runs
+    # One slow run, a busy machine say, is outvoted by the others.
+    telemetry.record(_event(6.0))
+    telemetry.record(_event(6.0))
+    assert _history().lookup(MODEL, PLAN, MACHINE) == 6.0
+
+
+# FS-007.6.24
 @pytest.mark.parametrize(("days", "used"), [(30, True), (91, False)])
 def test_old_runs_are_skipped(log_dir, days, used):
     telemetry.record(_run(tps=6.0))

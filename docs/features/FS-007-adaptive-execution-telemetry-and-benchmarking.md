@@ -9,7 +9,7 @@ x-fs-repo: relaylm
 x-fs-requirement: ""
 x-fs-parent: "FS-002"
 x-fs-depends-on: ["FS-005", "FS-006"]
-x-fs-deprecates: []
+x-fs-deprecates: [FS-007.6.18]
 x-fs-created: "2026-12-17"
 ---
 
@@ -67,6 +67,7 @@ The estimator (FS-005) models speed from bandwidths and cannot know a machine's 
 - **FS-007.3.23** The `ratio` of FS-007.3.18 leaves out a run under half the low bound of its `predicted_tps`: overhead limits such a run, and says nothing about other models. The run still gives its own model's measured speed.
 - **FS-007.3.24** A start whose speed was unknown (FS-006.3.34) has no prediction to fall short of, so it is never `too_slow`: a benchmark that completes is recorded as `ok`, without `predicted_tps` and `modeled_io_s`, and gives the plan its measured speed from then on. When that speed is under `ami.min_tokens_per_s`, RelayLM still stops the engine, does not route to it, prints `Under the minimum at <n> tok/s (minimum <m>); stopping it.` and tries the next plan as in FS-007.3.6. The next `fit` then shows the model as measured and not useful, and does not start it again.
 - **FS-007.3.25** The hardware signature starts with the version of the FS-003 probes. `lookup` (FS-007.3.17) and `latest_speed` (FS-007.3.21) compare signatures without it (`profiler.machine`): a new probe does not change what a run measured. `calibration` (FS-007.3.18) compares them whole, because its runs were predicted from the figures of the probe version they name.
+- **FS-007.3.26** For `lookup`, a `too_slow` run is as usable as an `ok` one under every other rule of FS-007.3.17: it measured that model on that backend and policy, so `fit` shows its speed and ranks the plan by it. One slow run on a busy machine is outvoted by the median of the last 5. `calibration` and `latest_speed` still use `ok` runs only: what held one model back says nothing about others, and a stopped server is not the one being routed to. To keep a model from being recommended whatever its speed, see FS-005.3.32.
 
 ## 4. Design
 
@@ -104,11 +105,13 @@ The log holds hardware identifiers (CPU and GPU names) and speeds, and never pro
 - **FS-007.6.16** Verifies FS-007.3.17, FS-007.3.18. Events under another hardware signature give no lookup and no calibration.
 - **FS-007.6.17** Verifies FS-007.3.17, FS-007.3.19. An event with the plan's quant, context and a cache 20% smaller is a `measured` match; another quant, another context or a cache 30% smaller is not, and the estimate falls back to `calibrated`; an event without `quant` or `cache_gb` matches on the other fields.
 - **FS-007.6.18** Verifies FS-007.3.17. With no log, an unreadable line, only `failed_start` or `too_slow` events, or only a 91-day-old event, lookup and calibration return `None` and the estimate is `modeled`; a 30-day-old event is used; a `relaylm bench` line without backend never matches.
+  > Deprecated by [FS-007.6.24](FS-007-adaptive-execution-telemetry-and-benchmarking.md) on 2026-12-22.
 - **FS-007.6.19** Verifies FS-007.3.20, FS-007.3.21. With the runtime stubbed, the llama.cpp backend's version is the CUDA image's ID for `all-gpu` and the CPU image's otherwise, and `None` without the image; one backend asked twice inspects once; Colibrì's `colibri 1.4.2` gives `1.4.2` and `colibri unknown` gives `None`; `latest_speed` skips an event of another version.
 - **FS-007.6.20** Verifies FS-007.3.22. A server at 31 tok/s with a `low` of 80 and a `full_context_tps` of 40 is `ok`.
 - **FS-007.6.21** Verifies FS-007.3.23. A run at 31 tok/s predicted at 80 to 120 gives no calibration; adding one at 60 gives `ratio` 0.6.
 - **FS-007.6.22** Verifies FS-007.3.24. With every bandwidth unknown and a minimum of 2: a start measured at 5 tok/s keeps running, is routed, and is logged `ok` without `predicted_tps`; one measured at 1.5 is stopped, is not routed, is logged `ok`, and the next plan is tried; the next `fit` shows 1.5 tok/s `measured`, and `fit --start` does not start that plan again.
 - **FS-007.6.23** Verifies FS-007.3.25. A run logged under probe version `v1` gives its speed to `lookup` and `latest_speed` under `v2` and no calibration; under `v1` it calibrates; another CPU, GPU or disk still never matches; a line whose `hardware` is not text is skipped.
+- **FS-007.6.24** Verifies FS-007.3.17, FS-007.3.26. With no log, an unreadable line, only `failed_start` events, or only a 91-day-old event, lookup and calibration return `None` and the estimate is `modeled`; a 30-day-old event is used; a `relaylm bench` line without backend never matches. With only a `too_slow` run at 0.5 tok/s, that model's estimate is `measured` at 0.5, another model's is `modeled` and `latest_speed` is `None`; after two `ok` runs at 6 it is 6. After `fit --start` stopped a plan as `too_slow` and ran the next, `fit` recommends the next.
 
 ## 7. Decomposition and dependencies
 
@@ -133,3 +136,4 @@ None.
 - 2026-12-22: FS-007.3.22 added with FS-005.3.24, so the higher `low` of small models does not stop them, and FS-007.3.23 added after a review, so those runs do not slow other models' estimates.
 - 2026-12-22: FS-007.3.24 added with FS-005.3.25: a start of unknown speed is a measurement, not a missed prediction.
 - 2026-12-22: FS-007.3.25 added: the hardware signature holds the probe version, so changing a probe discarded every measured speed.
+- 2026-12-22: FS-007.3.26 added (FS-007.6.18 replaced by FS-007.6.24): `fit` kept recommending a plan at its modeled speed after `fit --start` had stopped it as too slow. User decision: its speed counts as measured, and a block list (FS-005.3.32) overrides it.
