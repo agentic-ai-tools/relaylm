@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from relaylm.ami import analyzer, artifacts, backends, catalog, profiler
+from relaylm.ami import analyzer, artifacts, backends, catalog, profiler, telemetry
+from relaylm.ami.backends.colibri import ColibriBackend, find_coli
 from relaylm.cli.app import app
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -12,6 +13,8 @@ from .test_ami_analyzer import gguf_bytes, gguf_header
 from .test_ami_artifacts import model_dir
 from .test_ami_backends import StubBackend
 from .test_ami_planner import DENSE_7B, MOE_700B, arch, topo
+
+CANDIDATES = catalog.candidates  # the real one: `machine` stubs it
 
 runner = CliRunner()
 
@@ -157,6 +160,52 @@ def test_catalog_works_offline(monkeypatch):
         assert 0 < m.active_params_b <= m.total_params_b
 
 
+# FS-006.6.49
+def test_a_name_with_an_unknown_home_is_just_a_name(machine, monkeypatch):
+    name = "~no-such-user/model"
+
+    def fake_analyze(name, **k):
+        if name.startswith("~"):
+            raise analyzer.AnalyzerError("was not found on Hugging Face")
+        return arch(name, total=7.0)
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+    result = _fit(machine, name, "org/good")
+    assert result.exit_code == 0, result.output
+    assert "was not found" in result.output and "org/good" in result.output
+    assert artifacts.find_artifact(name, []) == (None, None)
+    assert telemetry.model_id(name) == name
+    assert f"no copy of {name}" in ColibriBackend(config={})._model(name)[1]
+
+
+# FS-006.6.50
+def test_a_setting_with_an_unknown_home_is_a_clear_message(machine, monkeypatch):
+    machine["config"] = {"ami": {"model_dir": "~no-such-user/models"}}
+    result = runner.invoke(app, ["fit"])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "no-such-user" in result.output
+    monkeypatch.setenv("HF_HOME", "~no-such-user/hf")
+    assert Path("~no-such-user/hf/hub") in artifacts.search_roots()
+    find_coli({"ami": {"colibri": {"path": "~no-such-user/coli"}}})  # never raises
+
+
+# FS-005.6.19
+@pytest.mark.parametrize(
+    "name", ["unsloth/Qwen3-30B-A3B-GGUF Q4_K_M", "Qwen/Qwen3-8B Q4_K_M"]
+)
+def test_a_catalog_name_can_be_passed_back(machine, monkeypatch, name):
+    listed = {a.name: a for a in CANDIDATES()}
+    monkeypatch.setattr(catalog, "candidates", CANDIDATES)
+
+    def no_hub(*a, **k):
+        raise analyzer.AnalyzerError("was not found on Hugging Face")
+
+    monkeypatch.setattr(analyzer, "analyze", no_hub)
+    (row,) = json.loads(_fit(machine, name, "--json").output)["models"]
+    assert row["model"] == name
+    assert row["total_params_b"] == listed[name].total_params_b
+
+
 # FS-006.6.16
 def test_hardware_fit_without_a_backend(machine):
     machine["config"] = {"ami": {"min_tokens_per_s": 0.3}}
@@ -268,6 +317,27 @@ def test_fit_names_what_a_range_rests_on(machine, monkeypatch):
     out = _fit(machine).output
     row = next(ln for ln in out.splitlines() if "dense-7b" in ln)
     assert "(modeled, GPU spec sheet, size estimated)" in row
+
+
+# FS-005.6.20
+def test_fit_says_when_a_size_is_an_estimate(machine, monkeypatch):
+    from dataclasses import replace
+
+    short = replace(DENSE_7B, approximate=True)  # such as a split part missing
+    huge = replace(arch("huge", total=90000.0), approximate=True)
+    monkeypatch.setattr(catalog, "candidates", lambda: [short, huge, MOE_700B])
+
+    def rows():
+        lines = _fit(machine).output.splitlines()
+        return [next(ln for ln in lines if n in ln) for n in ("dense-7b", "huge")]
+
+    ran, too_big = rows()
+    assert "(modeled, GPU spec sheet, size estimated)" in ran
+    assert too_big.endswith("does not fit (size estimated)")
+    data = json.loads(_fit(machine, "--json").output)["models"]
+    assert [m["size_estimated"] for m in data] == [True, True, False]
+    machine["backends"] = {}
+    assert rows()[0].endswith("no backend can run it (size estimated)")
 
 
 def _sized(result):

@@ -10,7 +10,8 @@ from pathlib import Path
 
 from relaylm.models.registry import find
 
-_SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+# "of 00000" is no split: every split has a first part.
+_SPLIT = re.compile(r"-(\d{5})-of-(?!00000)(\d{5})\.gguf$")
 _NUMBERED = re.compile(r"(.+)-(\d+)-of-(\d+)\.(?:safetensors|bin)")
 # Weight files of a model folder, and the index that lists them.
 _LAYOUTS = (
@@ -31,7 +32,7 @@ def search_roots(model_dir: Path | None = None) -> list[Path]:
     if hf_home := os.environ.get("HF_HOME"):
         roots.append(Path(hf_home) / "hub")
     roots += [hf / "hub", hf / "llama.cpp"]
-    return list(dict.fromkeys(r.expanduser() for r in roots if r))
+    return list(dict.fromkeys(Path(os.path.expanduser(r)) for r in roots if r))
 
 
 def local_artifact(model: str, roots: Sequence[Path]) -> Path | None:
@@ -47,7 +48,8 @@ def find_artifact(model: str, roots: Sequence[Path]) -> tuple[Path | None, str |
     GGUF entry `org/repo QUANT`.
     """
     why = None
-    local = Path(model).expanduser()
+    # Unlike Path.expanduser, leaves `~nobody/x` as it is instead of raising.
+    local = Path(os.path.expanduser(model))
     if os.path.exists(local):  # unlike Path.exists, never raises
         local = first_part(local)
         why = problem(local, _split_dirs())
@@ -203,7 +205,7 @@ def _folder_problem(folder: Path, elsewhere: Sequence[Path]) -> str | None:
 def _locate(path: Path, elsewhere: Sequence[Path]) -> Path:
     """`path`, or the file of that name on another drive when it is not there."""
     copies = (d / path.name for d in elsewhere)
-    return next((f for f in (path, *copies) if f.is_file()), path)
+    return next((f for f in (path, *copies) if os.path.isfile(f)), path)
 
 
 def _listed(index: Path) -> list[str]:

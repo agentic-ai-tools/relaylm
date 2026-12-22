@@ -48,8 +48,8 @@ def _exact_first(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def model_id(name: str | None) -> str | None:
     """A local model's folder or file name, never its path (which names the user)."""
-    if name and Path(name).expanduser().exists():
-        return Path(name).expanduser().name
+    if name and os.path.exists(local := os.path.expanduser(name)):
+        return Path(local).name
     return name
 
 

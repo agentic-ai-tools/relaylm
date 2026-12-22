@@ -67,8 +67,8 @@ _STOP_WAIT_S = 10.0
 def find_coli(config: Mapping[str, Any]) -> Path | None:
     """`ami.colibri.path`, then PATH, then a clone in ~/colibri."""
     configured = ((config.get("ami") or {}).get("colibri") or {}).get("path")
-    if configured and Path(configured).expanduser().is_file():
-        return Path(configured).expanduser()
+    if configured and os.path.isfile(path := os.path.expanduser(configured)):
+        return Path(path)
     if found := shutil.which("coli"):
         return Path(found)
     cloned = Path.home() / "colibri" / "c" / "coli"
@@ -309,7 +309,7 @@ class ColibriBackend:
         if problem:
             if problem.endswith(artifacts.NAME_A_FILE):
                 return None, problem
-            if os.path.exists(Path(name).expanduser()):
+            if os.path.exists(os.path.expanduser(name)):
                 return None, f"{problem}; restore its files or pass another copy"
             return None, (
                 f"{problem}; an unfinished download resumes with "

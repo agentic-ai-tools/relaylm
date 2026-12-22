@@ -156,6 +156,9 @@ The exact `coli` flags are not fixed in this spec. They are those of `MIN_VERSIO
 - **FS-006.6.45** Verifies FS-006.3.11. `fit` sizes a later part of a split GGUF from the first part (also for a Hub name), and a Hub id shadowed by an incomplete local folder from the cached snapshot.
 - **FS-006.6.46** Verifies FS-006.3.30, FS-006.3.32. A folder the user may not read gives `<folder> cannot be read`, without a traceback.
 - **FS-006.6.47** Verifies FS-006.3.30. The `hf download` command covers every part of a split GGUF and names the registry's GGUF repo; a GGUF repo or folder named without a file gets no download or restore advice.
+- **FS-006.6.48** Verifies FS-006.3.27. A folder in `COLI_MODEL_DIRS` that the user may not open is passed over: a shard in the next one is found.
+- **FS-006.6.49** Verifies FS-006.3.32. `relaylm fit "~no-such-user/model" org/good` treats the first as an ordinary name: both get a row, without a traceback.
+- **FS-006.6.50** Verifies FS-006.3.32. With an unknown user in `ami.model_dir`, `fit` exits 1 naming the folder; in `HF_HOME` or `ami.colibri.path` it is a path that is not there. None gives a traceback.
 
 ## 7. Decomposition and dependencies
 
@@ -181,3 +184,5 @@ None.
 - 2026-12-21: added FS-006.3.24: following the guide's `./start-here.sh` ran `coli setup`, which asked the user to pick and download a model; RelayLM now builds the engine for the model it picked.
 - 2026-12-21: added FS-006.3.25: a live check found that a raw Qwen3 Hugging Face folder passed every RelayLM check and `coli doctor`, then the engine refused it at load (`dn_vheads 0 / dn_kheads 0 must be positive`).
 - 2026-12-21: added artifact completeness (FS-006.3.26 to FS-006.3.32, and changes to FS-006.3.11 to FS-006.3.13) after an external review found that any existing local path, and a snapshot with only `config.json`, counted as a model on disk.
+- 2026-12-22: FS-006.6.48 and FS-006.6.49 added after a review: one locked `COLI_MODEL_DIRS` folder made a complete model unreadable, and `~name/model` with an unknown user ended `fit` with a traceback.
+- 2026-12-22: FS-006.6.50 added after a review: the same unknown user in a setting still ended `fit` with a traceback.

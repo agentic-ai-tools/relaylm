@@ -297,17 +297,21 @@ def _start_router(
 
 
 _RESTS_ON = {
-    "quant_bits": "size estimated",
     "gpu_bandwidth": "GPU bandwidth guessed",
     "nominal_gpu_bandwidth": "GPU spec sheet",
 }
 
 
-def _rests_on(est: "Estimate") -> list[str]:
+def _size_note(arch: "ModelArchitecture") -> list[str]:
+    guessed = arch.approximate or arch.bits_source == "assumed"
+    return ["size estimated"] if guessed else []
+
+
+def _rests_on(arch: "ModelArchitecture", est: "Estimate") -> list[str]:
     """What a modeled range rests on, for the fit row (FS-005.3.21)."""
     if est.basis == "measured":
         return []
-    return [_RESTS_ON[a] for a in est.assumed if a in _RESTS_ON]
+    return [_RESTS_ON[a] for a in est.assumed if a in _RESTS_ON] + _size_note(arch)
 
 
 def _logged_speed(
@@ -1267,7 +1271,8 @@ def restore(
 def fit(
     models: list[str] = typer.Argument(
         None,
-        help="Models to check (Hub ids, folders or GGUF files); default: the catalog",
+        help="Models to check (Hub ids, catalog names, folders or GGUF files); "
+        "default: the catalog",
     ),
     as_json: bool = typer.Option(False, "--json", help="Print one JSON document"),
     model_dir: Path | None = typer.Option(
@@ -1316,14 +1321,19 @@ def fit(
     failures: list[tuple[str, str]] = []
     if models:
         archs = []
+        # `<model> <quant>` names exist only in the catalog, not on the Hub.
+        listed = {a.name: a for a in catalog.candidates() if " " in a.name}
         for name in models:
             try:
                 # Plan from the files that would be started: a local folder may be
                 # incomplete and a cached copy used, or a later split part named.
                 files = None
-                if os.path.exists(Path(name).expanduser()):
+                if os.path.exists(os.path.expanduser(name)):
                     roots = artifacts.search_roots(folder)
                     files = artifacts.local_artifact(name, roots)
+                elif name in listed:
+                    archs.append(listed[name])
+                    continue
                 archs.append(analyzer.analyze(name, files=files))
             except analyzer.AnalyzerError as exc:
                 failures.append((name, str(exc)))
@@ -1356,6 +1366,7 @@ def fit(
             row: dict[str, Any] = {
                 "model": arch.name,
                 "total_params_b": arch.total_params_b,
+                "size_estimated": bool(_size_note(arch)),
                 "on_disk": on_disk,
             }
             if not on_disk:
@@ -1392,13 +1403,14 @@ def fit(
     width = max([len(r[0].name) for r in rows] + [len(n) for n, _ in failures] + [5])
     for arch, plan, est, why, choice, reasons in rows:
         size = f"{arch.total_params_b:.1f}B"
+        note = "".join(f" ({n})" for n in _size_note(arch))
         if plan is None or est is None:
-            typer.echo(f"  {arch.name:<{width}}  {size:>7}  {why}")
+            typer.echo(f"  {arch.name:<{width}}  {size:>7}  {why}{note}")
             continue
         if not choice:
             typer.echo(
                 f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
-                "fits, but no backend can run it"
+                f"fits, but no backend can run it{note}"
             )
             for name, reason in reasons.items():
                 typer.echo(f"      {name}: {reason}")
@@ -1409,7 +1421,7 @@ def fit(
             tiers = "  ".join(
                 f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
             )
-            basis = ", ".join([est.basis, *_rests_on(est)])
+            basis = ", ".join([est.basis, *_rests_on(arch, est)])
             typer.echo(
                 f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
                 f"{backend.name:<8}  "
@@ -1515,7 +1527,7 @@ def _ami_folder(model_dir: Path | None, check: bool = True) -> Path:
     from relaylm.config.loader import load_config
 
     named = model_dir or (load_config().get("ami") or {}).get("model_dir")
-    folder = Path(named or Path.home() / ".cache" / "huggingface").expanduser()
+    folder = Path(os.path.expanduser(named or Path.home() / ".cache" / "huggingface"))
     if not check:
         return folder
     if not named:

@@ -471,7 +471,10 @@ guess, and the label names it. Memory bandwidths are peaks, so every range
 reads GPU and RAM at 60-85% of them, as decode reaches. `GPU spec sheet` means
 the GPU's published bandwidth was used, `GPU bandwidth
 guessed` for a GPU not in RelayLM's table, and `size estimated` when the model's
-quantization is unknown and no file size gives it, so it is sized at 16 bits.
+size or the memory it needs is an estimate: its quantization is unknown and no
+file size gives it (it is then sized at 16 bits), part of a split GGUF is
+missing, or its files do not fully describe it. `fit --json` has this as
+`size_estimated`.
 Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
