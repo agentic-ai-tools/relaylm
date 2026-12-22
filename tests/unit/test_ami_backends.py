@@ -341,6 +341,7 @@ def test_storage_needs_differ_by_backend(podman, monkeypatch, tmp_path):
     snap = hub / "models--Qwen--Qwen3-8B-AWQ" / "snapshots" / "abc"
     snap.mkdir(parents=True)
     (snap / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    (snap / "qwen36_meta.json").write_text("{}")  # as Colibrì's converter writes
     assert vllm.can_run(model, gpu_plan) is None  # cached: nothing to download
     assert coli.can_run(model, plan) is None
 

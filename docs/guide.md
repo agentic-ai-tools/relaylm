@@ -494,15 +494,26 @@ runs `coli serve` as a host process on port 8001, with the RAM budget and
 context from the plan. It listens on `127.0.0.1`, or, when the prompt router
 runs in a container, on the gateway address of RelayLM's `relaylm` container
 network, so the router can reach it. RelayLM never installs Colibrì or downloads its
-models. It needs Python 3.10 or newer as the `python3` on your `PATH`. If
-your distro's is older, put a current one in a virtual environment with
-[uv](https://docs.astral.sh/uv/) and activate it, then install Colibrì:
+models.
+
+To install it, you need Python 3.10 or newer as the `python3` on your
+`PATH`, and a C compiler. If your distro's Python is older, put a current
+one in a virtual environment with [uv](https://docs.astral.sh/uv/):
 
 ```bash
+sudo apt install build-essential   # make, gcc and OpenMP
 uv python install 3.14
 uv venv --python 3.14 ~/.venvs/colibri && source ~/.venvs/colibri/bin/activate
-git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh
+git clone https://github.com/JustVugg/colibri ~/colibri
+~/colibri/c/coli --version         # 2.4.0 or newer
 ```
+
+Don't run Colibrì's `./start-here.sh`: it runs `coli setup`, which asks you
+to pick a model, downloads it and serves it on port 8000. RelayLM picks the
+model. The first time `fit --start` runs a model family, RelayLM builds
+Colibrì's engine for it with `coli build`, which takes a few minutes and
+writes its output to `~/.config/relaylm/colibri.log`. That build runs on the
+CPU only; to use the GPU, build Colibrì for CUDA yourself.
 
 `coli` runs on the first `python3` on `PATH`, so activate that venv in the
 shell where you run `relaylm fit` and `fit --start` too.
@@ -516,16 +527,23 @@ Colibrì runs model files already on your disk; RelayLM never downloads them.
 `fit --start` finds them in this order:
 
 - A folder or GGUF file you pass, such as `relaylm fit ~/colibri-models/qwen36-35b --start`.
-  `coli setup` downloads a model for your hardware to `~/colibri-models`. It
-  also starts serving on port 8000, the port of RelayLM's model server, so stop
-  it with `coli stop --port 8000` before you run `relaylm setup` or
+  If you already ran `coli setup`, its model is in `~/colibri-models`. It
+  also serves that model on port 8000, the port of RelayLM's model server, so
+  stop it with `coli stop --port 8000` before you run `relaylm setup` or
   `fit --start`.
-- A Hugging Face id, such as `Qwen/Qwen3-30B-A3B`, or a catalog GGUF entry,
-  found in `ami.model_dir` (or `--model-dir`), `HF_HUB_CACHE`, `HF_HOME/hub`,
-  `~/.cache/huggingface/hub` or `~/.cache/huggingface/llama.cpp`. Download
-  one with `hf download Qwen/Qwen3-30B-A3B`, or
-  `hf download unsloth/Qwen3-235B-A22B-GGUF --include "*Q4_K_M*"` for a GGUF.
-  A download that has not finished is not used.
+- A catalog GGUF entry, such as `"unsloth/Qwen3-30B-A3B-GGUF Q4_K_M"`, or a
+  Hugging Face id, found in `ami.model_dir` (or `--model-dir`),
+  `HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub` or
+  `~/.cache/huggingface/llama.cpp`. Download one with
+  `hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*"`. A download
+  that has not finished is not used. If it fails with `Permission denied`,
+  see [Permission Denied in the Hugging Face
+  Cache](#permission-denied-in-the-hugging-face-cache).
+
+Prefer a GGUF. Colibrì's engine for Qwen3 and Qwen3.5 models (and Flint,
+Muse Spark and LFM3) doesn't read most of them as published on Hugging
+Face, only Qwen3.6-style checkpoints, so `fit` says when a downloaded
+folder needs a GGUF or Colibrì's converter instead.
 
 A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
 `model.colibri` next to the file when you made one, and otherwise runs
@@ -1233,6 +1251,26 @@ start at boot and restart after a crash.
 A model that `relaylm fit --start` started, such as Colibrì, doesn't restart
 either. Setup notices it no longer answers, says so, and routes without it;
 run `relaylm fit --start` again to bring it back.
+
+### Permission Denied in the Hugging Face Cache
+
+**Error**: `hf download` fails with `Permission denied` under
+`~/.cache/huggingface`.
+
+**Cause**: RelayLM's model containers run as root and share that folder.
+With Docker running containers as root (Docker Engine on Linux or in WSL2),
+the folder and the models the container downloads belong to root. Rootless
+Podman is not affected.
+
+**Solution**: give the folder back to your user. The containers can still
+write to it:
+
+```bash
+sudo chown -R "$USER": ~/.cache/huggingface
+```
+
+A model a container downloads later is root's again, so run it again if
+`hf download` fails on that model.
 
 ### Container Runtime Not Found
 
