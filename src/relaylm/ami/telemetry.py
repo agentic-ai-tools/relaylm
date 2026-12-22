@@ -18,7 +18,7 @@ from typing import Any
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.estimator import ESTIMATOR_VERSION, Calibration
 from relaylm.ami.planner import Plan
-from relaylm.ami.profiler import MemoryTopology
+from relaylm.ami.profiler import MemoryTopology, machine
 from relaylm.config.loader import CONFIG_DIR
 
 SCHEMA = 1
@@ -132,6 +132,13 @@ def _usable(
     return _exact_first(runs)
 
 
+def _same_machine(event: Mapping[str, Any], key: str) -> bool:
+    """Whatever the probe version: a new probe does not change what a run
+    measured (FS-007.3.25)."""
+    logged = event.get("hardware")
+    return isinstance(logged, str) and machine(logged) == machine(key)
+
+
 def latest_speed(
     models: Iterable[str],
     hardware: str,
@@ -143,8 +150,12 @@ def latest_speed(
     this hardware by `backend` with `policy`; bench events (no backend) never
     match."""
     names = {model_id(m) for m in models}
-    want = {"hardware": hardware, "backend": backend, "policy": policy}
-    runs = _usable(_events(), want, version, lambda e: e.get("model") in names)
+    want = {"backend": backend, "policy": policy}
+
+    def fits(e: dict[str, Any]) -> bool:
+        return e.get("model") in names and _same_machine(e, hardware)
+
+    runs = _usable(_events(), want, version, fits)
     return float(runs[-1]["decode_tps"]) if runs else None
 
 
@@ -174,6 +185,8 @@ class TelemetryHistory:
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
     ) -> float | None:
         def fits(e: dict[str, Any]) -> bool:
+            if not _same_machine(e, topology.key):
+                return False
             quant, cache = e.get("quant"), e.get("cache_gb")
             if quant is not None and quant != arch.quant[0]:
                 return False
@@ -181,17 +194,14 @@ class TelemetryHistory:
                 return True
             return bool(abs(cache - plan.cache_gb) <= CACHE_TOLERANCE * plan.cache_gb)
 
-        want = {
-            "hardware": topology.key,
-            "model": model_id(arch.name),
-            "context": plan.context,
-        }
+        want = {"model": model_id(arch.name), "context": plan.context}
         speeds = [e["decode_tps"] for e in self._runs(plan, want, fits)]
         return float(statistics.median(speeds[-5:])) if speeds else None
 
     def calibration(self, plan: Plan, topology: MemoryTopology) -> Calibration | None:
         """Corrections from this backend's last 5 usable runs of the policy on
-        this hardware, any model (FS-007.3.18); None without one."""
+        this hardware, any model (FS-007.3.18); None without one. The whole key
+        must match: a prediction rests on the figures of its probe version."""
         want = {"hardware": topology.key, "estimator_version": ESTIMATOR_VERSION}
         runs = self._runs(plan, want)[-5:]
 

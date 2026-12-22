@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -405,6 +406,11 @@ def _cache_key(model_dir: Path, gpu_names: list[str]) -> str:
     dev = device(model_dir)
     # Bump the version when a probe changes, so old results are measured again.
     return "|".join([_PROBE_VERSION, _cpu_model(), *gpu_names, str(dev)])
+
+
+def machine(key: str) -> str:
+    """A hardware key without its probe version: what a measured speed depends on."""
+    return re.sub(r"^v\d+\|", "", key)
 
 
 def _cache_entries() -> dict[str, Any]:

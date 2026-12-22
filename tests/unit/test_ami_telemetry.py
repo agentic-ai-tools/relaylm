@@ -330,3 +330,25 @@ def test_latest_speed_keeps_to_the_engine_version(log_dir):
     assert telemetry.latest_speed(*args, version="A") == 6.0
     assert telemetry.latest_speed(*args, version="B") is None
     assert telemetry.latest_speed(*args) == 6.0
+
+
+# FS-007.6.23
+def test_a_new_probe_version_keeps_measured_speeds(log_dir):
+    telemetry.record(_run(tps=6.0, model="org/M") | {"hardware": "v1|CPU|GPU|7"})
+    now = replace(topo(), key="v2|CPU|GPU|7")
+    assert _history().lookup(MODEL, PLAN, now) == 6.0
+    args = (["org/M"], now.key, "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args) == 6.0
+    # It was predicted from the old probe's figures: no correction for new ones.
+    assert _history().calibration(PLAN, now) is None
+    same = replace(now, key="v1|CPU|GPU|7")
+    assert _history().calibration(PLAN, same) is not None
+    for other in ("v2|CPU|GPU|8", "v2|CPU|7", "v2|v1|CPU|GPU|7"):
+        assert _history().lookup(MODEL, PLAN, replace(now, key=other)) is None
+
+
+# FS-007.6.23
+def test_a_line_without_a_readable_key_is_skipped(log_dir):
+    telemetry.record(_event(6.0) | {"hardware": None})
+    telemetry.record(_event(6.0) | {"hardware": 5})
+    assert _history().lookup(MODEL, PLAN, MACHINE) is None
