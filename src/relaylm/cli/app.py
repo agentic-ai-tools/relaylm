@@ -1284,7 +1284,7 @@ def fit(
         typer.echo("Use --start or --json, not both.", err=True)
         raise typer.Exit(code=2)
 
-    from relaylm.ami import analyzer, backends, catalog
+    from relaylm.ami import analyzer, artifacts, backends, catalog
     from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
     from relaylm.config.loader import load_config
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
@@ -1318,7 +1318,13 @@ def fit(
         archs = []
         for name in models:
             try:
-                archs.append(analyzer.analyze(name))
+                # Plan from the files that would be started: a local folder may be
+                # incomplete and a cached copy used, or a later split part named.
+                files = None
+                if os.path.exists(Path(name).expanduser()):
+                    roots = artifacts.search_roots(folder)
+                    files = artifacts.local_artifact(name, roots)
+                archs.append(analyzer.analyze(name, files=files))
             except analyzer.AnalyzerError as exc:
                 failures.append((name, str(exc)))
     else:

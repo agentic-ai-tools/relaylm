@@ -17,6 +17,8 @@ _LAYOUTS = (
     ("*.safetensors", "model.safetensors.index.json"),
     ("pytorch_model*.bin", "pytorch_model.bin.index.json"),
 )
+# Ends the reasons where nothing is missing, so no download would help.
+NAME_A_FILE = "name the GGUF file or model folder to run"
 _MAX_HEADER = 512 << 20  # Colibrì's own limit for a safetensors header
 
 
@@ -46,8 +48,8 @@ def find_artifact(model: str, roots: Sequence[Path]) -> tuple[Path | None, str |
     """
     why = None
     local = Path(model).expanduser()
-    if local.exists():
-        local = _first_part(local)
+    if os.path.exists(local):  # unlike Path.exists, never raises
+        local = first_part(local)
         why = problem(local, _split_dirs())
         if why is None:
             return local, None
@@ -65,11 +67,17 @@ def _split_dirs() -> list[Path]:
     return [Path(d.strip()) for d in named if d.strip()]
 
 
-def _cached(model: str, roots: Sequence[Path]) -> Iterator[Path]:
-    """What the caches hold under this name, complete or not, best first."""
+def hub_name(model: str) -> tuple[str, str]:
+    """(the Hub name holding `model`'s files, the quantization it asks for)."""
     name, _, quant = model.partition(" ")
     if quant and (spec := find(name)) and spec.gguf:
         name = spec.gguf.rsplit("/", 1)[0]  # the catalog's "<model> <quant>"
+    return name, quant
+
+
+def _cached(model: str, roots: Sequence[Path]) -> Iterator[Path]:
+    """What the caches hold under this name, complete or not, best first."""
+    name, quant = hub_name(model)
     parts = name.split("/")
     if len(parts) < 2:
         return
@@ -77,11 +85,11 @@ def _cached(model: str, roots: Sequence[Path]) -> Iterator[Path]:
     for root in roots:
         for snap in _snapshots(root / f"models--{org}--{repo}"):
             if file:
-                if (snap / file).is_file():
-                    yield _first_part(snap / file)
+                if os.path.isfile(snap / file):
+                    yield first_part(snap / file)
             elif quant:
                 yield from _ggufs(snap.rglob("*.gguf"), quant)
-            elif (snap / "config.json").is_file():
+            elif os.path.isfile(snap / "config.json"):
                 yield snap
         if quant:  # llama.cpp's own download cache
             yield from _ggufs(root.glob(f"{org}_{repo}_*.gguf"), quant)
@@ -94,7 +102,7 @@ def _snapshots(repo_dir: Path) -> Iterator[Path]:
     except OSError:
         main = ""
     snaps = repo_dir / "snapshots"
-    if main and (snaps / main).is_dir():
+    if main and os.path.isdir(snaps / main):
         yield snaps / main
     try:
         rest = [p for p in snaps.iterdir() if p.is_dir() and p.name != main]
@@ -106,22 +114,35 @@ def _snapshots(repo_dir: Path) -> Iterator[Path]:
 def _ggufs(files: Iterable[Path], quant: str) -> Iterable[Path]:
     """The GGUFs whose name carries `quant`, a split one as its first part."""
     named = (f for f in sorted(files) if quant.lower() in f.name.lower())
-    return dict.fromkeys(_first_part(f) for f in named)
+    return dict.fromkeys(first_part(f) for f in named)
 
 
-def _first_part(path: Path) -> Path:
+def first_part(path: Path) -> Path:
+    """The first part of a split GGUF, whose header describes the whole model;
+    any other path as it is."""
+    if not _SPLIT.search(path.name):
+        return path  # `.` and `/` have no name to replace
     return path.with_name(_SPLIT.sub(r"-00001-of-\2.gguf", path.name))
+
+
+def every_part(name: str) -> str | None:
+    """A pattern for all parts of a split GGUF, or None for any other name."""
+    return _SPLIT.sub(r"-*-of-\2.gguf", name) if _SPLIT.search(name) else None
 
 
 def problem(path: Path, elsewhere: Sequence[Path] = ()) -> str | None:
     """Why `path` is not a complete model folder or GGUF file, or None.
 
     `elsewhere`: more folders that may hold its safetensors files."""
-    if path.is_dir():
-        return _folder_problem(path, elsewhere)
-    if path.suffix != ".gguf":
-        return f"{path} is not a model folder or a GGUF file"
-    return _gguf_problem(path, path)
+    try:
+        if path.is_dir():
+            os.listdir(path)  # raises when the folder may not be read
+            return _folder_problem(path, elsewhere)
+        if path.suffix != ".gguf":
+            return f"{path} is not a model folder or a GGUF file; {NAME_A_FILE}"
+        return _gguf_problem(path, path)
+    except OSError:
+        return f"{path} cannot be read"
 
 
 def _gguf_problem(gguf: Path, where: Path) -> str | None:
@@ -134,8 +155,12 @@ def _gguf_problem(gguf: Path, where: Path) -> str | None:
         ]
         # `coli import` links an n-gram table shipped apart as the last part.
         if total > 1 and not parts[-1].is_file():
-            tables = ("*ngram*.gguf", "ngram/*ngram*.gguf")
-            if any(any(gguf.parent.glob(t)) for t in tables):
+            tables = {
+                t
+                for pattern in ("*ngram*.gguf", "ngram/*ngram*.gguf")
+                for t in gguf.parent.glob(pattern)
+            }
+            if any(_file_problem(t) is None for t in tables.difference(parts)):
                 parts.pop()
     return _files_problem(where, parts)
 
@@ -149,27 +174,30 @@ def _folder_problem(folder: Path, elsewhere: Sequence[Path]) -> str | None:
         except (OSError, ValueError, LookupError, TypeError):
             return f"{link} cannot be read"
     for pattern, index in _LAYOUTS:
-        present: dict[str, Path] = {}
-        for d in (folder, *elsewhere):
-            for f in d.glob(pattern):
-                present.setdefault(f.name, f)
+        present = {f.name: f for f in folder.glob(pattern)}
         try:
             listed = _listed(folder / index)
         except (OSError, ValueError, TypeError, AttributeError):
             return f"{folder / index} cannot be read"
-        files = [present.get(name, folder / name) for name in listed]
+        files = [_locate(folder / name, elsewhere) for name in listed]
         # Colibrì's converter names its shards out-*; an index that lists none
         # of the files beside them is the source checkpoint's.
         converted = any(n.startswith("out-") for n in present)
         if files and not (converted and not any(f.is_file() for f in files)):
             return _files_problem(folder, files)
         if present:
-            return _numbers_problem(folder, present) or _files_problem(
+            return _numbers_problem(folder, present, elsewhere) or _files_problem(
                 folder, list(present.values())
             )
     if any(folder.glob("*.gguf")) or any(folder.glob("*/*.gguf")):
-        return f"{folder} holds GGUF files, not a model folder; name the file to run"
+        return f"{folder} holds GGUF files, not a model folder; {NAME_A_FILE}"
     return f"{folder} has no model weights (.safetensors files or a GGUF)"
+
+
+def _locate(path: Path, elsewhere: Sequence[Path]) -> Path:
+    """`path`, or the file of that name on another drive when it is not there."""
+    copies = (d / path.name for d in elsewhere)
+    return next((f for f in (path, *copies) if f.is_file()), path)
 
 
 def _listed(index: Path) -> list[str]:
@@ -184,12 +212,19 @@ def _listed(index: Path) -> list[str]:
     return sorted(names)
 
 
-def _numbers_problem(folder: Path, names: Iterable[str]) -> str | None:
-    """Whether a `<stem>-<n>-of-<total>` sequence has gaps; some count from 0."""
+def _numbers_problem(
+    folder: Path, names: Iterable[str], elsewhere: Sequence[Path]
+) -> str | None:
+    """Whether a `<stem>-<n>-of-<total>` sequence has gaps; some count from 0.
+    A sequence begun in the folder may go on `elsewhere`."""
     found: dict[tuple[str, int], set[int]] = {}
     for name in names:
         if m := _NUMBERED.fullmatch(name):
             found.setdefault((m[1], int(m[3])), set()).add(int(m[2]))
+    for f in (f for d in elsewhere for f in d.glob("*.safetensors")):
+        m = _NUMBERED.fullmatch(f.name)
+        if m and (m[1], int(m[3])) in found and _file_problem(f) is None:
+            found[m[1], int(m[3])].add(int(m[2]))
     for (stem, total), numbers in found.items():
         if len(numbers) < total:
             return (

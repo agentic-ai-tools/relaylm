@@ -278,6 +278,33 @@ def test_incomplete_model_says_what_to_do(monkeypatch, tmp_path):
     assert "no model weights" in why and "`hf download org/m`" in why
 
 
+# FS-006.6.47
+def test_recovery_advice_fetches_what_is_missing(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+
+    def snapshot(repo, *files):
+        snap = tmp_path / "hub" / f"models--{repo.replace('/', '--')}/snapshots/abc"
+        for name in files:
+            (snap / name).parent.mkdir(parents=True, exist_ok=True)
+            (snap / name).write_text("GGUF")
+
+    snapshot("org/m-GGUF", "Q4/m-Q4_K_M-00001-of-00003.gguf", "config.json")
+    why = b.can_run(arch("org/m-GGUF/Q4/m-Q4_K_M-00001-of-00003.gguf"), STREAM)
+    assert '`hf download org/m-GGUF --include "Q4/m-Q4_K_M-*-of-00003.gguf"`' in why
+    # The catalog names a registry GGUF by its base model; the file is elsewhere.
+    snapshot("Qwen/Qwen3-8B-GGUF", "Qwen3-8B-Q4_K_M-00001-of-00002.gguf")
+    why = b.can_run(arch("Qwen/Qwen3-8B Q4_K_M"), STREAM)
+    assert '`hf download Qwen/Qwen3-8B-GGUF --include "*Q4_K_M*"`' in why
+    # Nothing is missing: name the file, never download the whole repo.
+    why = b.can_run(arch("org/m-GGUF"), STREAM)
+    assert "GGUF file" in why and "hf download" not in why
+    local = tmp_path / "ggufs"
+    local.mkdir()
+    (local / "m.gguf").write_text("GGUF")
+    why = b.can_run(arch(str(local)), STREAM)
+    assert "GGUF file" in why and "restore" not in why
+
+
 # FS-006.6.4
 def test_colibri_args(tmp_path):
     model_dir = tmp_path / "my models; rm -rf ~"

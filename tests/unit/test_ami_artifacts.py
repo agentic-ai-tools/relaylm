@@ -1,7 +1,9 @@
 import json
+import os
 
 import pytest
 
+from relaylm.ami.analyzer import AnalyzerError, analyze
 from relaylm.ami.artifacts import find_artifact, local_artifact, search_roots
 
 
@@ -128,6 +130,14 @@ def test_folder_without_weights_is_not_a_model(tmp_path):
     (only_config / "m-Q4_K_M.gguf").write_text("GGUF")
     assert "GGUF files" in find_artifact(str(only_config), [])[1]
     assert find_artifact("org/unknown", [tmp_path]) == (None, None)
+
+
+# FS-006.6.31
+def test_the_current_folder_is_a_name_too(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert "no model weights" in find_artifact(".", [])[1]
+    safetensors(tmp_path / "model.safetensors")
+    assert local_artifact(".", []) is not None
 
 
 # FS-006.6.32
@@ -285,3 +295,51 @@ def test_truncated_safetensors(tmp_path):
         assert "is cut short" in find_artifact(str(folder), [])[1]
     weights.write_bytes((2).to_bytes(8, "little") + b"[]")
     assert "model.safetensors cannot be read" in find_artifact(str(folder), [])[1]
+
+
+# FS-006.6.43: another model's shards in COLI_MODEL_DIRS change nothing
+def test_other_drives_only_supply_what_the_model_calls_for(monkeypatch, tmp_path):
+    drive = tmp_path / "drive2"
+    drive.mkdir()
+    monkeypatch.setenv("COLI_MODEL_DIRS", str(drive))
+    for name in SHARDS:
+        safetensors(drive / name)
+    config_only = model_dir(tmp_path / "a")
+    assert "no model weights" in find_artifact(str(config_only), [])[1]
+    begun = model_dir(tmp_path / "b", SHARDS[0])  # no index: its names call for 2
+    assert local_artifact(str(begun), []) == begun
+    (drive / SHARDS[0]).unlink()
+    single = model_dir(tmp_path / "c", "model.safetensors")
+    assert local_artifact(str(single), []) == single
+
+
+# FS-006.6.44
+def test_only_a_whole_separate_table_stands_in_for_the_last_part(tmp_path):
+    for i in (1, 2):
+        (tmp_path / f"my-ngram-m-0000{i}-of-00003.gguf").write_text("GGUF")
+    first = tmp_path / "my-ngram-m-00001-of-00003.gguf"
+    assert "00003-of-00003" in find_artifact(str(first), [])[1]
+    table = tmp_path / "table-ngram.gguf"
+    table.write_text("")
+    assert "00003-of-00003" in find_artifact(str(first), [])[1]
+    table.write_text("GGUF")
+    assert local_artifact(str(first), []) == first
+
+
+# FS-006.6.46
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permissions"
+)
+def test_unreadable_folder_is_a_reason(tmp_path):
+    folder = model_dir(tmp_path / "locked" / "m", "model.safetensors")
+    folder.chmod(0)
+    try:
+        found, why = find_artifact(str(folder), [])
+        assert found is None and why == f"{folder} cannot be read"
+        folder.parent.chmod(0)
+        assert find_artifact(str(folder), []) == (None, None)
+        with pytest.raises(AnalyzerError):
+            analyze(str(folder), offline=True)
+    finally:
+        folder.parent.chmod(0o755)
+        folder.chmod(0o755)

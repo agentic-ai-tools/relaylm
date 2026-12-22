@@ -387,6 +387,17 @@ def test_rate_limit_is_not_saved_as_no_card(hub):
 
 
 # FS-004.6.5
+# FS-006.6.45
+def test_a_later_hub_split_part_reads_the_first(monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        analyzer, "_cached_card", lambda model, offline: asked.append(model)
+    )
+    a = analyze("org/r/Q4/m-00002-of-00003.gguf")
+    assert asked == ["org/r/Q4/m-00001-of-00003.gguf"]
+    assert a.name == "org/r/Q4/m-00002-of-00003.gguf"
+
+
 def test_missing_local_gguf_is_a_clear_error(hub):
     with pytest.raises(AnalyzerError, match="models/typo.gguf"):
         analyze("models/typo.gguf")

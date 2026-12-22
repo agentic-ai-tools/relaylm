@@ -192,7 +192,7 @@ def machine(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: {})
     small = arch("org/Small-7B", total=7.0)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: small)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: small)
     # FS-007 benchmarks every start: fast enough here, logged to tmp.
     monkeypatch.setattr(telemetry, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(
@@ -241,7 +241,7 @@ def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_moe"}))
     big = arch(str(model_dir), total=700.0, resident=20.0, experts=256, per_token=8)
-    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, offline=False: big)
+    monkeypatch.setattr("relaylm.ami.analyzer.analyze", lambda n, **k: big)
     monkeypatch.setattr(
         profiler, "profile_topology", lambda d, refresh=False: topo(vram=0, ram=32)
     )

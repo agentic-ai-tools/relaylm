@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from relaylm.ami.artifacts import first_part
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.models.access import check_access, gated_help
 from relaylm.models.registry import ModelSpec, find, heuristic_spec
@@ -117,20 +118,26 @@ class ModelArchitecture:
         )
 
 
-def analyze(model: str, offline: bool = False) -> ModelArchitecture:
+def analyze(
+    model: str, offline: bool = False, files: Path | None = None
+) -> ModelArchitecture:
     """Architecture of a Hub id, a local model directory or a GGUF file.
 
     A Hub GGUF is named `<org>/<repo>/<file>.gguf`, as in the registry.
+    `files`: where the model's files are, when the name alone does not say.
     """
     if spec := find(model):
         return ModelArchitecture.from_spec(spec)
-    local = Path(model)
-    if local.is_file() and local.suffix == ".gguf":
+    local = files or Path(model)
+    if os.path.isfile(local) and local.suffix == ".gguf":
         with local.open("rb") as f:
             return _from_gguf(model, _read_gguf(f), local.stat().st_size)
-    if local.is_dir():
+    if os.path.isdir(local):
         return _from_card(model, _local_card(local))
-    card = _cached_card(model, offline)
+    # A split GGUF's first part describes the whole model.
+    head, slash, file = model.rpartition("/")
+    first = f"{head}{slash}{first_part(Path(file)).name}" if file else model
+    card = _cached_card(first, offline)
     if card is None:
         return ModelArchitecture.from_spec(heuristic_spec(model), approximate=True)
     if "gguf" in card:
