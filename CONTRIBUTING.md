@@ -62,7 +62,7 @@ the code you changed uses:
 |------|-----------|-------|
 | Podman or Docker | `relaylm setup`, the router, the e2e tests | `podman info` or `docker info` |
 | NVIDIA driver (and, in WSL2, the Windows CUDA on WSL driver) | vLLM, GPU llama.cpp, GPU numbers in `fit` | `nvidia-smi` |
-| Colibrì 2.4.0 or newer | `fit` plans on Colibrì, `fit --start` on it, `relaylm stop colibri` | `coli --version`, `coli doctor` |
+| Colibrì 2.4.0 or newer, Python 3.10+, `make` and `gcc` | `fit` plans on Colibrì, `fit --start` on it, `relaylm stop colibri` | `~/colibri/c/coli --version` |
 | OpenCode | the e2e routing tests | `opencode --version` |
 | A cloud provider key | tiers that go to the cloud | `relaylm providers list` |
 
@@ -72,36 +72,43 @@ the code you changed uses:
 behind `relaylm fit`'s disk-streaming plans. RelayLM never installs it, so
 install it yourself, on Linux or in WSL2 (not native Windows).
 
-Colibrì needs Python 3.10 or newer: `start-here.sh` and `coli` both run the
-first `python3` on `PATH`, and many distros ship an older one. Install a
-current Python with [uv](https://docs.astral.sh/uv/) and make it that
-`python3` with a virtual environment, instead of changing the system Python:
+Colibrì needs Python 3.10 or newer, because `coli` runs the first `python3`
+on `PATH` and many distros ship an older one, and a C compiler, because
+RelayLM builds Colibrì's engine. Install a current Python with
+[uv](https://docs.astral.sh/uv/) and make it that `python3` with a virtual
+environment, instead of changing the system Python:
 
 ```bash
+sudo apt install build-essential   # make, gcc and OpenMP
 uv python install 3.14
 uv venv --python 3.14 ~/.venvs/colibri
 source ~/.venvs/colibri/bin/activate
-python3 --version   # 3.14
+python3 --version                  # 3.14
 ```
 
-Then install Colibrì from the same shell:
+Then clone Colibrì from the same shell:
 
 ```bash
 git clone https://github.com/JustVugg/colibri ~/colibri
-cd ~/colibri && ./start-here.sh
-coli --version   # 2.4.0 or newer
+~/colibri/c/coli --version         # 2.4.0 or newer
 ```
 
-RelayLM runs `coli` directly, and `coli` uses whatever `python3` is on
-`PATH`, so activate the venv in every shell where you run `relaylm fit` or
-`relaylm fit --start`.
+Don't run `./start-here.sh`: it runs `coli setup`, which asks you to pick a
+model, downloads it and serves it on port 8000, and RelayLM is the one that
+picks the model. The first `relaylm fit --start` of a model family runs
+`coli build --model <folder>` (a CPU build, a few minutes; output in
+`~/.config/relaylm/colibri.log`). Before your first try, check the build on
+its own with `~/colibri/c/coli build` (the GLM engine).
+
+RelayLM runs `coli` directly, so activate the venv in every shell where you
+run `relaylm fit` or `relaylm fit --start`.
 
 RelayLM finds `coli` at `ami.colibri.path` in `config.yml`, then on `PATH`,
 then at `~/colibri/c/coli`. It also needs a model already on disk, on a
 local NVMe or SSD drive (not a network drive or `/mnt/c` in WSL2), for
-example `hf download Qwen/Qwen3-30B-A3B`. `coli setup` also serves on port
-8000, RelayLM's model server port: run `coli stop --port 8000` before
-`relaylm setup`.
+example `hf download Qwen/Qwen3-30B-A3B`. If you ran `coli setup` anyway, it
+serves on port 8000, RelayLM's model server port: run `coli stop --port 8000`
+before `relaylm setup`.
 
 Check that RelayLM sees it:
 

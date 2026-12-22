@@ -60,6 +60,7 @@ _VERSION = re.compile(r"colibri v?(\d+)\.(\d+)\.(\d+)\S*")
 _READY_TIMEOUT_S = 600.0
 _DOCTOR_TIMEOUT_S = 30.0
 _IMPORT_TIMEOUT_S = 600.0
+_BUILD_TIMEOUT_S = 1800.0
 _STOP_WAIT_S = 10.0
 
 
@@ -203,6 +204,7 @@ class ColibriBackend:
         self._proc: subprocess.Popen[bytes] | None = None
         self._version_out: tuple[str | None] | None = None  # read once
         self._warned = False
+        self._failed_builds: dict[Path, str] = {}  # one try per model per run
 
     @property
     def _pid_file(self) -> Path:
@@ -328,16 +330,20 @@ class ColibriBackend:
             # The import names the model type; refuse one Colibrì cannot run.
             if why := self._type_reason(_model_type(model), arch.name):
                 raise ValueError(why)
-        if why := self._doctor(model, plan):
+        why, unbuilt = self._doctor(model, plan)
+        if why:
             raise ValueError(f"Colibrì's doctor refuses {arch.name}: {why}")
+        if unbuilt:
+            self._build(model, arch.name)
         self.host, self.unroutable = bind_host(self.config)
         self._serving = (arch.name, plan.context, arch.total_params_b)
         args = colibri_args(plan, model, self.port, self.host)
         return LaunchSpec([str(self.coli), *args], {}, self.port)
 
-    def _doctor(self, model: Path, plan: Plan) -> str | None:
-        """Why `coli doctor` says Colibrì cannot run the model's family; None
-        when it passes or gives no verdict we can read (FS-006.3.22)."""
+    def _doctor(self, model: Path, plan: Plan) -> tuple[str | None, bool]:
+        """Why `coli doctor` says Colibrì cannot run the model's family (None
+        when it passes or gives no verdict we can read, FS-006.3.22), and
+        whether it says the family's engine is not built (FS-006.3.24)."""
         cmd = [str(self.coli), "doctor", "--json", "--model", str(model)]
         try:
             done = subprocess.run(
@@ -350,14 +356,46 @@ class ColibriBackend:
             )
             report = json.loads(done.stdout)
             if report["schema_version"] != 1:
-                return None
-            family = next(c for c in report["checks"] if c["id"] == "model.family")
+                return None, False
+            status = {c["id"]: c for c in report["checks"]}
+            unbuilt = status.get("engine.binary", {}).get("status") == "fail"
+            family = status["model.family"]
             if family["status"] != "fail":
-                return None
-            return str(family.get("summary") or "unknown model family")
+                return None, unbuilt
+            return str(family.get("summary") or "unknown model family"), False
         except (OSError, subprocess.SubprocessError, ValueError, LookupError,
-                TypeError, AttributeError, StopIteration):  # fmt: skip
-            return None
+                TypeError, AttributeError):  # fmt: skip
+            return None, False
+
+    def _build(self, model: Path, name: str) -> None:
+        """`coli build` the engine of the model's family (FS-006.3.24), its
+        output in the server log."""
+        if model in self._failed_builds:
+            raise RuntimeError(self._failed_builds[model])
+        # shortcut: plain `make`, so a CPU engine; build for CUDA when Colibrì's
+        # own backend choice (coli setup --backend) is reachable without setup.
+        print(f"Building Colibrì's engine for {name}, once; this takes minutes.")
+        self._log.parent.mkdir(parents=True, exist_ok=True)
+        with self._log.open("a", encoding="utf-8") as log:
+            try:
+                done = subprocess.run(
+                    [str(self.coli), "build", "--model", str(model)],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=_BUILD_TIMEOUT_S,
+                    check=False,
+                )
+                log.write(done.stdout + done.stderr)
+                lines = (done.stdout + done.stderr).strip().splitlines()
+                why = lines[-1] if lines else f"exit code {done.returncode}"
+                ok = done.returncode == 0
+            except subprocess.TimeoutExpired:
+                ok, why = False, f"no result after {_BUILD_TIMEOUT_S:.0f} s"
+        if not ok:
+            why = f"coli build for {name} failed: {why} (full output in {self._log})"
+            self._failed_builds[model] = why
+            raise RuntimeError(why)
 
     def start(
         self,

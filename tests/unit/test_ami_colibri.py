@@ -157,6 +157,14 @@ if args[0] == "doctor":
         f.write(" ".join(args) + "\\n")
     print(os.environ.get("DOCTOR_JSON", ""))
     sys.exit(0)
+if args[0] == "build":
+    with open(os.environ.get("BUILD_LOG", os.devnull), "a") as f:
+        f.write(" ".join(args) + "\\n")
+    print("make -C c qwen36")
+    if os.environ.get("BUILD_FAIL"):
+        print("fatal error: omp.h: No such file or directory", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(0)
 with open(os.environ.get("IMPORT_LOG", os.devnull), "a") as f:
     f.write(" ".join(args) + "\\n")
 if os.environ.get("IMPORT_FAIL"):
@@ -404,11 +412,46 @@ def test_capabilities_differ_by_version(monkeypatch, tmp_path):
     assert _backend(monkeypatch, tmp_path).version_warning() is None
 
 
-def _doctor_report(status, summary):
+def _doctor_report(status, summary, engine="pass"):
     check = {"id": "model.family", "status": status, "summary": summary}
+    summary = "engine is not built" if engine == "fail" else "ready"
+    built = {"id": "engine.binary", "status": engine, "summary": summary}
     report = {"schema_version": 1, "status": "error", "model": "m",
-              "mode": "standard", "checks": [check], "plan": None}  # fmt: skip
+              "mode": "standard", "checks": [check, built], "plan": None}  # fmt: skip
     return json.dumps(report)
+
+
+# FS-006.6.29: RelayLM builds the engine Colibrì's doctor says is missing
+def test_missing_engine_is_built_at_configure(monkeypatch, tmp_path):
+    monkeypatch.setenv("BUILD_LOG", str(tmp_path / "build.log"))
+    b = _backend(monkeypatch, tmp_path)
+    model = arch(str(_model_dir(tmp_path)))
+    monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen", engine="fail"))
+    assert _model_arg(b.configure(model, STREAM)).endswith("qwen3")
+    folder = tmp_path / "my models" / "qwen3"
+    assert (tmp_path / "build.log").read_text().splitlines() == [
+        f"build --model {folder}"
+    ]
+    assert "make -C c qwen36" in (tmp_path / "config" / "colibri.log").read_text()
+    monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen"))
+    b.configure(model, STREAM)  # built: no second build
+    assert len((tmp_path / "build.log").read_text().splitlines()) == 1
+
+
+# FS-006.6.29
+def test_failed_engine_build_says_why(monkeypatch, tmp_path):
+    monkeypatch.setenv("BUILD_FAIL", "1")
+    b = _backend(monkeypatch, tmp_path)
+    model = arch(str(_model_dir(tmp_path)))
+    monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen", engine="fail"))
+    with pytest.raises(RuntimeError, match="omp.h: No such file") as err:
+        b.configure(model, STREAM)
+    assert "colibri.log" in str(err.value)
+    monkeypatch.setenv("BUILD_LOG", str(tmp_path / "build.log"))
+    with pytest.raises(RuntimeError, match="omp.h"):
+        b.configure(model, STREAM)  # the next plan: no second try
+    assert not (tmp_path / "build.log").exists()
+    assert not (tmp_path / "config" / "colibri.pid").exists()
 
 
 # FS-006.6.27: `coli doctor` can refuse a model the version's row accepts
