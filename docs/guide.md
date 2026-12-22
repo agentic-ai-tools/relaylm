@@ -452,6 +452,14 @@ model the hardware fits, so you know what installing a backend or downloading
 the model would get you. In `--json`, each row has `backend` (or `null`) and
 `backend_problems`, and `largest_fit` names that bigger model.
 
+A row that says `speed unknown (not enough data)` can run here, but RelayLM
+could not measure the RAM, GPU or disk speed its estimate needs (a nearly full
+disk, for example) and has no earlier run to go by. It never counts as the
+largest useful model; `fit` names the largest such model on its own line when
+no useful model is as big. In `--json`, each row's `status` is `ok`,
+`speed_unknown`, `no_backend`, `does_not_fit` or `error`; rows without a speed
+also have `problem`, and `largest_speed_unknown` names that model.
+
 Disk speed is measured on the disk each model's files are on (found as
 Colibrì finds them, see below), or on `ami.model_dir`'s disk for a model not
 downloaded yet. A model already on disk needs no free space to stream from it.
@@ -486,7 +494,9 @@ under `/mnt/c` in WSL2. Native Windows is not supported yet.
 
 `relaylm fit --start` then starts the largest useful model on the backend and
 placement `fit` printed for it (on a tie between backends, vLLM, then
-llama.cpp, then Colibrì) and prints its OpenAI URL. When no backend can run any
+llama.cpp, then Colibrì) and prints its OpenAI URL. When no model is known to be
+useful but one can run at an unknown speed, it starts the largest of those and
+measures it, which may download the model first. When no backend can run any
 model, it says why for each backend and exits with an error. With the LiteLLM
 router, the model it starts becomes the router's `local` model, and the model
 `relaylm setup` serves stays reachable under its own name (see [Routing to the
@@ -617,8 +627,10 @@ on this machine can reach it, but other machines cannot.
 After `fit --start` starts a model, RelayLM measures it with three fixed
 prompts (none of your data) and keeps the median. If the model runs at under
 half the slowest predicted speed, or never becomes ready, RelayLM stops it and
-tries the next best backend and policy, up to three starts in all. It reads
-free memory again before each start.
+tries the next best backend and policy, up to three starts in all. A model
+whose speed was unknown is stopped only when it runs under
+`ami.min_tokens_per_s`; `fit` shows its measured speed from then on. RelayLM
+reads free memory again before each start.
 
 Measure any running OpenAI-compatible server yourself:
 

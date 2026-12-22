@@ -127,9 +127,24 @@ def test_slow_disks_do_not_stream(kind):
     assert plan_policies(MOE_700B, topo(kind=kind), CTX)["stream-experts"] is None
 
 
-# FS-005.6.2
-def test_unknown_read_speed_does_not_stream():
-    assert plan_policies(MOE_700B, topo(seq=None), CTX)["stream-experts"] is None
+class Ran:
+    """A history that measured every plan at 3 tok/s."""
+
+    def lookup(self, arch, plan, topology):
+        return 3.0
+
+    def calibration(self, plan, topology):
+        return None
+
+
+# FS-005.6.23
+def test_unknown_read_speed_streams_at_an_unknown_speed():
+    t = topo(seq=None)
+    plan = plan_policies(MOE_700B, t, CTX)["stream-experts"]
+    assert plan is not None
+    assert estimate(plan, MOE_700B, t) is None
+    ran = estimate(plan, MOE_700B, t, Ran())
+    assert ran.decode_tps == (3.0, 3.0) and ran.basis == "measured"
 
 
 # FS-005.6.3
@@ -474,3 +489,13 @@ def test_full_context_follows_the_calibration():
     est = estimate(plan, small, t, Calibrated(cal))
     kv_s = 1 / base.full_context_tps - 1 / base.decode_tps[0]
     assert 1 / est.full_context_tps == pytest.approx(0.064 + kv_s)
+
+
+# FS-005.6.24
+def test_plans_without_an_estimate_still_fit():
+    unknown = topo(ram_bw=None, gpu_bw=None)
+    plan, none = plan_best(DENSE_7B, unknown, CTX)
+    assert plan.policy == "all-gpu" and none is None
+    plan, known = plan_best(DENSE_7B, topo(gpu_bw=None), CTX)
+    assert plan.policy == "ram-resident" and known is not None
+    assert plan_best(DENSE_70B_FP16, unknown, CTX) is None

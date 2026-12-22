@@ -378,3 +378,137 @@ def test_fit_shows_the_speed_at_full_context(machine):
     assert 0 < row["full_context_tps"] < row["decode_tps"][0]
     text = _fit(machine).output
     assert f"), {row['full_context_tps']:.1f} at full context  load" in text
+
+
+@pytest.fixture
+def ran(machine, monkeypatch):
+    """Logs a run: ran(model, backend, policy, tok/s)."""
+    monkeypatch.setattr(telemetry, "CONFIG_DIR", machine["dir"] / "log")
+
+    def record(model, backend, policy, tps):
+        telemetry.record({"hardware": "", "model": model, "backend": backend,
+                          "policy": policy, "context": MIN_CONTEXT_TOKENS,
+                          "decode_tps": tps, "outcome": "ok"})  # fmt: skip
+
+    return record
+
+
+def _json(machine, *args):
+    result = _fit(machine, *args, "--json")
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    return data, {r["model"]: r for r in data["models"]}
+
+
+MID = arch("mid-30b", total=30.0)  # 15 GB: RAM, not an 8 GB GPU
+
+
+# FS-005.6.22
+@pytest.mark.parametrize(
+    "t, model, policy",
+    [
+        (topo(vram=0, ram=64, ram_bw=None), "dense-7b", "ram-resident"),
+        (topo(seq=None), "moe-700b", "stream-experts"),  # FS-005.6.23
+    ],
+)
+def test_a_measured_speed_needs_no_hardware_figure(machine, ran, t, model, policy):
+    machine["topo"], machine["backends"] = t, {"colibri": [policy]}
+    ran(model, "colibri", policy, 7.5)
+    data, rows = _json(machine)
+    row = rows[model]
+    assert (row["status"], row["backend"], row["basis"]) == (
+        "ok",
+        "colibri",
+        "measured",
+    )
+    assert row["decode_tps"] == [7.5, 7.5] and "problem" not in row
+    assert data["largest_useful"] == model
+    out = _fit(machine).output
+    assert f"Largest useful model: {model} on colibri, {policy}, 7.5-7.5" in out
+
+
+# FS-005.6.29
+def test_another_models_run_gives_no_speed(machine, ran):
+    machine["topo"] = topo(vram=0, ram=64, ram_bw=None)
+    machine["backends"] = {"colibri": ["ram-resident"]}
+    ran("other", "colibri", "ram-resident", 7.5)
+    assert _json(machine)[1]["dense-7b"]["status"] == "speed_unknown"
+
+
+# FS-005.6.25
+# FS-005.6.26
+def test_each_status_is_told_apart(machine, monkeypatch):
+    models = {m.name: m for m in (DENSE_7B, MID, MOE_700B, arch("huge", total=9e4))}
+
+    def fake_analyze(name, **k):
+        if name not in models:
+            raise analyzer.AnalyzerError("was not found")
+        return models[name]
+
+    monkeypatch.setattr(analyzer, "analyze", fake_analyze)
+    machine["topo"] = topo(vram=8, ram=64, ram_bw=None)
+    machine["backends"] = {"vllm": ["all-gpu"], "colibri": ["ram-resident"]}
+    _, rows = _json(machine, *models, "gone")
+    assert {n: r["status"] for n, r in rows.items()} == {
+        "dense-7b": "ok",
+        "mid-30b": "speed_unknown",
+        "moe-700b": "no_backend",
+        "huge": "does_not_fit",
+        "gone": "error",
+    }
+    assert {n: r.get("problem") for n, r in rows.items()} == {
+        "dense-7b": None,
+        "mid-30b": "not enough data",
+        "moe-700b": "not enough data",
+        "huge": "does not fit",
+        "gone": "was not found",
+    }
+    mid, moe = rows["mid-30b"], rows["moe-700b"]
+    assert (mid["backend"], mid["policy"]) == ("colibri", "ram-resident")
+    assert mid["ram_gb"] > 15 and mid["useful"] is False and mid["assumed"] == []
+    for key in ("decode_tps", "full_context_tps", "basis", "load_s"):
+        assert mid[key] is None and moe[key] is None
+    assert moe["backend"] is None and moe["backend_problems"]["vllm"] == "no"
+    lines = _fit(machine, *models).output.splitlines()
+    row = next(ln for ln in lines if "mid-30b" in ln)
+    assert "speed unknown (not enough data)" in row and "colibri" in row
+    at = next(i for i, ln in enumerate(lines) if "moe-700b" in ln)
+    assert "fits, but no backend can run it" in lines[at]
+    assert lines[at + 1] == "      vllm: no"
+
+
+# FS-005.6.27
+def test_the_largest_model_of_unknown_speed_is_named(machine, monkeypatch):
+    from dataclasses import replace
+
+    def use(*models):
+        monkeypatch.setattr(catalog, "candidates", lambda: list(models))
+        data, _ = _json(machine)
+        found = data["largest_useful"], data["largest_speed_unknown"]
+        return found, _fit(machine).output
+
+    machine["topo"] = topo(vram=8, ram=64, ram_bw=None)
+    machine["backends"] = {"vllm": ["all-gpu"], "colibri": ["ram-resident"]}
+    line = "Largest model of unknown speed: mid-30b on colibri, ram-resident "
+    hint = '(relaylm fit "mid-30b" --start measures it)'
+    found, out = use(MID)
+    assert found == (None, "mid-30b")
+    assert "No model is known to be useful on this machine (minimum 2 tok/s)" in out
+    assert line + hint in out
+    found, out = use(DENSE_7B, MID)
+    assert found == ("dense-7b", "mid-30b")
+    assert line + hint in out
+    found, out = use(replace(MID, max_context=4096))
+    assert found == (None, None) and "unknown speed:" not in out
+    # A useful model with more parameters: nothing to gain from measuring.
+    big = arch("big-40b", total=40.0, bits=1.0)  # 5 GB, on the GPU
+    found, out = use(big, MID)
+    assert found == ("big-40b", "mid-30b") and "unknown speed:" not in out
+
+
+# FS-005.6.28
+def test_a_model_faster_than_modeled_is_the_largest_fit(machine, ran):
+    ran("moe-700b", "colibri", "stream-experts", 3.0)
+    data, _ = _json(machine)
+    assert data["largest_useful"] == data["largest_fit"] == "moe-700b"
+    assert "Largest model this hardware fits" not in _fit(machine).output

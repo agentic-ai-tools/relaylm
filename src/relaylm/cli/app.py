@@ -1290,7 +1290,12 @@ def fit(
         raise typer.Exit(code=2)
 
     from relaylm.ami import analyzer, artifacts, backends, catalog
-    from relaylm.ami.planner import is_useful, largest_useful, plan_best, plan_policies
+    from relaylm.ami.planner import (
+        is_useful,
+        largest_speed_unknown,
+        largest_useful,
+        plan_best,
+    )
     from relaylm.config.loader import load_config
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
@@ -1307,13 +1312,12 @@ def fit(
     by_device = {profiler.device(folder): topo}  # one probe per disk
     engines = _engines(model_dir)
 
-    # (arch, hardware plan, its estimate, why none, backend's choice, reasons)
+    # (arch, hardware plan, its estimate, backend's choice, reasons)
     rows: list[
         tuple[
             ModelArchitecture,
             Plan | None,
             Estimate | None,
-            str,
             backends.Choice | None,
             dict[str, str],
         ]
@@ -1348,20 +1352,25 @@ def fit(
         # Hardware alone: modeled, since speeds belong to a backend (FS-005.3.19).
         best = plan_best(arch, here, MIN_CONTEXT_TOKENS)
         if best is None:
-            fits = any(plan_policies(arch, here, MIN_CONTEXT_TOKENS).values())
-            why = "not enough data" if fits else "does not fit"
-            rows.append((arch, None, None, why, None, {}))
+            rows.append((arch, None, None, None, {}))
         else:
             choice, reasons = backends.pick(arch, here, MIN_CONTEXT_TOKENS, engines)
-            rows.append((arch, best[0], best[1], "", choice, reasons))
+            rows.append((arch, *best, choice, reasons))
     # The largest model a backend here can run, and the largest the hardware fits.
-    runnable = {r[0].name: r[4] for r in rows if r[4]}
-    winner = largest_useful([(r[0], r[4][1], r[4][2]) for r in rows if r[4]], min_tps)
+    runnable = {r[0].name: r[3] for r in rows if r[3]}
+    run_rows = [(r[0], r[3][1], r[3][2]) for r in rows if r[3]]
+    winner = largest_useful(run_rows, min_tps)
+    unknown = largest_speed_unknown(run_rows)
     fit_winner = largest_useful([r[:3] for r in rows], min_tps)
+    # What a backend runs usefully fits, whatever was modeled (FS-005.3.31).
+    if winner and (
+        not fit_winner or winner[0].total_params_b >= fit_winner[0].total_params_b
+    ):
+        fit_winner = winner
 
     if as_json:
         out = []
-        for arch, plan, est, why, choice, reasons in rows:
+        for arch, plan, est, choice, reasons in rows:
             on_disk, free = space[arch.name]
             row: dict[str, Any] = {
                 "model": arch.name,
@@ -1371,42 +1380,48 @@ def fit(
             }
             if not on_disk:
                 row |= {"download_gb": arch.weights_gb, "free_gb": free}
-            if plan is None or est is None:
-                row["problem"] = why
+            if plan is None:
+                row |= {"status": "does_not_fit", "problem": "does not fit"}
             else:
                 if choice:
                     plan, est = choice[1], choice[2]
+                    row["status"] = "ok" if est else "speed_unknown"
                 else:
-                    row["backend_problems"] = reasons
+                    row |= {"status": "no_backend", "backend_problems": reasons}
+                if est is None:
+                    row["problem"] = "not enough data"
                 row |= {
                     "backend": choice[0].name if choice else None,
                     "policy": plan.policy,
-                    "decode_tps": list(est.decode_tps),
-                    "full_context_tps": est.full_context_tps,
-                    "basis": est.basis,
-                    "assumed": list(est.assumed),
-                    "load_s": est.load_s,
+                    "decode_tps": list(est.decode_tps) if est else None,
+                    "full_context_tps": est.full_context_tps if est else None,
+                    "basis": est.basis if est else None,
+                    "assumed": list(est.assumed) if est else [],
+                    "load_s": est.load_s if est else None,
                     "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
                     **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
                 }
             out.append(row)
-        out += [{"model": name, "problem": why} for name, why in failures]
+        out += [
+            {"model": name, "status": "error", "problem": why} for name, why in failures
+        ]
         doc = {
             "context": MIN_CONTEXT_TOKENS,
             "min_tokens_per_s": min_tps,
             "models": out,
             "largest_useful": winner[0].name if winner else None,
             "largest_fit": fit_winner[0].name if fit_winner else None,
+            "largest_speed_unknown": unknown[0].name if unknown else None,
         }
         typer.echo(json.dumps(doc, indent=2))
         return
 
     width = max([len(r[0].name) for r in rows] + [len(n) for n, _ in failures] + [5])
-    for arch, plan, est, why, choice, reasons in rows:
+    for arch, plan, est, choice, reasons in rows:
         size = f"{arch.total_params_b:.1f}B"
         note = "".join(f" ({n})" for n in _size_note(arch))
-        if plan is None or est is None:
-            typer.echo(f"  {arch.name:<{width}}  {size:>7}  {why}{note}")
+        if plan is None:
+            typer.echo(f"  {arch.name:<{width}}  {size:>7}  does not fit{note}")
             continue
         if not choice:
             typer.echo(
@@ -1417,18 +1432,21 @@ def fit(
                 typer.echo(f"      {name}: {reason}")
         else:
             backend, plan, est = choice
-            low, high = est.decode_tps
-            load = f"load {est.load_s:.0f}s" if est.load_s is not None else "load ?"
             tiers = "  ".join(
                 f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
             )
-            basis = ", ".join([est.basis, *_rests_on(arch, est)])
-            full = est.full_context_tps
-            at_full = f", {full:.1f} at full context" if full else ""
+            if est is None:
+                speed = f"speed unknown (not enough data){note}"
+            else:
+                low, high = est.decode_tps
+                basis = ", ".join([est.basis, *_rests_on(arch, est)])
+                full = est.full_context_tps
+                at_full = f", {full:.1f} at full context" if full else ""
+                load = f"{est.load_s:.0f}s" if est.load_s is not None else "?"
+                speed = f"{low:.1f}-{high:.1f} tok/s ({basis}){at_full}  load {load}"
             typer.echo(
                 f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
-                f"{backend.name:<8}  "
-                f"{low:.1f}-{high:.1f} tok/s ({basis}){at_full}  {load}  {tiers}"
+                f"{backend.name:<8}  {speed}  {tiers}"
             )
         on_disk, free = space[arch.name]
         if not on_disk and arch.weights_gb > free:
@@ -1447,17 +1465,23 @@ def fit(
             f"{low:.1f}-{high:.1f} tok/s"
         )
     else:
-        typer.echo(f"No model is useful on this machine (minimum {min_tps:g} tok/s)")
-    if (
-        fit_winner
-        and fit_winner[1]
-        and (not winner or fit_winner[0].name != winner[0].name)
-    ):
+        useful = "known to be useful" if unknown else "useful"
+        typer.echo(f"No model is {useful} on this machine (minimum {min_tps:g} tok/s)")
+    if unknown and (not winner or unknown[0].total_params_b > winner[0].total_params_b):
+        name = unknown[0].name
+        backend, plan, _ = runnable[name]
+        typer.echo(
+            f"Largest model of unknown speed: {name} on {backend.name}, "
+            f'{plan.policy} (relaylm fit "{name}" --start measures it)'
+        )
+    if fit_winner and fit_winner[1] and fit_winner is not winner:
         if slow := runnable.get(fit_winner[0].name):
-            why = (
-                f"a backend here runs it only as {slow[1].policy}, "
+            speed = (
                 f"{slow[2].decode_tps[0]:.1f} tok/s, under the minimum"
+                if slow[2]
+                else "at an unknown speed"
             )
+            why = f"a backend here runs it only as {slow[1].policy}, {speed}"
         else:
             why = "see its row for why it cannot run here"
         typer.echo(
@@ -1469,13 +1493,23 @@ def fit(
         "Prompt processing speed is not estimated."
     )
     if start:
-        if not winner:
-            # A model a backend runs too slowly has no reasons to show.
-            if fit_winner and fit_winner[0].name not in runnable:
-                problems = next(r[5] for r in rows if r[0] is fit_winner[0])
-                _no_backend(fit_winner[0].name, problems)
+        chosen = winner or unknown
+        if not chosen:
+            stuck = [r for r in rows if r[1] and not r[3]]
+            if fit_winner:
+                # A model a backend runs too slowly has no reasons to show.
+                stuck = [r for r in stuck if r[0] is fit_winner[0]]
+            if stuck:
+                top = max(stuck, key=lambda r: r[0].total_params_b)
+                _no_backend(top[0].name, top[4])
             raise typer.Exit(code=1)
-        _start_on_best_backend(winner[0], model_dir, MIN_CONTEXT_TOKENS, engines)
+        if not winner:
+            typer.echo(
+                f"The speed of {chosen[0].name} is unknown; starting it to measure it."
+            )
+        _start_on_best_backend(
+            chosen[0], model_dir, MIN_CONTEXT_TOKENS, engines, min_tps
+        )
 
 
 @app.command()
@@ -1702,9 +1736,11 @@ def _start_on_best_backend(
     model_dir: Path | None,
     context: int,
     engines: list[tuple[Any, Any]],
+    min_tps: float,
 ) -> None:
     """Start `arch` on the fastest backend; on a failed or slow start, stop it
-    and try the next best plan, up to `_START_ATTEMPTS` in all."""
+    and try the next best plan, up to `_START_ATTEMPTS` in all. A plan of
+    unknown speed is judged by `min_tps` (FS-007.3.24)."""
     from relaylm.ami import backends, estimator, telemetry
     from relaylm.ami import bench as ami_bench
     from relaylm.ami.backends.base import agent_refusal
@@ -1723,7 +1759,7 @@ def _start_on_best_backend(
         backend, plan, est = pick
         tried.add((backend.name, plan.policy))
         # Lenient: engine overhead, not bandwidth, limits a small model on a GPU.
-        expected = est.full_context_tps or est.decode_tps[0]
+        expected = (est.full_context_tps or est.decode_tps[0]) if est else 0.0
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
         warning = getattr(backend, "version_warning", None)
         if warning and (note := warning()):
@@ -1756,8 +1792,8 @@ def _start_on_best_backend(
                 "completion_tokens": result and result.completion_tokens,
                 "outcome": outcome,
                 # What the model predicted, so runs can calibrate it (FS-007.3.15).
-                "predicted_tps": est.modeled_tps and list(est.modeled_tps),
-                "modeled_io_s": est.io_s,
+                "predicted_tps": est and est.modeled_tps and list(est.modeled_tps),
+                "modeled_io_s": est and est.io_s,
                 "active_params_b": arch.active_params_b,
                 "estimator_version": estimator.ESTIMATOR_VERSION,
                 # What identifies a comparable run (FS-007.3.19).
@@ -1768,7 +1804,9 @@ def _start_on_best_backend(
             }
         )
         speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""
-        if outcome == "ok":
+        # Still logged as ok: it is a measurement, and `fit` shows it from now on.
+        under = est is None and tps is not None and tps < min_tps
+        if outcome == "ok" and not under:
             typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
             if refusal := agent_refusal(backend):
                 typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
@@ -1778,6 +1816,9 @@ def _start_on_best_backend(
             typer.echo(
                 f"Too slow{speed} (expected at least {expected:.1f}); stopping it."
             )
+        if under:
+            typer.echo(f"Under the minimum{speed} (minimum {min_tps:g}); stopping it.")
+            outcome = "under the minimum"
         backend.stop()
         attempts.append(f"  {backend.name} ({plan.policy}): {outcome}{speed}")
     typer.echo(f"No start of {arch.name} worked:", err=True)
