@@ -172,6 +172,7 @@ class Proxy:
             ) from exc
 
 
+_MAX_REFUSED_BYTES = 1 << 20  # read of a request that is refused anyway
 _CACHE_FIELDS = ("cache_read_input_tokens", "cache_creation_input_tokens")
 
 
@@ -291,6 +292,9 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
                 "AccessDeniedException",
                 "The RelayLM proxy answers only local SDK calls, not browsers.",
             )
+            # Windows drops the reply when a connection closes with input unread.
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(max(0, min(length, _MAX_REFUSED_BYTES)))
             self._send(err.status, err.body(), err.headers())
             return True
 

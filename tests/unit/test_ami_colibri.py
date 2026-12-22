@@ -231,6 +231,23 @@ def test_gguf_is_imported_once(monkeypatch, tmp_path):
     assert log == [f"import {gguf} --out {folder}"]
 
 
+# FS-006.6.51
+def test_an_import_the_user_made_is_used(monkeypatch, tmp_path):
+    monkeypatch.setenv("IMPORT_LOG", str(tmp_path / "imports.log"))
+    b = _backend(monkeypatch, tmp_path)
+    parts = [tmp_path / f"m-Q4_K_M-0000{i}-of-00002.gguf" for i in (1, 2)]
+    for path in (*parts, tmp_path / "v1.5.gguf"):
+        path.write_text("GGUF")
+    # `coli import` leaves the part number out of the folder's name.
+    for gguf, name in ((parts[0], "m-Q4_K_M"), (tmp_path / "v1.5.gguf", "v1.5")):
+        folder = tmp_path / f"{name}.colibri"
+        folder.mkdir()
+        (folder / "config.json").write_text('{"model_type": "qwen3_moe"}')
+        (folder / "gguf.json").write_text(json.dumps({"gguf": str(gguf)}))
+        assert _model_arg(b.configure(arch(str(gguf)), STREAM)) == str(folder)
+    assert not (tmp_path / "imports.log").exists()
+
+
 # FS-006.6.14
 def test_failed_import_leaves_nothing(monkeypatch, tmp_path):
     coli = _executable(tmp_path / "bin" / "coli", FAKE_IMPORT)

@@ -346,7 +346,8 @@ class ColibriBackend:
     def _imports(self, gguf: Path) -> tuple[Path, Path]:
         """Where `coli import` puts its folder by default, then where we do."""
         tag = hashlib.sha256(str(gguf.resolve()).encode()).hexdigest()[:8]
-        return gguf.with_suffix(".colibri"), (
+        stem = re.sub(r"(-00001-of-\d{5})?\.gguf$", "", gguf.name)  # as coli does
+        return gguf.with_name(f"{stem}.colibri"), (
             CONFIG_DIR / "colibri" / f"{gguf.stem}-{tag}.colibri"
         )
 

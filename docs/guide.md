@@ -556,7 +556,8 @@ Face, only Qwen3.6-style checkpoints, so `fit` says when a downloaded
 folder needs a GGUF or Colibrì's converter instead.
 
 A GGUF needs a Colibrì folder made by `coli import`. RelayLM uses
-`model.colibri` next to the file when you made one, and otherwise runs
+`model.colibri` next to the file when you made one (for a split GGUF, the name
+without `-00001-of-0000N`), and otherwise runs
 `coli import` itself the first time, into `~/.config/relaylm/colibri/`. The
 weights stay in the GGUF. If the import fails, `fit` shows coli's error and
 tries the next plan.
