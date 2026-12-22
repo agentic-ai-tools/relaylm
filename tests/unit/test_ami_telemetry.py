@@ -162,6 +162,14 @@ def test_record_keeps_the_prediction_and_no_text(log_dir):
     }  # fmt: skip
 
 
+# FS-007.6.21
+def test_a_run_limited_by_overhead_does_not_correct_other_models(log_dir):
+    telemetry.record(_run(tps=31.0, predicted=(80.0, 120.0)))
+    assert _cal() is None
+    telemetry.record(_run(tps=60.0, predicted=(80.0, 120.0)))
+    assert _cal().ratio == pytest.approx(0.6)
+
+
 # FS-007.6.12
 def test_calibration_ratio_from_another_model(log_dir):
     telemetry.record(_run(tps=4.0, predicted=(1.0, 3.0)))  # twice the midpoint

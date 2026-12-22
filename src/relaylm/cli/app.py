@@ -1382,6 +1382,7 @@ def fit(
                     "backend": choice[0].name if choice else None,
                     "policy": plan.policy,
                     "decode_tps": list(est.decode_tps),
+                    "full_context_tps": est.full_context_tps,
                     "basis": est.basis,
                     "assumed": list(est.assumed),
                     "load_s": est.load_s,
@@ -1422,10 +1423,12 @@ def fit(
                 f"{t.upper()} {plan.tier_gb(t):.1f} GB" for t in ("gpu", "ram", "nvme")
             )
             basis = ", ".join([est.basis, *_rests_on(arch, est)])
+            full = est.full_context_tps
+            at_full = f", {full:.1f} at full context" if full else ""
             typer.echo(
                 f"  {arch.name:<{width}}  {size:>7}  {plan.policy:<14}  "
                 f"{backend.name:<8}  "
-                f"{low:.1f}-{high:.1f} tok/s ({basis})  {load}  {tiers}"
+                f"{low:.1f}-{high:.1f} tok/s ({basis}){at_full}  {load}  {tiers}"
             )
         on_disk, free = space[arch.name]
         if not on_disk and arch.weights_gb > free:
@@ -1719,6 +1722,8 @@ def _start_on_best_backend(
             raise typer.Exit(code=1)
         backend, plan, est = pick
         tried.add((backend.name, plan.policy))
+        # Lenient: engine overhead, not bandwidth, limits a small model on a GPU.
+        expected = est.full_context_tps or est.decode_tps[0]
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
         warning = getattr(backend, "version_warning", None)
         if warning and (note := warning()):
@@ -1735,7 +1740,7 @@ def _start_on_best_backend(
             costs = _turn_costs(before, profile() if profile else None)
             tps, ttft = result.decode_tps, result.ttft_s
             # An estimated speed may stop a start too; the output says so.
-            outcome = "too_slow" if tps < est.decode_tps[0] / 2 else "ok"
+            outcome = "too_slow" if tps < expected / 2 else "ok"
         except (RuntimeError, OSError, ValueError) as exc:
             typer.echo(f"{backend.name} did not start: {exc}", err=True)
         telemetry.record(
@@ -1770,8 +1775,9 @@ def _start_on_best_backend(
             _route_started(backend, tps)
             return
         if outcome == "too_slow":
-            low = est.decode_tps[0]
-            typer.echo(f"Too slow{speed} (expected at least {low:.1f}); stopping it.")
+            typer.echo(
+                f"Too slow{speed} (expected at least {expected:.1f}); stopping it."
+            )
         backend.stop()
         attempts.append(f"  {backend.name} ({plan.policy}): {outcome}{speed}")
     typer.echo(f"No start of {arch.name} worked:", err=True)

@@ -369,3 +369,12 @@ def test_a_shadowed_cached_model_is_sized_from_the_cache(machine, monkeypatch):
     want = analyzer.analyze(str(snap)).total_params_b
     assert want != analyzer.analyze("org/m").total_params_b
     assert _sized(_fit(machine, "org/m", "--json")) == ("org/m", want, True)
+
+
+# FS-005.6.21
+def test_fit_shows_the_speed_at_full_context(machine):
+    out = _fit(machine, "--json").output
+    row = next(r for r in json.loads(out)["models"] if r["model"] == "dense-7b")
+    assert 0 < row["full_context_tps"] < row["decode_tps"][0]
+    text = _fit(machine).output
+    assert f"), {row['full_context_tps']:.1f} at full context  load" in text

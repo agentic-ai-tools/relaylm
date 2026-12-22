@@ -108,6 +108,17 @@ def test_slow_server_is_too_slow(machine, monkeypatch):
     assert _outcomes(machine) == ["too_slow"]
 
 
+# FS-007.6.20
+def test_a_small_model_under_its_empty_context_range_is_kept(machine, monkeypatch):
+    _use(monkeypatch, Stub("vllm", ["all-gpu"], "http://a/v1"))
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    est = estimator.Estimate((80.0, 120.0), 10.0, "modeled", full_context_tps=40.0)
+    monkeypatch.setattr(estimator, "estimate", lambda *a, **k: est)
+    _speeds(monkeypatch, {"http://a/v1": 31.0})
+    assert _fit_start(machine).exit_code == 0
+    assert _outcomes(machine) == ["ok"]
+
+
 # FS-007.6.4
 def test_server_that_never_answers_is_failed_start(machine, monkeypatch):
     srv = streaming_server(models=False)

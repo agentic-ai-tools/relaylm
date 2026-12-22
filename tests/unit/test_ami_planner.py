@@ -443,3 +443,34 @@ def test_a_spec_sheet_gpu_still_beats_slower_measured_ram():
     # Measured RAM is a peak read too: 200 GB/s RAM never outruns a 288 GB/s GPU.
     t = topo(vram=16.0, ram=64.0, gpu_bw=288.0, ram_bw=200.0)
     assert plan_best(DENSE_7B, t, CTX)[0].policy == "all-gpu"
+
+
+# FS-005.6.21
+def test_the_range_is_for_an_empty_context():
+    # 0.64 GB of weights beside a 2 GB KV cache, as benchmarked at 46-51 tok/s.
+    small = arch("small", total=0.64, bits=8.0)
+    t = topo(vram=0, ram_bw=50.0)
+    plan = plan_policies(small, t, CTX)["ram-resident"]
+    kv = small.kv_bytes_per_token() * CTX / 1e9
+    est = estimate(plan, small, t)
+    assert est.decode_tps == pytest.approx((30 / 0.64, 42.5 / 0.64))
+    assert est.full_context_tps == pytest.approx(30 / (0.64 + kv))
+    assert est.modeled_tps == est.decode_tps  # what a benchmark compares with
+    row = (small, plan, est)
+    assert est.full_context_tps < 20 < est.decode_tps[0]
+    assert largest_useful([row], 20.0) == row
+
+
+# FS-005.6.21
+def test_full_context_follows_the_calibration():
+    small = arch("small", total=0.64, bits=8.0)
+    t = topo(vram=0, ram_bw=50.0)
+    plan = plan_policies(small, t, CTX)["ram-resident"]
+    base = estimate(plan, small, t)
+    scaled = estimate(plan, small, t, Calibrated(Calibration(ratio=2.0)))
+    assert scaled.full_context_tps == pytest.approx(2 * base.full_context_tps)
+    # Compute measured on short prompts holds no KV read, so that adds on top.
+    cal = Calibration(compute_s_per_b=0.1)
+    est = estimate(plan, small, t, Calibrated(cal))
+    kv_s = 1 / base.full_context_tps - 1 / base.decode_tps[0]
+    assert 1 / est.full_context_tps == pytest.approx(0.064 + kv_s)
