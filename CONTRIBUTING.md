@@ -7,7 +7,7 @@ Thank you for your interest in contributing to RelayLM! This guide will help you
 1. **Clone the repository**:
 
    ```bash
-   git clone https://github.com/john-agentic-ai-tools/relaylm.git
+   git clone https://github.com/agentic-ai-tools/relaylm.git
    cd relaylm
    ```
 

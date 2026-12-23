@@ -37,13 +37,13 @@ Add the `cloud` extra for the [local cloud stack](docs/guide.md#local-cloud-stac
 Or from source:
 
 ```bash
-uv tool install git+https://github.com/john-agentic-ai-tools/relaylm.git
+uv tool install git+https://github.com/agentic-ai-tools/relaylm.git
 ```
 
 Or run straight from a local checkout, without installing:
 
 ```bash
-git clone https://github.com/john-agentic-ai-tools/relaylm.git
+git clone https://github.com/agentic-ai-tools/relaylm.git
 cd relaylm
 uv run relaylm setup
 ```

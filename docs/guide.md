@@ -82,7 +82,7 @@ Avoid a bare `pip install relaylm` into your system Python.
 ### From source
 
 ```bash
-uv tool install git+https://github.com/john-agentic-ai-tools/relaylm.git
+uv tool install git+https://github.com/agentic-ai-tools/relaylm.git
 ```
 
 ### Verify installation
