@@ -33,9 +33,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/john-agentic-ai-tools/relaylm"
-Repository = "https://github.com/john-agentic-ai-tools/relaylm"
-Issues = "https://github.com/john-agentic-ai-tools/relaylm/issues"
+Homepage = "https://github.com/agentic-ai-tools/relaylm"
+Repository = "https://github.com/agentic-ai-tools/relaylm"
+Issues = "https://github.com/agentic-ai-tools/relaylm/issues"
 
 [project.scripts]
 relaylm = "relaylm.cli.app:app"

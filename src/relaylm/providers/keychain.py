@@ -20,7 +20,7 @@ def _ensure_fallback_dir() -> None:
 
 
 DOCS_URL = (
-    "https://github.com/john-agentic-ai-tools/relaylm/blob/main/docs/guide.md"
+    "https://github.com/agentic-ai-tools/relaylm/blob/main/docs/guide.md"
     "#managing-secrets"
 )
 

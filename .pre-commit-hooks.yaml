@@ -1,5 +1,5 @@
 # Lets a project use RelayLM's leak check as a pre-commit hook:
-#   - repo: https://github.com/john-agentic-ai-tools/relaylm
+#   - repo: https://github.com/agentic-ai-tools/relaylm
 #     rev: <tag>
 #     hooks:
 #       - id: relaylm-cloud-check
