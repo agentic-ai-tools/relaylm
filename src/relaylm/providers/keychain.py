@@ -1,3 +1,4 @@
+import contextlib
 import os
 import stat
 import sys
@@ -38,11 +39,23 @@ def _to_keyring(service: str, key: str) -> bool:
 
 def store_key(service: str, key: str) -> None:
     """Keep `key` in the system credential manager, or else in an owner-only
-    file; `plaintext_warning` tells the developer about the file."""
+    file; `plaintext_warning` tells the developer about the file. RuntimeError
+    when the manager keeps an older key, which `get_key` would go on using."""
     key_path = KEYCHAIN_FALLBACK_DIR / service
     if _to_keyring(service, key):
         key_path.unlink(missing_ok=True)  # an older plaintext copy
         return
+    if _keyring_module is not None:
+        with contextlib.suppress(Exception):
+            _keyring_module.delete_password(service, "api_key")
+        old = None
+        with contextlib.suppress(Exception):
+            old = _keyring_module.get_password(service, "api_key")
+        if old is not None and old != key:
+            raise RuntimeError(
+                f"The system credential manager kept the old key for {service}. "
+                "Unlock it, or delete that entry there, and try again."
+            )
     _ensure_fallback_dir()
     # Create owner-only from the start (no world-readable window).
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

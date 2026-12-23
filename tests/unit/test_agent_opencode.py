@@ -163,3 +163,18 @@ def test_our_default_moves_with_cloud(home):
     opencode.apply(URL, KEY)  # no cloud: local
     r = opencode.apply(URL, KEY, auto_context=1_000_000)
     assert json.loads(r.path.read_text())["model"] == "relaylm/relaylm-auto"
+
+
+def test_a_linked_file_stays_a_link(home):
+    real = home / "dotfiles" / "opencode.json"
+    real.parent.mkdir()
+    real.write_text("{}")
+    link = _cfg(home) / "opencode.json"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(real)
+    except OSError:
+        pytest.skip("this Windows account may not create links")
+    opencode.apply(URL, KEY)
+    assert link.is_symlink()
+    assert "relaylm" in json.loads(real.read_text())["provider"]

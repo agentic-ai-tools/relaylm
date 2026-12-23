@@ -573,3 +573,16 @@ class TestEndpoints:
         with patch.object(litellm, "resolve_specs") as guess:
             litellm.router_inputs("org/Big", {}, 32768, params_b=700.0)
         guess.assert_not_called()
+
+
+def test_a_failed_download_keeps_the_old_router(mgr: litellm.LiteLLMManager) -> None:
+    rows = [("cur", "running", "stale")]
+    with (
+        patch.object(litellm, "list_managed_containers", return_value=rows),
+        patch.object(litellm, "image_exists", return_value=False),
+        patch.object(litellm, "pull_image", return_value=1),
+        patch.object(litellm, "remove_container") as rm,
+        pytest.raises(RuntimeError, match="Failed to pull"),
+    ):
+        mgr.reconcile({"model_list": []}, {})
+    rm.assert_not_called()

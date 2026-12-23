@@ -1,6 +1,7 @@
 import copy
 import getpass
 import os
+import subprocess
 import sys
 import time
 from enum import StrEnum
@@ -193,6 +194,7 @@ def _router_endpoints(
     if fresh:
         endpoints.register(fresh)
         kept.append(fresh)
+    kept = [r for r in kept if r.router_url]  # `stop` alone needs the others
     models = config.get("models") or []
     if models and not any(_is_setups(r) for r in kept):
         port = (config.get("router") or {}).get("vllm_port", 8000)
@@ -362,7 +364,13 @@ def _refresh_router(
     workers = router_cfg.get("workers")
     # Keys are not in the reuse signature, so a rotated key needs a new
     # container.
-    LiteLLMManager(rt, port=router_port, host=host, workers=workers).remove()
+    old = LiteLLMManager(rt, port=router_port, host=host, workers=workers)
+    try:
+        old.ensure_image()
+        old.remove()
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        return False
     started = _start_router(
         rt,
         router_port,
@@ -763,7 +771,12 @@ def setup(
         if manager is None:
             running = native_mod.vllm_active()
         else:
-            running = any(c.status == "running" for c in manager.find_existing())
+            try:
+                existing = manager.find_existing()
+            except RuntimeError as exc:
+                typer.echo(f"Error: {exc}", err=True)
+                raise typer.Exit(code=1) from exc
+            running = any(c.status == "running" for c in existing)
         saved_specs = resolve_specs(saved[:1])
         # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
         # can't move to llama.cpp: pick afresh, reconcile replaces the container.
@@ -870,7 +883,7 @@ def setup(
     free_vram_gb = hardware.primary_gpu_vram_free_gb
 
     windows: dict[str, Any]
-    if native:
+    if manager is None or rt is None:  # --native
         endpoint, windows = _install_native(
             selected_specs,
             hardware,
@@ -881,7 +894,6 @@ def setup(
             bind=bind,
         )
     else:
-        assert manager is not None and rt is not None
 
         def _measure_free_vram() -> float:
             # Called after old containers are removed, so their VRAM counts as free.
@@ -1021,7 +1033,11 @@ def setup(
 
         endpoint = manager.endpoint_url
         if router == "none":
-            LiteLLMManager(rt, port=router_port).remove()
+            try:
+                LiteLLMManager(rt, port=router_port).remove()
+            except RuntimeError as exc:
+                typer.echo(f"Error: {exc}", err=True)
+                raise typer.Exit(code=1) from exc
         else:
             typer.echo("Starting prompt router (LiteLLM)...")
             from relaylm.container.vllm import running_context
@@ -1078,11 +1094,13 @@ def setup(
     from relaylm.agents.detector import run_autoconfig
 
     if router == "none":
-        from relaylm.agents import claude_code
+        from relaylm.agents import claude_code, jsonfile
 
         cc = config.get("agents", {}).get("claude-code", {})
         cc_file, saved = cc.get("config_file"), cc.get("backup_file")
-        if cc_file and claude_code.remove(
+        if cc_file and jsonfile.blocked(Path(cc_file)):
+            typer.echo(f"Could not edit {cc_file}: {jsonfile.BY_HAND}.", err=True)
+        elif cc_file and claude_code.remove(
             Path(cc_file), Path(saved) if saved else None
         ):
             typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
@@ -1157,7 +1175,11 @@ def add(
         )
         raise typer.Exit(code=2)
 
-    ProviderManager().add_provider(name, resolved_key, base_url, model)
+    try:
+        ProviderManager().add_provider(name, resolved_key, base_url, model)
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     typer.echo(f"Provider '{name}' configured.")
     if key is not None and os.isatty(0):  # typed by a person, not a script
         typer.secho(
@@ -1226,7 +1248,7 @@ def list_cmd() -> None:
 
 @config_app.command()
 def show() -> None:
-    """Print current configuration (secrets masked)."""
+    """Print current configuration. API keys are never stored in it."""
     from relaylm.config.loader import load_config
 
     config = load_config()
@@ -1668,28 +1690,37 @@ def stop(
         typer.echo("Nothing that relaylm fit --start started is running.")
         return
     gone = []
+    failed = False
     for r in targets:
-        if r.backend == "colibri":
-            backends.get_backend("colibri").stop()
-        elif r.container_id:
-            rt = config.get("container_runtime", "docker")
-            stop_container(rt, r.container_id)
-            remove_container(rt, r.container_id)
-        else:
-            typer.echo(f"{r.model} was started by `relaylm setup`; it keeps running.")
+        try:
+            if r.backend == "colibri":
+                backends.get_backend("colibri").stop()
+            elif r.container_id:
+                # A record from before `runtime` was kept has only the config.
+                rt = r.runtime or config.get("container_runtime") or "docker"
+                stop_container(rt, r.container_id)
+                remove_container(rt, r.container_id)
+            else:
+                typer.echo(
+                    f"{r.model} was started by `relaylm setup`; it keeps running."
+                )
+                continue
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            typer.echo(f"Could not stop {r.model} on {r.backend}: {exc}", err=True)
+            failed = True  # still registered, so the next `stop` finds it
             continue
         typer.echo(f"Stopped {r.model} on {r.backend}.")
         gone.append(r)
-    if not gone:
-        return
     endpoints.unregister(gone)
     router = config.get("router") or {}
-    if router.get("type") != "litellm":
-        return
-    if config.get("install") == "native":
+    if router.get("type") != "litellm" or not any(r.router_url for r in gone):
+        pass  # the router never knew them
+    elif config.get("install") == "native":
         typer.echo(_NATIVE_ADVICE)
     elif not _refresh_router(config, router.get("local_tok_s")):
         typer.echo("The router was not updated.", err=True)
+        failed = True
+    if failed:
         raise typer.Exit(code=1)
 
 
@@ -1697,22 +1728,22 @@ _START_ATTEMPTS = 3
 
 
 def _route_started(backend: Any, tok_s: float | None, estimated: bool = False) -> None:
-    """Register what `backend` serves and rebuild the router around it, the
-    latest started being its local model (FS-010.3.5)."""
+    """Register what `backend` serves, so `stop` finds it, and rebuild the router
+    around it, the latest started being its local model (FS-010.3.5)."""
+    from relaylm.ami import endpoints
     from relaylm.config.loader import load_config
 
     config = load_config()
+    served = backend.served()
+    if served is not None:
+        endpoints.register(served)  # first: nothing below may lose the server
     if (config.get("router") or {}).get("type") != "litellm":
         return
-    served = backend.served()
-    if served is None:
+    if served is None or served.router_url is None:
         why = getattr(backend, "unroutable", None) or "it reports no endpoint"
         typer.echo(f"The router cannot reach it: {why}.")
         return
     if config.get("install") == "native":
-        from relaylm.ami import endpoints
-
-        endpoints.register(served)
         typer.echo(_NATIVE_ADVICE)
     elif not _refresh_router(config, tok_s, fresh=served, estimated=estimated):
         typer.echo("The model runs, but the router was not updated.", err=True)
@@ -1842,7 +1873,12 @@ def _start_on_best_backend(
         except ami_bench.UnmeasurableError as exc:
             typer.echo(f"The speed could not be measured: {exc}.")
             outcome = "unmeasured"
-        except (RuntimeError, OSError, ValueError) as exc:
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as exc:
             typer.echo(f"{backend.name} did not start: {exc}", err=True)
         telemetry.record(
             {
@@ -1892,7 +1928,10 @@ def _start_on_best_backend(
         if under:
             typer.echo(f"Under the minimum{speed} (minimum {min_tps:g}); stopping it.")
             outcome = "under the minimum"
-        backend.stop()
+        try:
+            backend.stop()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            typer.echo(f"Could not stop {backend.name}: {exc}", err=True)
         attempts.append(f"  {backend.name} ({plan.policy}): {outcome}{speed}")
     typer.echo(f"No start of {arch.name} worked:", err=True)
     typer.echo("\n".join(attempts), err=True)
@@ -2124,7 +2163,11 @@ def _use_team_server(config: dict[str, Any], url: str) -> None:
     if not run.server_accepts(url, key):
         typer.echo(f"Error: the server at {url} rejected that key.", err=True)
         raise typer.Exit(code=1)
-    store_key(run.TEAM_KEY_SERVICE, key)
+    try:
+        store_key(run.TEAM_KEY_SERVICE, key)
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     save_config({**config, "cloud": {"server": url}})
     typer.echo(
         f"Using the shared RelayLM server at {url}: your app's calls reach it "

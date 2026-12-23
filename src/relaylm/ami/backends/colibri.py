@@ -506,12 +506,15 @@ class ColibriBackend:
         raise RuntimeError(f"coli did not start: {last or 'no output'}")
 
     def _register(self, pid: int) -> None:
-        if self._serving is None or self.unroutable:
+        if self._serving is None:
             return
         name, context, params_b = self._serving
         url = self.endpoint()
+        # Without a router now, a later one runs in a container: no loopback.
+        routed = (self.config.get("router") or {}).get("type") == "litellm"
+        router_url = url if routed and not self.unroutable else None
         self._served = InferenceEndpoint(
-            self.name, name, served_id(url) or name, url, url,
+            self.name, name, served_id(url) or name, url, router_url,
             context, params_b, time.time(), pid,
         )  # fmt: skip
 
@@ -535,17 +538,16 @@ class ColibriBackend:
             pid = int(self._pid_file.read_text())
         except (OSError, ValueError):
             return
-        if self._alive(pid) and self.coli is not None:
+        if self._alive(pid):
             # coli's own stop also ends its engine, which a plain kill orphans.
-            try:
-                subprocess.run(
-                    [str(self.coli), "stop", "--port", str(self.port)],
-                    capture_output=True,
-                    timeout=60,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                pass
+            if self.coli is not None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(
+                        [str(self.coli), "stop", "--port", str(self.port)],
+                        capture_output=True,
+                        timeout=60,
+                        check=False,
+                    )
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 if not self._wait_gone(pid):
                     with contextlib.suppress(ProcessLookupError):

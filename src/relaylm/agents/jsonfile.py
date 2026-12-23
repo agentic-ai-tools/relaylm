@@ -47,9 +47,22 @@ def read(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def blocked(path: Path) -> bool:
+    """True when `path` holds RelayLM settings that `read` finds unsafe to edit."""
+    return read(path) is None and '"relaylm' in path.read_text(encoding="utf-8")
+
+
+BY_HAND = (
+    "it has comments or is not plain JSON. Delete the settings that mention "
+    "relaylm by hand (for Claude Code, also ANTHROPIC_BASE_URL and "
+    "ANTHROPIC_AUTH_TOKEN)"
+)
+
+
 def write(path: Path, data: dict[str, Any], name: str) -> Path | None:
     """Back up ``path`` (if it exists), then write ``data`` atomically.
     Returns the backup path."""
+    path = path.resolve()  # a link (dotfiles) stays one: write what it points to
     saved = None
     # The file holds the router key: keep its mode, owner-only when new.
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600

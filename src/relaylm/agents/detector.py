@@ -486,14 +486,18 @@ def run_autoconfig(
     )
 
 
-def _revert_agent_files(agents: dict[str, Any]) -> None:
+def _revert_agent_files(agents: dict[str, Any]) -> dict[str, Any]:
     """Undo only what RelayLM wrote into each agent file: edits the developer
-    made since are kept."""
-    from relaylm.agents import claude_code, opencode
+    made since are kept. Returns the entries whose file cannot be edited."""
+    from relaylm.agents import claude_code, jsonfile, opencode
 
+    skipped = {}
     for name, entry in agents.items():
         target = entry.get("config_file") if isinstance(entry, dict) else None
         if not target:
+            continue
+        if jsonfile.blocked(Path(target)):
+            skipped[name] = entry
             continue
         saved = entry.get("backup_file")
         backup = Path(saved) if saved else None  # a missing file reads as {}
@@ -501,17 +505,29 @@ def _revert_agent_files(agents: dict[str, Any]) -> None:
             opencode.remove(Path(target), backup)
         elif name == "claude-code":
             claude_code.remove(Path(target), backup)
+    return skipped
 
 
 def revert_autoconfig() -> RevertResult:
+    from relaylm.agents.jsonfile import BY_HAND
+
     config = load_config()
-    pre = config.pop(PRE_AUTOCONFIG, None)
+    pre = config.get(PRE_AUTOCONFIG)
     if pre is None and not config.get("agents"):
         return RevertResult(
             success=False,
             message="No autoconfig backup found. Run `relaylm autoconfig` first.",
         )
-    _revert_agent_files(config.get("agents") or {})
+    if skipped := _revert_agent_files(config.get("agents") or {}):
+        config["agents"] = skipped  # so the next revert tries these again
+        save_config(config)
+        files = ", ".join(e["config_file"] for e in skipped.values())
+        return RevertResult(
+            success=False,
+            message=f"Could not edit {files}: {BY_HAND}, "
+            "then run `relaylm autoconfig revert` again.",
+        )
+    config.pop(PRE_AUTOCONFIG, None)
     # Configs from before PRE_AUTOCONFIG existed: no agents section is the undo.
     previous = (pre or {}).get("agents")
     if previous:

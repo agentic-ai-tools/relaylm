@@ -610,7 +610,9 @@ the others are reachable by their model name, for example
 - If the local server dies between two commands, `relaylm-auto` sends prompts
   to your cloud provider; `local` returns an error and never leaves the machine.
 - `relaylm stop [colibri|vllm|llamacpp]` stops the servers `fit --start`
-  started (all of them without an argument) and rebuilds the router. The
+  started (all of them without an argument), also ones the router does not
+  use, and rebuilds the router. If a server cannot be stopped, it says so,
+  exits 1 and finds that server again next time. The
   server `relaylm setup` runs keeps running; run `relaylm setup` again to make
   it the `local` model again.
 - With `--team --native`, `fit --start` and `stop` print the
@@ -1151,7 +1153,7 @@ replaces that section on later runs; the file still passes `cloud check`.
 relaylm config show
 ```
 
-This prints your current configuration with secrets masked.
+This prints your current configuration. API keys are never stored in it.
 
 ### Configuration File Location
 

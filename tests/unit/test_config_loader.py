@@ -1,3 +1,5 @@
+import pytest
+
 from relaylm.config.loader import CONFIG_DIR, load_config, save_config
 
 
@@ -16,3 +18,12 @@ class TestSaveAndLoadConfig:
         config = {"version": 1}
         save_config(config)
         assert CONFIG_DIR.exists()
+
+
+def test_broken_yaml_names_the_file_and_line(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "config.yml"
+    path.write_text("version: 1\nrouter: {type: litellm\nmodels: [")
+    monkeypatch.setattr("relaylm.config.loader.CONFIG_PATH", path)
+    with pytest.raises(SystemExit) as exc:
+        load_config()
+    assert str(path) in str(exc.value) and "line 3" in str(exc.value)

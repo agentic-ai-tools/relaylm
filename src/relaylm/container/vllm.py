@@ -252,8 +252,13 @@ def compute_config_signature(
 
 
 def running_context(runtime: str) -> int | None:
-    """Context window of our running model server, read from its arguments."""
-    for cid, status, _ in list_managed_containers(runtime):
+    """Context window of our running model server, read from its arguments;
+    None when it cannot be read."""
+    try:
+        containers = list_managed_containers(runtime)
+    except RuntimeError:
+        return None
+    for cid, status, _ in containers:
         if status != "running":
             continue
         args = container_args(runtime, cid)
@@ -497,10 +502,11 @@ class VLLMManager:
                     "Pass --yes, or stop the existing container manually."
                 )
 
+        # First, so a failed download leaves the old server running.
+        self.ensure_image(on_progress=on_pull_progress)
         for c in existing:
             self.shutdown(c.id)
 
-        self.ensure_image(on_progress=on_pull_progress)
         new_id, resolved = self.start_container(
             specs,
             gpu=gpu,

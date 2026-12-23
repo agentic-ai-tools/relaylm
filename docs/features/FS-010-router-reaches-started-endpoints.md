@@ -52,24 +52,26 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
   - `model`: the name RelayLM knows the model by.
   - `model_id`: the first id the server lists at `GET /v1/models`.
   - `host_url`: the OpenAI URL as this machine reaches it.
-  - `router_url`: the OpenAI URL as the router reaches it.
+  - `router_url`: the OpenAI URL as the router reaches it, or `None` when it cannot.
   - `context`: the context window in tokens, or `None`.
   - `params_b`: total parameters in billions, or `None`.
   - `started_at`: a Unix time.
   - `pid`: a host process id, or `None`.
   - `container_id`: a container that `fit --start` created, or `None`.
+  - `runtime`: the program running that container (`podman` or `docker`), or `None`.
 
   The module imports no backend and no router.
 - **FS-010.3.2** The registry is `endpoints.json` in the config directory, a JSON list of endpoints holding at most one per `host_url`. `register` replaces the record with the same `host_url`. `unregister` removes records. Every write goes to a temporary file in the same folder and is then renamed over the old file. An unreadable or malformed file reads as an empty registry.
-- **FS-010.3.3** After a successful `start`, `served()` returns that backend's `InferenceEndpoint`. Before `start`, after `stop`, and when the router cannot reach the server (FS-010.3.4), it returns `None`. It replaces the `served_model` attribute.
+- **FS-010.3.3** After a successful `start`, `served()` returns that backend's `InferenceEndpoint`. Before `start` and after `stop`, it returns `None`. When the router cannot reach the server (FS-010.3.4), its `router_url` is `None`. It replaces the `served_model` attribute.
   - `model_id` is read from `/v1/models`; if that read fails, it falls back to `model`.
   - `ContainerBackend`: `router_url` is `http://relaylm-vllm:8000/v1`, and `container_id` is set only for a container it created.
   - `ColibriBackend`: `pid` is the process it started, and `context` and `params_b` come from the plan and the analyzed model.
 - **FS-010.3.4** Colibrì's bind address:
   - When the router is a container (`router.type: litellm` and `install` is not `native`), `coli serve` binds the gateway address of the `relaylm` container network, and `router_url` uses that address. The address is used only when `<runtime> network inspect` reports it and this host can bind a socket to it. A LAN address is never used.
-  - With no router, or a native router, it binds `127.0.0.1`, and `router_url` equals `host_url`.
-  - When the container router has no usable gateway, Colibrì still starts on `127.0.0.1`, as before this spec. It is not registered, `unroutable` holds the reason, and `fit --start` prints `The router cannot reach it: <reason>.`
-- **FS-010.3.5** After `relaylm fit --start` has an `ok` benchmark (FS-007), and the router is LiteLLM, the started backend's endpoint is registered.
+  - With a native router, it binds `127.0.0.1`, and `router_url` equals `host_url`.
+  - With no router, it binds `127.0.0.1`, and `router_url` is `None`: a router set up later runs in a container, which cannot reach that address.
+  - When the container router has no usable gateway, Colibrì still starts on `127.0.0.1`, as before this spec. Its `router_url` is `None`, `unroutable` holds the reason, and `fit --start` prints `The router cannot reach it: <reason>.`
+- **FS-010.3.5** After `relaylm fit --start` keeps a server running (FS-007), its endpoint is registered, whatever the router, and before anything else that can fail, so that `relaylm stop` finds it. When the router is LiteLLM and `router_url` is set:
   - Container router: the router is rebuilt with the measured speed, the way FS-008.3.6 refreshes it, and `routing.local_tiers` is validated before the running router is removed.
   - Native router: it prints the `sudo relaylm setup --team --native --yes` advice instead.
 
@@ -78,6 +80,7 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
 - **FS-010.3.7** Each router build (by setup, `providers add`, `fit --start` or `stop`) takes the live endpoints. The output names each dropped record as `Dropped <model> on <backend>: it no longer answers.`
   - A stored record is live when its `host_url` answers `/v1/models` with its `model_id`, and, when it has a `pid`, that process is still `coli serve` (FS-006.3.6).
   - Records that are not live are removed from the registry.
+  - A live record with no `router_url` stays registered and is left out of the router config.
   - The record being registered by this command counts as live without a check, since the native server may not be up yet.
   - When the registry holds no record for setup's server (an install from before this spec), setup's model from `config.models[0]` is used, as before, with `started_at` 0.
 - **FS-010.3.8** The router config built from the live endpoints:
@@ -92,7 +95,9 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
   - An endpoint with a `container_id` has that container stopped and removed.
   - Setup's endpoint (no `container_id`) is left running, and the output says so.
 
-  Stopped endpoints are unregistered. A container router is then rebuilt; a native router gets the setup advice. With nothing registered, the command prints `Nothing that relaylm fit --start started is running.` and exits 0.
+  The container is stopped with the record's `runtime`; a record without one uses `container_runtime` from the config, then `docker`. When a server cannot be stopped, the output says why, its record stays, and the command exits 1 after handling the others.
+
+  Stopped endpoints are unregistered. When the router used one of them, a container router is then rebuilt; a native router gets the setup advice. With nothing registered, the command prints `Nothing that relaylm fit --start started is running.` and exits 0.
 - **FS-010.3.11** A measured speed (FS-008.3.9) belongs to the endpoint it was measured on. The router saves `router.local_tok_s_for`, that endpoint's `host_url`, with `router.local_tok_s`. A rebuild with no newly started endpoint (`providers add`, `stop`, a rebuild that drops a dead endpoint) reuses the saved speed only when the primary is that endpoint, or, when `local_tok_s_for` is unset (a config from before this spec), when the primary is setup's; otherwise it passes `None`.
 
 ## 4. Design
@@ -128,10 +133,10 @@ The router reads only `InferenceEndpoint` values, never a backend.
 ## 6. Acceptance criteria
 
 - **FS-010.6.1** Verifies FS-010.3.3, FS-010.3.5, FS-010.3.8. With a fake Colibrì at 6 tok/s and a container router, `fit --start` registers a Colibrì endpoint. The router config's `local` points at its `router_url` with `hosted_vllm/<model_id>`, and its context and parameters choose the tiers.
-- **FS-010.6.2** Verifies FS-010.3.5. When Colibrì fails to start or is too slow, nothing is registered and the router is not rebuilt.
+- **FS-010.6.2** Verifies FS-010.3.5. When Colibrì fails to start or is too slow, nothing is registered and the router is not rebuilt. With no router, with a router that cannot reach the server, and with a bad `routing.*` setting, the running server is registered.
 - **FS-010.6.3** Verifies FS-010.3.7, FS-010.3.9. A registered endpoint that no longer answers is removed at the next build and named in the output. `local-auto` has a cloud fallback; `local` has none.
 - **FS-010.6.4** Verifies FS-010.3.8. A vLLM endpoint on 8000 and a Colibrì endpoint on 8001 serving different models both appear. `local` points at the most recently started one, and the other is reachable by its model name. `cloud_models` lists only the cloud provider.
-- **FS-010.6.5** Verifies FS-010.3.10. `relaylm stop colibri` stops Colibrì, unregisters it and rebuilds the router without it. Setup's endpoint is left running and stays registered.
+- **FS-010.6.5** Verifies FS-010.3.10. `relaylm stop colibri` stops Colibrì, unregisters it and rebuilds the router without it. Setup's endpoint is left running and stays registered. A container that cannot be removed stays registered and the command exits 1.
 - **FS-010.6.6** Verifies FS-010.3.7. With a record whose pid is still `coli serve` and that answers with its model id, a later build keeps it and starts no process. When the pid belongs to another program, the record is dropped.
 - **FS-010.6.7** Verifies FS-010.3.4. With a container router and a gateway this host can bind, `colibri_args` binds the gateway and `router_url` uses it. With no gateway, it binds `127.0.0.1` and `fit --start` says the router cannot reach it.
 - **FS-010.6.8** Verifies FS-010.3.2, FS-010.3.8. Registering the same `host_url` twice keeps one record. A malformed file reads as empty. With only setup's endpoint, the config equals the FS-001.6.8 fixture.
@@ -160,3 +165,4 @@ None. FS-008.3.6's "only the router's own model" rule is replaced in behaviour b
 - 2026-12-20: created and approved (decisions above).
 - 2026-12-20: implemented. FS-010.6.9 (manual, on WSL2 with Colibrì) is not yet run.
 - 2026-12-21: added FS-010.3.11 and FS-010.6.10. `stop`, or a rebuild that dropped a dead endpoint, had routed setup's model with the gone server's measured speed.
+- 2026-12-23: every kept server is registered, `router_url` can be `None`, and records hold their `runtime` (FS-010.3.1, 3.3 to 3.5, 3.7, 3.10). `stop` had missed servers the router did not use, and had reported a failed stop as done.

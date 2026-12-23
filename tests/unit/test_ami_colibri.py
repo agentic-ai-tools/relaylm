@@ -660,3 +660,11 @@ def test_no_usable_gateway_keeps_loopback(monkeypatch, tmp_path, gateway):
     launch = b.configure(arch(str(_model_dir(tmp_path))), STREAM)
     assert launch.args[launch.args.index("--host") + 1] == "127.0.0.1"
     assert "relaylm container network" in b.unroutable
+    try:
+        b.start(launch, poll=0.2)
+        ep = b.served()
+        b.coli = None  # uninstalled since: `stop` must still end the server
+    finally:
+        b.stop()
+    assert ep.router_url is None and ep.pid  # registered, but never routed
+    assert not colibri.is_ours(ep.pid)

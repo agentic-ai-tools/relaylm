@@ -88,3 +88,23 @@ def test_warning_names_the_files_and_the_risk_to_agents(own_dir) -> None:
     assert "#managing-secrets" in text
     delete_key(TEST_SERVICE)
     assert keychain.plaintext_warning() is None
+
+
+class _ReadOnlyVault(_Vault):
+    def set_password(self, service: str, user: str, key: str) -> None:
+        raise RuntimeError("denied")
+
+
+def test_a_refused_write_never_leaves_the_old_key_in_use(own_dir, monkeypatch) -> None:
+    from relaylm.providers import keychain
+
+    vault = _ReadOnlyVault()
+    vault.items[TEST_SERVICE, "api_key"] = "old"
+    monkeypatch.setattr(keychain, "_keyring_module", vault)
+    store_key(TEST_SERVICE, "new")
+    assert get_key(TEST_SERVICE) == "new"
+
+    vault.items[TEST_SERVICE, "api_key"] = "old"
+    monkeypatch.setattr(vault, "delete_password", vault.set_password, raising=False)
+    with pytest.raises(RuntimeError, match="kept the old key"):
+        store_key(TEST_SERVICE, "newer")

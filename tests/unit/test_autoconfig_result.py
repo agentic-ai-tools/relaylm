@@ -165,6 +165,20 @@ class TestAgentFiles:
             "permissions": {"allow": ["Bash(ls)"]},
         }
 
+    def test_revert_says_when_a_file_cannot_be_edited(self, env):
+        _router()
+        detector.run_autoconfig(claude_code=True)
+        oc, cc = _oc(env), env / ".claude" / "settings.json"
+        plain = oc.read_text()
+        oc.write_text("// mine\n" + plain)
+        result = detector.revert_autoconfig()
+        assert not result.success and str(oc) in result.message
+        assert "ANTHROPIC_BASE_URL" not in cc.read_text()  # the other one is done
+        assert list(load_config()["agents"]) == ["opencode"]
+        oc.write_text('// mine\n{"theme": "dark"}')  # cleaned up by hand
+        assert detector.revert_autoconfig().success
+        assert "agents" not in load_config()
+
     def test_revert_undoes_only_autoconfig_in_relaylm_config(self, env):
         _router()
         detector.run_autoconfig()

@@ -1,4 +1,6 @@
+import dataclasses
 import json
+import subprocess
 import sys
 import time
 from unittest.mock import MagicMock, patch
@@ -333,10 +335,11 @@ def test_unreachable_colibri_runs_but_is_not_routed(routed, monkeypatch):
     _, router = routed
     stub_reason = "no gateway for the relaylm network"
     monkeypatch.setattr(Stub, "unroutable", stub_reason, raising=False)
-    result = _started(monkeypatch, served=None, name="colibri")
+    served = dataclasses.replace(_ep(), router_url=None)
+    result = _started(monkeypatch, served=served, name="colibri")
     assert result.exit_code == 0, result.output
     assert f"The router cannot reach it: {stub_reason}" in result.output
-    assert endpoints.load() == []
+    assert endpoints.load() == [served]
     router.reconcile.assert_not_called()
 
 
@@ -877,3 +880,63 @@ def test_an_event_count_does_not_replace_a_reliable_speed(routed, monkeypatch, l
     assert config["router"]["local_tok_s"] == (30.0 if logged else 4.0)
     args = ([BIG], topo().key, "colibri", "stream-experts")
     assert telemetry.latest_speed(*args) == (30.0 if logged else 4.0)
+
+
+# FS-010.6.2
+def test_every_kept_server_is_registered(routed, monkeypatch):
+    config, router = routed
+    config["router"] = {"type": "none"}
+    assert _started(monkeypatch, served=_ep()).exit_code == 0
+    assert [e.host_url for e in endpoints.load()] == [GATEWAY_URL]
+    router.reconcile.assert_not_called()
+
+    # Unreachable for the router: kept for `stop`, never routed.
+    config["router"] = {"type": "litellm", "port": 4100, "vllm_port": 8000}
+    config["models"] = [{"name": SETUP}]
+    lost = dataclasses.replace(_ep(url="http://127.0.0.1:8001/v1"), router_url=None)
+    endpoints.unregister(endpoints.load())
+    result = _started(monkeypatch, served=lost, name="colibri")
+    assert "The router cannot reach it" in result.output
+    router.reconcile.assert_not_called()
+    assert cli._refresh_router(config, None)
+    assert endpoints.load() == [lost]
+    assert BIG not in _local(router)[1]
+
+    # A bad setting stops the router update, not the record.
+    endpoints.unregister([lost])
+    config["routing"] = {"local_tiers": "SIMPLE"}
+    assert _started(monkeypatch, served=_ep()).exit_code == 1
+    assert [e.host_url for e in endpoints.load()] == [GATEWAY_URL]
+
+
+# FS-010.6.5
+def test_a_failed_stop_is_reported_and_kept(routed, monkeypatch):
+    config, router = routed
+    config["container_runtime"] = None  # as a native install saves it
+    ep = _ep("vllm", container_id="c1", runtime="podman")
+    endpoints.register(ep)
+    calls = []
+
+    def docker(cmd, code, err):
+        calls.append(cmd[:2])
+        return subprocess.CompletedProcess(cmd, code, "", err)
+
+    monkeypatch.setattr(subprocess, "run", lambda c, **k: docker(c, 1, "daemon down"))
+    result = runner.invoke(app, ["stop"])
+    assert result.exit_code == 1
+    assert "daemon down" in result.output and "Stopped" not in result.output
+    assert endpoints.load() == [ep]
+    router.reconcile.assert_not_called()
+    assert calls == [["podman", "stop"], ["podman", "rm"]]
+
+    monkeypatch.setattr(subprocess, "run", lambda c, **k: docker(c, 0, ""))
+    monkeypatch.setattr(cli, "_refresh_router", lambda *a: True)
+    assert runner.invoke(app, ["stop"]).exit_code == 0
+    assert endpoints.load() == []
+
+
+def test_a_failed_router_download_keeps_the_running_router(routed):
+    config, router = routed
+    router.ensure_image.side_effect = RuntimeError("offline")
+    assert not cli._refresh_router(config, None)
+    router.remove.assert_not_called()
