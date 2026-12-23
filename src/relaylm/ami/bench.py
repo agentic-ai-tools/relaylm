@@ -7,6 +7,7 @@ them. Tokens are counted from the server's own figures when it gives them.
 
 import http.client
 import json
+import math
 import statistics
 import time
 import urllib.request
@@ -22,6 +23,12 @@ PROMPTS = (
 )
 # Token sources, most exact first; `stream_events` counts events as tokens.
 SOURCES = ("server_timings", "usage", "stream_events")
+# Text that arrives faster than this was buffered: its timing says nothing.
+MIN_WINDOW_S = 0.1
+
+
+class UnmeasurableError(RuntimeError):
+    """The server answered in full, but nothing times its decode (FS-007.3.30)."""
 
 
 @dataclass(frozen=True)
@@ -34,14 +41,17 @@ class BenchResult:
 
 
 def _count(value: Any) -> float | None:
-    """A positive number from a server's JSON, else None."""
-    ok = isinstance(value, int | float) and not isinstance(value, bool) and value > 0
-    return float(value) if ok else None
+    """A finite positive number from a server's JSON, else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if value > 0 and math.isfinite(value) else None
 
 
 def _one(
     url: str, model: str, prompt: str, tokens: int, timeout: float
-) -> tuple[float, float, str, int]:
+) -> tuple[float, float, str, int] | None:
+    """Time to first token, decode speed, token source and token count; None
+    when the reply is complete but nothing times it."""
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -57,6 +67,7 @@ def _one(
     )
     start = time.perf_counter()
     times = []
+    sizes = []  # characters of generated text in each event
     usage: dict[str, Any] = {}
     timings: dict[str, Any] = {}
     done = reasoned = False
@@ -70,6 +81,10 @@ def _one(
                 done = True
                 break
             chunk = json.loads(data)
+            # vLLM ends a failed reply with an error event, then [DONE].
+            if error := chunk.get("error"):
+                said = error.get("message") if isinstance(error, dict) else error
+                raise ValueError(f"the server sent an error: {said}")
             # The usage chunk has no choices; llama.cpp adds its own timings.
             if isinstance(u := chunk.get("usage"), dict):
                 usage = u
@@ -78,41 +93,47 @@ def _one(
             choices = chunk.get("choices") or [{}]
             delta = choices[0].get("delta") or {}
             # Reasoning models stream their thinking first; it is decode too.
-            thought = any(delta.get(k) for k in ("reasoning_content", "reasoning"))
-            reasoned = reasoned or thought
-            if thought or delta.get("content"):
+            thought = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            reasoned = reasoned or bool(thought)
+            if text := thought + (delta.get("content") or ""):
                 times.append(time.perf_counter())
+                sizes.append(len(text))
     if not done:
         raise ValueError("the stream ended before [DONE]")
     events = len(times)
-    if events < 2 or times[-1] == times[0]:
-        raise ValueError(f"the server streamed {events} chunks")
+    if not events:
+        raise ValueError("the server sent no text")
     ttft = times[0] - start
     predicted, ms = (
         _count(timings.get("predicted_n")),
         _count(timings.get("predicted_ms")),
     )
-    if predicted and ms:
-        return ttft, predicted / ms * 1000, "server_timings", int(predicted)
-    n, source = events, "stream_events"
+    # llama.cpp's clock starts at the first token, so that one is not timed.
+    if predicted and predicted >= 2 and ms:
+        return ttft, (predicted - 1) / ms * 1000, "server_timings", int(predicted)
+    window = times[-1] - times[0]
+    if events < 2 or window < MIN_WINDOW_S:
+        return None
     used = usage.get("completion_tokens")
     details = usage.get("completion_tokens_details")
     # Thinking the server counted but never streamed took no time in the window.
     if not reasoned and isinstance(details, dict):
         hidden = details.get("reasoning_tokens")
-        if isinstance(used, int) and isinstance(hidden, int):
+        if isinstance(used, int) and isinstance(hidden, int) and 0 <= hidden <= used:
             used -= hidden
     if isinstance(used, int) and _count(used):
-        n, source = used, "usage"
-    # The first event's tokens came before the window; n/events estimates them.
-    return ttft, n * (events - 1) / events / (times[-1] - times[0]), source, n
+        # The first event's tokens came before the window; its share of the
+        # text estimates them, as events can hold very different numbers.
+        return ttft, used * (1 - sizes[0] / sum(sizes)) / window, "usage", used
+    return ttft, (events - 1) / window, "stream_events", events
 
 
 def run(url: str, tokens: int = 128, timeout: float = 600) -> BenchResult:
-    """Median time to first token and decode speed over the fixed prompts."""
+    """Median time to first token and decode speed over the fixed prompts that
+    could be timed; `UnmeasurableError` when none could."""
     try:
         model = str(_json(f"{url}/models")["data"][0]["id"])
-        runs = [_one(url, model, p, tokens, timeout) for p in PROMPTS]
+        found = [_one(url, model, p, tokens, timeout) for p in PROMPTS]
     except (
         OSError,
         http.client.HTTPException,  # a stream cut mid-chunk: IncompleteRead
@@ -121,8 +142,14 @@ def run(url: str, tokens: int = 128, timeout: float = 600) -> BenchResult:
         IndexError,
         TypeError,
         AttributeError,
+        OverflowError,  # an integer too large for a float
     ) as exc:
         raise RuntimeError(f"benchmark failed: {exc}") from exc
+    runs = [r for r in found if r]
+    if not runs:
+        raise UnmeasurableError(
+            "benchmark failed: each reply came at once, without the server's timings"
+        )
     return BenchResult(
         model,
         statistics.median(r[0] for r in runs),

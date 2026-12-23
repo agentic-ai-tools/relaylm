@@ -114,7 +114,7 @@ def _usable(
 ) -> list[dict[str, Any]]:
     """Runs with one of `outcomes` matching `want` and `fits`, at most
     MAX_AGE_DAYS old, of `version` when it is known (runs that recorded none
-    only when none of `version` match), exact token counts first (FS-007.3.17)."""
+    only when none of `version` match) (FS-007.3.17)."""
     cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
     runs = [
         e
@@ -130,7 +130,7 @@ def _usable(
         runs = [e for e in runs if e.get("backend_version") == version] or [
             e for e in runs if e.get("backend_version") is None
         ]
-    return _exact_first(runs)
+    return runs
 
 
 def _same_machine(event: Mapping[str, Any], key: str) -> bool:
@@ -156,7 +156,7 @@ def latest_speed(
     def fits(e: dict[str, Any]) -> bool:
         return e.get("model") in names and _same_machine(e, hardware)
 
-    runs = _usable(_events(), want, version, fits)
+    runs = _exact_first(_usable(_events(), want, version, fits))
     return float(runs[-1]["decode_tps"]) if runs else None
 
 
@@ -215,7 +215,7 @@ class TelemetryHistory:
 
         want = {"model": model_id(arch.name), "context": plan.context}
         # A run stopped as too slow measured this plan too (FS-007.3.26).
-        return self._runs(plan, want, fits, ("ok", "too_slow"))[-5:]
+        return _exact_first(self._runs(plan, want, fits, ("ok", "too_slow")))[-5:]
 
     def lookup(
         self, arch: ModelArchitecture, plan: Plan, topology: MemoryTopology
@@ -234,7 +234,8 @@ class TelemetryHistory:
         this hardware, any model (FS-007.3.18); None without one. The whole key
         must match: a prediction rests on the figures of its probe version."""
         want = {"hardware": topology.key, "estimator_version": ESTIMATOR_VERSION}
-        runs = self._runs(plan, want)[-5:]
+        usable = self._runs(plan, want)
+        runs = usable[-5:]
 
         def median(num: str, den: str) -> float | None:
             ratios = [
@@ -249,9 +250,10 @@ class TelemetryHistory:
         # 0 is a measurement (no disk wait), not a missing one.
         if io_scale is not None or compute is not None:
             return Calibration(io_scale=io_scale, compute_s_per_b=compute)
+        # An inexact speed says too little to correct other models (FS-007.3.33).
         ratios = [
             e["decode_tps"] / (sum(p) / 2)
-            for e in runs
+            for e in [e for e in usable if e.get("token_source") in _EXACT][-5:]
             if _number(e.get("decode_tps"))
             and isinstance(p := e.get("predicted_tps"), list)
             and len(p) == 2

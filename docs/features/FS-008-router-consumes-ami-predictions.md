@@ -50,6 +50,7 @@ FS-001 splits prompt tiers between the local model and the cloud by two facts: t
 - **FS-008.3.8** `relaylm setup` and `relaylm providers add` pass, as `predicted_tok_s`, the most recent `ok` decode speed in the telemetry log (FS-007.3.1) for the router's local model and this machine's hardware signature; with no such event they pass `None`, so FS-001 behaviour is unchanged.
   > Deprecated by [FS-008.3.9](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
 - **FS-008.3.9** `relaylm setup` passes, as `predicted_tok_s`, the most recent `ok` decode speed in the telemetry log (FS-007.3.1) for its model, its backend, its policy (`all-gpu` on a GPU, else `ram-resident`) and this machine's hardware signature; events from another backend or policy, and `relaylm bench` events, never match. The speed the router was last built with is saved as `router.local_tok_s`, and `relaylm providers add` passes that value. With no such speed, both pass `None`, so FS-001 behaviour is unchanged.
+- **FS-008.3.10** When `fit --start` measures a low-confidence speed and the plan already has a reliable measured one, the router uses the reliable one. With no reliable speed it uses the low-confidence one, shown as `(estimated)`. A start without a speed clears `router.local_tok_s` and `router.local_tok_s_for`. Confidence is defined in FS-007.3.31.
 
 ## 4. Design
 
@@ -81,6 +82,7 @@ A wrong speed only moves a tier between local and cloud; it cannot expose a key 
 - **FS-008.6.8** Verifies FS-008.3.8. With a logged `ok` event of 6 tok/s for the router's model on this hardware, `relaylm setup` and `relaylm providers add` build the router config from that speed; with an event for another model or another hardware signature, or none, the config equals the one built without this spec.
   > Deprecated by [FS-008.6.9](FS-008-router-consumes-ami-predictions.md) on 2026-12-19.
 - **FS-008.6.9** Verifies FS-008.3.9. With a logged `ok` event of 6 tok/s for setup's model, backend and policy on this hardware, `relaylm setup` builds the router config from that speed and saves `router.local_tok_s`; an event from another model, backend, policy or hardware signature gives `None`; `relaylm providers add` passes the saved `router.local_tok_s`, or `None` when it is unset.
+- **FS-008.6.10** Verifies FS-008.3.10. With 30 tok/s logged from `usage` and 4 tok/s then measured from `stream_events`, `fit --start` builds the router from 30 and `latest_speed` still gives 30; with nothing logged it builds it from 4 and prints `(estimated)`; a start whose speed cannot be measured builds it without a speed and leaves no `router.local_tok_s` or `router.local_tok_s_for` in the config.
 
 ## 7. Decomposition and dependencies
 
@@ -108,3 +110,4 @@ None.
 - 2026-12-19: implemented.
 - 2026-12-20: FS-007.3.21 narrows the speed FS-008.3.9 passes to events of the backend's current version and at most 90 days old.
 - 2026-12-20: FS-010.3.5 replaces FS-008.3.6's "only the router's own model" rule: the model `fit --start` started becomes the router's local model; the validation before removal still holds.
+- 2026-12-22: FS-008.3.10 and FS-008.6.10 added with FS-007.3.31: a speed counted from stream events replaced a more reliable one, and a start without a speed could inherit the last model's.

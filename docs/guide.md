@@ -662,7 +662,13 @@ relaylm bench --url http://host:8000/v1 --tokens 256
 Tokens are counted from the server's own figures (its token usage, or
 llama.cpp's timings), because one streamed chunk can hold several tokens or
 part of one. A server that reports neither is measured by counting chunks, and
-the speed is shown as `(estimated from N stream events)`.
+the speed is shown as `(estimated from N stream events)`. Such a speed never
+makes `fit --start` stop a server, does not correct the estimates of other
+models, and does not replace a more exact speed already logged for the model.
+
+A reply that arrives all at once can only be timed by the server's own timings.
+Without them `relaylm bench` fails, and `fit --start` says the speed could not
+be measured, keeps the server running, and routes to it by its size instead.
 
 Each result goes to `~/.config/relaylm/telemetry.jsonl` (readable only by
 you, never sent anywhere): the hardware, model, backend, policy, context,

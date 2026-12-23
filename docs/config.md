@@ -124,7 +124,10 @@ first, for example `Local model: 6.0 tok/s (measured)`, and saves it as
 `router.local_tok_s` so `relaylm providers add` keeps the same split. A speed
 measured on the CPU never decides for a model setup runs on the GPU, and
 `relaylm bench` results are never used. A model that `fit --start` started
-becomes the router's local model, and the speed it just measured decides.
+becomes the router's local model, and the speed it just measured decides. When
+that speed was only counted from stream events, a more exact speed logged for
+the model decides instead; without one the line says `(estimated)`. When it
+could not be measured at all, the first table decides.
 
 The other tiers go to the first cloud provider in `fallback.order`. Without
 a cloud provider every tier stays local. Setup prints the split, for

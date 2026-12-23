@@ -251,6 +251,7 @@ def _start_router(
     on_gpu: bool = True,
     predicted_tok_s: float | None = None,
     fresh: "InferenceEndpoint | None" = None,
+    estimated: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Start or refresh the LiteLLM router for the live endpoints plus `fresh`.
     Return its URL and the context windows to save under ``router``
@@ -287,7 +288,8 @@ def _start_router(
     windows = _windows(mgr.endpoint_url, litellm_config, env, context)
     saved: dict[str, Any] = {**windows}
     if predicted_tok_s is not None:
-        typer.echo(f"Local model: {predicted_tok_s:.1f} tok/s (measured)")
+        how = "estimated" if estimated else "measured"
+        typer.echo(f"Local model: {predicted_tok_s:.1f} tok/s ({how})")
         # Later rebuilds reuse it while this server stays the local model.
         saved["local_tok_s"] = predicted_tok_s
         saved["local_tok_s_for"] = main.host_url
@@ -340,6 +342,7 @@ def _refresh_router(
     config: dict[str, Any],
     predicted_tok_s: float | None,
     fresh: "InferenceEndpoint | None" = None,
+    estimated: bool = False,
 ) -> bool:
     """Rebuild the running router from `config` and the live endpoints, plus
     `fresh`; False when it did not start.
@@ -369,11 +372,16 @@ def _refresh_router(
         on_gpu=detect().has_nvidia_gpu,
         predicted_tok_s=predicted_tok_s,
         fresh=fresh,
+        estimated=estimated,
     )
     if started is None:
         return False
     url, windows = started
     config = load_config()
+    if fresh and predicted_tok_s is None:
+        # The saved speed may be of the last model on this URL (FS-008.3.10).
+        config["router"].pop("local_tok_s", None)
+        config["router"].pop("local_tok_s_for", None)
     config["router"].update(windows)
     save_config(config)
     typer.echo(f"Router updated at {url}")
@@ -1688,7 +1696,7 @@ def stop(
 _START_ATTEMPTS = 3
 
 
-def _route_started(backend: Any, tok_s: float | None) -> None:
+def _route_started(backend: Any, tok_s: float | None, estimated: bool = False) -> None:
     """Register what `backend` serves and rebuild the router around it, the
     latest started being its local model (FS-010.3.5)."""
     from relaylm.config.loader import load_config
@@ -1706,7 +1714,7 @@ def _route_started(backend: Any, tok_s: float | None) -> None:
 
         endpoints.register(served)
         typer.echo(_NATIVE_ADVICE)
-    elif not _refresh_router(config, tok_s, fresh=served):
+    elif not _refresh_router(config, tok_s, fresh=served, estimated=estimated):
         typer.echo("The model runs, but the router was not updated.", err=True)
         raise typer.Exit(code=1)
 
@@ -1817,7 +1825,7 @@ def _start_on_best_backend(
         warning = getattr(backend, "version_warning", None)
         if warning and (note := warning()):
             typer.echo(f"Warning: {note}.")
-        outcome, tps, ttft = "failed_start", None, None
+        outcome, tps, ttft, rough = "failed_start", None, None, False
         result: ami_bench.BenchResult | None = None
         costs: dict[str, float] = {}
         profile = getattr(backend, "turn_profile", None)
@@ -1828,8 +1836,12 @@ def _start_on_best_backend(
             result = ami_bench.run(backend.endpoint())
             costs = _turn_costs(before, profile() if profile else None)
             tps, ttft = result.decode_tps, result.ttft_s
-            # An estimated speed may stop a start too; the output says so.
-            outcome = "too_slow" if tps < expected / 2 else "ok"
+            # Counted events can be far off: they never stop it (FS-007.3.35).
+            rough = result.token_source == "stream_events"
+            outcome = "too_slow" if tps < expected / 2 and not rough else "ok"
+        except ami_bench.UnmeasurableError as exc:
+            typer.echo(f"The speed could not be measured: {exc}.")
+            outcome = "unmeasured"
         except (RuntimeError, OSError, ValueError) as exc:
             typer.echo(f"{backend.name} did not start: {exc}", err=True)
         telemetry.record(
@@ -1859,11 +1871,19 @@ def _start_on_best_backend(
         speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""
         # Still logged as ok: it is a measurement, and `fit` shows it from now on.
         under = est is None and tps is not None and tps < min_tps
-        if outcome == "ok" and not under:
+        if outcome == "unmeasured" or (outcome == "ok" and (rough or not under)):
+            if tps is not None and (under or tps < expected / 2):
+                typer.echo(
+                    f"Below the {expected or min_tps:.1f} tok/s expected, but "
+                    "the speed is only estimated, so it keeps running."
+                )
             typer.echo(f"Running{speed}. OpenAI URL: {backend.endpoint()}")
             if refusal := agent_refusal(backend):
                 typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
-            _route_started(backend, tps)
+            logged = est if est and est.basis == "measured" else None
+            if rough and logged and "stream_events" not in logged.assumed:
+                tps, rough = logged.decode_tps[0], False  # more reliable
+            _route_started(backend, tps, estimated=rough)
             return
         if outcome == "too_slow":
             typer.echo(
