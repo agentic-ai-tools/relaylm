@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import shutil
@@ -8,6 +9,24 @@ from collections.abc import Callable
 from relaylm.netproxy import proxy_env
 
 PullProgress = Callable[[int, int, float], None]
+
+
+def _call(
+    cmd: list[str], timeout: float, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a container command; RuntimeError when it cannot run or never
+    answers, as callers already report that."""
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, env=env
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"`{cmd[0]} {cmd[1]}` got no answer in {timeout:.0f} s. "
+            f"Is {cmd[0]} still starting, or busy? Try again."
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(f"`{cmd[0]} {cmd[1]}` could not run: {exc}") from exc
 
 
 def detect_runtime() -> str | None:
@@ -132,13 +151,7 @@ def run_container(
     cmd.append(image)
     if extra_args:
         cmd.extend(extra_args)
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=300,
-        env={**os.environ, **env},
-    )
+    return _call(cmd, 300, {**os.environ, **env})
 
 
 def list_managed_containers(
@@ -146,35 +159,21 @@ def list_managed_containers(
 ) -> list[tuple[str, str, str]]:
     """List managed containers as (id, status, config_signature) tuples.
 
-    Best-effort: returns [] on any subprocess error.
+    Raises RuntimeError when the runtime cannot tell: "no containers" would
+    make the caller start a second server on a port in use.
     """
     fmt = '{{.ID}}|{{.State}}|{{.Label "relaylm.config"}}'
-    try:
-        result = subprocess.run(
-            [
-                runtime,
-                "ps",
-                "-a",
-                "--filter",
-                f"label={label}",
-                "--format",
-                fmt,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return []
-        out: list[tuple[str, str, str]] = []
-        for raw in result.stdout.splitlines():
-            parts = raw.strip().split("|")
-            if len(parts) < 3 or not parts[0]:
-                continue
-            out.append((parts[0], parts[1], parts[2]))
-        return out
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return []
+    cmd = [runtime, "ps", "-a", "--filter", f"label={label}", "--format", fmt]
+    result = _call(cmd, 30)
+    if result.returncode != 0:
+        raise RuntimeError(f"`{runtime} ps` failed: {result.stderr.strip()}")
+    out: list[tuple[str, str, str]] = []
+    for raw in result.stdout.splitlines():
+        parts = raw.strip().split("|")
+        if len(parts) < 3 or not parts[0]:
+            continue
+        out.append((parts[0], parts[1], parts[2]))
+    return out
 
 
 def pull_image(
@@ -286,21 +285,27 @@ def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
     return ""
 
 
-def stop_container(runtime: str, container_id: str) -> subprocess.CompletedProcess[str]:
-    cmd = [runtime, "stop", container_id]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+def stop_container(runtime: str, container_id: str) -> None:
+    """Ask a container to end by itself. Best effort: every caller removes it
+    next, which ends it by force and reports a failure."""
+    with contextlib.suppress(RuntimeError):
+        _call([runtime, "stop", container_id], 30)
 
 
-def remove_container(
-    runtime: str, container_id: str
-) -> subprocess.CompletedProcess[str]:
-    cmd = [runtime, "rm", "-f", container_id]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+# rm -f of a container that is already gone, or going.
+_GONE = ("no such container", "no container with", "already in progress")
+
+
+def remove_container(runtime: str, container_id: str) -> None:
+    """End and remove a container; RuntimeError when it may still be there."""
+    result = _call([runtime, "rm", "-f", container_id], 60)
+    if result.returncode != 0 and not any(g in result.stderr.lower() for g in _GONE):
+        raise RuntimeError(f"`{runtime} rm` failed: {result.stderr.strip()}")
 
 
 def _run_idempotent(cmd: list[str]) -> None:
     # Re-runs hit "already exists" / "already connected": that is success.
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    result = _call(cmd, 30)
     if result.returncode != 0 and "already" not in result.stderr.lower():
         raise RuntimeError(f"`{' '.join(cmd)}` failed: {result.stderr.strip()}")
 

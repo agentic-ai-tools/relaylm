@@ -67,3 +67,10 @@ def test_probes_given_file() -> None:
     assert urlopen.call_args.args[0].full_url == (
         "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
     )
+
+
+def test_token_is_not_sent_on_to_a_redirect() -> None:
+    with patch("urllib.request.urlopen", return_value=_ok()) as urlopen:
+        check_access("Qwen/Qwen3-4B-GGUF", "hf_abc", "m.gguf")
+    # urllib copies `headers` to the redirected request, and only those.
+    assert "Authorization" not in urlopen.call_args.args[0].headers

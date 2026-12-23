@@ -31,7 +31,9 @@ def check_access(
     )
     req = urllib.request.Request(url, method="HEAD")
     if token:
-        req.add_header("Authorization", f"Bearer {token}")
+        # Hub only: a download redirects to another host, and urllib copies
+        # ordinary headers to a redirect.
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(req, timeout=10):
             return "ok"

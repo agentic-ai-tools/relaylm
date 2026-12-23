@@ -6,6 +6,7 @@ request is translated to a chat completion on RelayLM's router, and the reply
 is translated back.
 """
 
+import http.client
 import json
 import re
 import threading
@@ -80,12 +81,18 @@ class Proxy:
 
     def converse(self, body: dict[str, Any]) -> tuple[converse.Reply, list[str]]:
         """The local model's Converse reply, and the settings it ignored."""
-        request, ignored = converse.to_openai(body)
+        try:
+            request, ignored = converse.to_openai(body)
+        except _MALFORMED as exc:
+            raise validation(f"The request body is malformed: {exc!r}.") from exc
         structured = "response_format" in request
         started = time.monotonic()
         completion = self._chat(request)
         latency = int((time.monotonic() - started) * 1000)
-        return converse.from_openai(completion, latency, structured), ignored
+        try:
+            return converse.from_openai(completion, latency, structured), ignored
+        except _MALFORMED as exc:
+            raise _bad_reply() from exc
 
     def record(
         self,
@@ -142,7 +149,7 @@ class Proxy:
         except urllib.error.HTTPError as exc:
             ctype = exc.headers.get("Content-Type", "application/json")
             return exc.code, exc.read(), ctype
-        except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
+        except (OSError, http.client.HTTPException):  # down, or cut off mid-reply
             return None
 
     def _chat(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -170,6 +177,20 @@ class Proxy:
                 "ServiceUnavailableException",
                 "RelayLM's router is not reachable. Is `relaylm setup` running?",
             ) from exc
+        except (ValueError, http.client.HTTPException) as exc:
+            raise _bad_reply() from exc
+
+
+# What reading JSON of an unexpected shape raises.
+_MALFORMED = (AttributeError, LookupError, TypeError, ValueError)
+
+
+def _bad_reply() -> BedrockError:
+    return BedrockError(
+        502,
+        "InternalServerException",
+        "RelayLM's router sent a reply that is not a chat completion.",
+    )
 
 
 _MAX_REFUSED_BYTES = 1 << 20  # read of a request that is refused anyway
@@ -226,9 +247,7 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _bedrock(self, method: str) -> None:
-            fwd = proxy.forwarder
-            assert fwd is not None
+        def _bedrock(self, fwd: Forwarder, method: str) -> None:
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             started = time.monotonic()
             status, body, headers = fwd.send(
@@ -302,7 +321,7 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             if self._from_browser():
                 return
             if proxy.forwarder:
-                self._bedrock("GET")
+                self._bedrock(proxy.forwarder, "GET")
             elif not self._forward("GET"):
                 err = BedrockError(
                     404,
@@ -315,7 +334,7 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             if self._from_browser():
                 return
             if proxy.forwarder:
-                self._bedrock("POST")
+                self._bedrock(proxy.forwarder, "POST")
                 return
             if self._forward("POST"):
                 return

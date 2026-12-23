@@ -167,6 +167,7 @@ class ContainerBackend:
             spec.params_b,
             time.time(),
             container_id=self._created,
+            runtime=self._manager.runtime,
         )
 
     def served(self) -> InferenceEndpoint | None:

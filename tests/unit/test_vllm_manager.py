@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from relaylm.container import vllm
-from relaylm.models.registry import ModelSpec
+from relaylm.models.registry import REGISTRY, ModelSpec
 from relaylm.models.registry import find as find_spec
 
 
@@ -843,3 +843,16 @@ class TestTeamArgs:
         assert m._signature(spec, True, None) != m._signature(
             spec, True, vllm.VLLMOverrides(team=True)
         )
+
+
+def test_a_failed_download_keeps_the_old_server() -> None:
+    manager = vllm.VLLMManager(runtime="docker")
+    old = vllm.ManagedContainer("old", "running", "other")
+    with (
+        patch.object(manager, "find_existing", return_value=[old]),
+        patch.object(manager, "shutdown") as shutdown,
+        patch.object(manager, "ensure_image", side_effect=RuntimeError("offline")),
+        pytest.raises(RuntimeError, match="offline"),
+    ):
+        manager.reconcile([REGISTRY[0]], assume_yes=True, **_reconcile_inputs())
+    shutdown.assert_not_called()

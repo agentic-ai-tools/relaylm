@@ -210,17 +210,15 @@ class TestListManagedContainers:
         # Empty first column is skipped; otherwise both kept.
         assert rows == [("abc", "running", "sigA"), ("def", "exited", "sigB")]
 
-    def test_returns_empty_on_nonzero_exit(self) -> None:
+    def test_an_unreadable_list_is_not_an_empty_one(self) -> None:
         completed = MagicMock(returncode=1, stdout="", stderr="boom")
         with patch("subprocess.run", return_value=completed):
-            assert runtime.list_managed_containers("docker") == []
-
-    def test_returns_empty_on_subprocess_error(self) -> None:
-        with patch("subprocess.run", side_effect=FileNotFoundError):
-            assert runtime.list_managed_containers("docker") == []
-        err = subprocess.TimeoutExpired(cmd="docker", timeout=5)
-        with patch("subprocess.run", side_effect=err):
-            assert runtime.list_managed_containers("docker") == []
+            with pytest.raises(RuntimeError, match="boom"):
+                runtime.list_managed_containers("docker")
+        for err in (FileNotFoundError(), subprocess.TimeoutExpired("docker", 5)):
+            with patch("subprocess.run", side_effect=err):
+                with pytest.raises(RuntimeError, match="docker ps"):
+                    runtime.list_managed_containers("docker")
 
 
 class TestContainerStatus:
@@ -355,3 +353,23 @@ def test_run_container_binds_given_host() -> None:
         runtime.run_container("docker", "img", ports={4000: 4000}, host="::1")
     cmd = run.call_args.args[0]
     assert cmd[cmd.index("-p") + 1] == "[::1]:4000:4000"
+
+
+class TestRemoveContainer:
+    def test_a_failure_or_no_answer_is_reported(self) -> None:
+        down = MagicMock(returncode=1, stderr="Cannot connect to the Docker daemon")
+        with patch("subprocess.run", return_value=down):
+            with pytest.raises(RuntimeError, match="Cannot connect"):
+                runtime.remove_container("docker", "c1")
+        slow = subprocess.TimeoutExpired("docker", 60)
+        with patch("subprocess.run", side_effect=slow):
+            runtime.stop_container("docker", "c1")  # the removal ends it anyway
+            with pytest.raises(RuntimeError, match="no answer"):
+                runtime.remove_container("docker", "c1")
+            with pytest.raises(RuntimeError, match="no answer"):
+                runtime.run_container("docker", "img")
+
+    def test_a_container_already_gone_is_removed(self) -> None:
+        gone = MagicMock(returncode=1, stderr="Error: No such container: c1")
+        with patch("subprocess.run", return_value=gone):
+            runtime.remove_container("docker", "c1")

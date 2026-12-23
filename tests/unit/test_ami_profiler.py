@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,6 +56,10 @@ def stubbed(monkeypatch, tmp_path):
     monkeypatch.setattr(profiler, "ram_bandwidth", ram)
     monkeypatch.setattr(profiler, "storage_read", storage)
     monkeypatch.setattr(profiler, "storage_kind", lambda d: "nvme")
+    # The real free space changes between two calls whenever a program writes.
+    monkeypatch.setattr(
+        profiler.shutil, "disk_usage", lambda p: SimpleNamespace(free=1e11)
+    )
     return calls
 
 

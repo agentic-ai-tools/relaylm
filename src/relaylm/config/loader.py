@@ -16,7 +16,16 @@ def load_config() -> dict[str, Any]:
     if not CONFIG_PATH.exists():
         return {}
     with open(CONFIG_PATH) as f:
-        result = yaml.safe_load(f)
+        try:
+            result = yaml.safe_load(f)
+        except yaml.YAMLError as exc:
+            mark = getattr(exc, "problem_mark", None)
+            where = f" (line {mark.line + 1})" if mark else ""
+            # Every command reads this file first, and none can go on without it.
+            raise SystemExit(
+                f"Error: {CONFIG_PATH} is not valid YAML{where}. Fix it by hand, "
+                f"or copy back a backup from {CONFIG_DIR / 'backups'}."
+            ) from exc
         return result if isinstance(result, dict) else {}
 
 

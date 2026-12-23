@@ -175,6 +175,9 @@ class StubBackend:
     def health(self):
         return True
 
+    def served(self):
+        return None
+
     def stop(self):
         pass
 

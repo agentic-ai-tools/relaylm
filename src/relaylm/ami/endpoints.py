@@ -19,12 +19,13 @@ class InferenceEndpoint:
     model: str  # the name RelayLM knows the model by
     model_id: str  # the first id the server lists at /v1/models
     host_url: str  # the OpenAI URL as this machine reaches it
-    router_url: str  # the OpenAI URL as the router reaches it
+    router_url: str | None  # as the router reaches it; None: it cannot
     context: int | None
     params_b: float | None
     started_at: float
     pid: int | None = None
     container_id: str | None = None  # only a container fit --start created
+    runtime: str | None = None  # the program running that container
 
 
 def _file() -> Path:

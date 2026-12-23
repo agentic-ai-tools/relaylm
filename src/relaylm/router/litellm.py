@@ -346,6 +346,8 @@ class LiteLLMManager:
         match = next(
             (cid for cid, st, s in existing if st == "running" and s == sig), None
         )
+        if match is None:
+            self.ensure_image()
         for cid, _, _ in existing:
             if cid != match:
                 remove_container(self.runtime, cid)
@@ -353,13 +355,6 @@ class LiteLLMManager:
             return match, True
 
         ensure_network(self.runtime, NETWORK)
-        if not image_exists(self.runtime, self.image):
-            rc = pull_image(self.runtime, self.image)
-            if rc != 0:
-                raise RuntimeError(
-                    f"Failed to pull {self.image} (exit code {rc}). "
-                    f"Try `{self.runtime} pull {self.image}` manually for details."
-                )
         result = run_container(
             runtime=self.runtime,
             image=self.image,
@@ -376,6 +371,18 @@ class LiteLLMManager:
                 f"Failed to start router container: {result.stderr.strip()}"
             )
         return (result.stdout or "").strip(), False
+
+    def ensure_image(self) -> None:
+        """Pull the router image if it is missing. Call it before removing a
+        running router, so a failed download leaves that one running."""
+        if image_exists(self.runtime, self.image):
+            return
+        rc = pull_image(self.runtime, self.image)
+        if rc != 0:
+            raise RuntimeError(
+                f"Failed to pull {self.image} (exit code {rc}). "
+                f"Try `{self.runtime} pull {self.image}` manually for details."
+            )
 
     def remove(self) -> None:
         for cid, _, _ in self._existing():
