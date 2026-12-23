@@ -96,7 +96,7 @@ def _fixed_estimate(monkeypatch, low):
 
 # FS-007.6.4
 def test_slow_server_is_too_slow(machine, monkeypatch):
-    srv = streaming_server(tokens=32, first_s=0.1, decode_s=1.0)  # ~31 tok/s
+    srv = streaming_server(tokens=32, first_s=0.1, decode_s=1.0, usage=32)
     try:
         url = f"http://127.0.0.1:{srv.server_port}/v1"
         _use(monkeypatch, Stub("vllm", ["all-gpu"], url))
@@ -133,9 +133,9 @@ def test_server_that_never_answers_is_failed_start(machine, monkeypatch):
     assert "Traceback" not in result.output
 
 
-def _speeds(monkeypatch, by_url):
+def _speeds(monkeypatch, by_url, source="usage"):
     def run(url, tokens=128, timeout=600):
-        return bench.BenchResult("m", 0.2, by_url[url])
+        return bench.BenchResult("m", 0.2, by_url[url], source, 128)
 
     monkeypatch.setattr(bench, "run", run)
 
@@ -728,7 +728,7 @@ def test_a_start_of_unknown_speed_is_a_measurement(machine, monkeypatch):
     _topology(monkeypatch, NO_RAM_SPEED)
     monkeypatch.setattr(base, "answers", lambda url: True)
     routed = []
-    monkeypatch.setattr(cli, "_route_started", lambda b, tps: routed.append(tps))
+    monkeypatch.setattr(cli, "_route_started", lambda b, tps, **k: routed.append(tps))
     stub = Stub("vllm", ["ram-resident"])
     _use(monkeypatch, stub)
     _speeds(monkeypatch, {stub.url: 5.0})
@@ -745,7 +745,7 @@ def test_an_unknown_speed_under_the_minimum_is_stopped_and_kept(machine, monkeyp
     _topology(monkeypatch, NO_RAM_SPEED)
     monkeypatch.setattr(base, "answers", lambda url: True)
     routed = []
-    monkeypatch.setattr(cli, "_route_started", lambda b, tps: routed.append(tps))
+    monkeypatch.setattr(cli, "_route_started", lambda b, tps, **k: routed.append(tps))
     slow = Stub("vllm", ["ram-resident"], "http://slow/v1")
     good = Stub("colibri", ["ram-resident"], "http://good/v1")
     _use(monkeypatch, slow, good)
@@ -798,3 +798,82 @@ def test_a_model_that_failed_to_start_gives_way_to_the_next(machine, monkeypatch
     assert "mid did not start last time" in again
     assert "Starting small" in again and "Starting mid" not in again
     assert "Starting mid" in start("mid")  # named alone, it is tried again
+
+
+# FS-007.6.29
+def test_a_server_that_cannot_be_timed_keeps_running(routed, monkeypatch):
+    config, _ = routed
+    # The last model on this URL left its speed behind.
+    config["router"].update(local_tok_s=0.5, local_tok_s_for=GATEWAY_URL)
+    srv = streaming_server(tokens=1, first_s=0, usage=100)
+    stub = Stub("colibri", ["stream-experts"], f"http://127.0.0.1:{srv.server_port}/v1")
+    stub.ep = _ep()
+    _use(monkeypatch, stub)
+    _fixed_estimate(monkeypatch, 5.0)
+    try:
+        with patch(
+            "relaylm.router.litellm.router_inputs", wraps=litellm.router_inputs
+        ) as spy:
+            result = runner.invoke(app, ["fit", BIG, "--start"])
+    finally:
+        srv.shutdown()
+    assert result.exit_code == 0, result.output
+    assert stub.started and not stub.stopped
+    assert "speed could not be measured" in result.output
+    line = _last_line(telemetry.CONFIG_DIR)
+    assert line["outcome"] == "unmeasured" and line["decode_tps"] is None
+    # FS-008.6.10
+    assert spy.call_args.kwargs["predicted_tok_s"] is None
+    assert not {"local_tok_s", "local_tok_s_for"} & set(config["router"])
+
+
+# FS-007.6.29
+def test_a_server_that_answers_with_an_error_is_a_failed_start(machine, monkeypatch):
+    error = {"error": {"message": "engine died"}}
+    srv = streaming_server(script=[(0, error), (0, "[DONE]")])
+    stub = Stub("vllm", ["all-gpu"], f"http://127.0.0.1:{srv.server_port}/v1")
+    _use(monkeypatch, stub)
+    try:
+        result = _fit_start(machine)
+    finally:
+        srv.shutdown()
+    assert result.exit_code == 1 and stub.stopped
+    assert _outcomes(machine) == ["failed_start"]
+    assert "engine died" in result.output
+
+
+# FS-007.6.30
+@pytest.mark.parametrize("known", [True, False], ids=["too-slow", "under-minimum"])
+def test_a_speed_counted_from_events_never_stops_a_start(machine, monkeypatch, known):
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    if known:
+        _fixed_estimate(monkeypatch, 20.0)
+    else:
+        _topology(monkeypatch, NO_RAM_SPEED)
+    stub = Stub("vllm", ["ram-resident"])
+    _use(monkeypatch, stub)
+    _speeds(monkeypatch, {stub.url: 1.5}, source="stream_events")
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert stub.started and not stub.stopped and _outcomes(machine) == ["ok"]
+    assert "the speed is only estimated, so it keeps running" in result.output
+
+
+# FS-008.6.10
+@pytest.mark.parametrize("logged", [True, False])
+def test_an_event_count_does_not_replace_a_reliable_speed(routed, monkeypatch, logged):
+    config, _ = routed
+    stub = Stub("colibri", ["stream-experts"])
+    stub.ep = _ep()
+    _use(monkeypatch, stub)
+    if logged:
+        _speeds(monkeypatch, {stub.url: 30.0})
+        assert runner.invoke(app, ["fit", BIG, "--start"]).exit_code == 0
+    _speeds(monkeypatch, {stub.url: 4.0}, source="stream_events")
+    result = runner.invoke(app, ["fit", BIG, "--start"])
+    assert result.exit_code == 0, result.output
+    said = "30.0 tok/s (measured)" if logged else "4.0 tok/s (estimated)"
+    assert f"Local model: {said}" in result.output
+    assert config["router"]["local_tok_s"] == (30.0 if logged else 4.0)
+    args = ([BIG], topo().key, "colibri", "stream-experts")
+    assert telemetry.latest_speed(*args) == (30.0 if logged else 4.0)

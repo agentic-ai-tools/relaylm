@@ -24,11 +24,13 @@ def streaming_server(
     role_first=False,
     done=True,
     drop=False,
+    script=None,
 ):
     """A fake OpenAI server: after `first_s`, `tokens` chunks over `decode_s`.
 
     `usage` and `timings` go in a final chunk; the first `reasoning` chunks
     carry `reasoning_content`; `drop` cuts the chunked body mid-chunk.
+    `script` replaces all of that with (wait, document) pairs.
     """
     seen = []
 
@@ -64,6 +66,11 @@ def streaming_server(
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+            if script is not None:
+                for wait, doc in script:
+                    time.sleep(wait)
+                    self.send(doc)
+                return
             if role_first:
                 self.send({"choices": [{"delta": {"role": "assistant"}}]})
             time.sleep(first_s)
@@ -98,6 +105,25 @@ def streaming_server(
     return srv
 
 
+ERROR = {"error": {"message": "engine died", "code": 500}}
+
+
+def _text(text, key="content"):
+    return {"choices": [{"delta": {key: text}}]}
+
+
+def _final(tokens=None, timings=None, hidden=None):
+    """The last chunks: usage and timings when given, then [DONE]."""
+    doc = {"choices": []}
+    if tokens is not None:
+        doc["usage"] = {"completion_tokens": tokens}
+        if hidden is not None:
+            doc["usage"]["completion_tokens_details"] = {"reasoning_tokens": hidden}
+    if timings:
+        doc["timings"] = {"predicted_n": timings[0], "predicted_ms": timings[1]}
+    return [(0, doc), (0, "[DONE]")]
+
+
 def measure(**kw):
     """bench.run against a fake server; one prompt keeps each test short."""
     srv = streaming_server(**kw)
@@ -126,7 +152,7 @@ def one_prompt(monkeypatch):
     monkeypatch.setattr(bench, "PROMPTS", bench.PROMPTS[:1])
 
 
-# FS-007.6.8
+# FS-007.6.26
 def test_usage_counts_tokens_when_one_event_holds_several(one_prompt):
     result, seen = measure(tokens=32, first_s=0, decode_s=1.0, usage=128)
     assert seen[0]["stream_options"] == {"include_usage": True}
@@ -137,7 +163,7 @@ def test_usage_counts_tokens_when_one_event_holds_several(one_prompt):
     assert 24 <= events.decode_tps <= 36
 
 
-# FS-007.6.8
+# FS-007.6.26
 def test_usage_counts_tokens_when_events_split_them(one_prompt):
     # Gaps of ~30 ms or more, so a late sleep on a busy machine is a small error.
     result, _ = measure(tokens=64, first_s=0, decode_s=2.0, usage=32)
@@ -145,7 +171,7 @@ def test_usage_counts_tokens_when_events_split_them(one_prompt):
     assert 12 <= result.decode_tps <= 18  # 16, and never 32
 
 
-# FS-007.6.8
+# FS-007.6.26
 @pytest.mark.parametrize(
     "usage, source, low, high",
     [(64, "usage", 48, 72), (0, "stream_events", 24, 36),
@@ -159,7 +185,7 @@ def test_usage_wins_over_event_count_unless_invalid(
     assert low <= result.decode_tps <= high
 
 
-# FS-007.6.8
+# FS-007.6.26
 def test_hidden_reasoning_tokens_are_not_decode(one_prompt):
     hidden = {
         "completion_tokens": 96,
@@ -173,7 +199,7 @@ def test_hidden_reasoning_tokens_are_not_decode(one_prompt):
     assert shown.completion_tokens == 96
 
 
-# FS-007.6.8
+# FS-007.6.26
 def test_server_timings_win_and_ttft_is_measured(one_prompt):
     result, _ = measure(tokens=32, first_s=0.5, decode_s=1.0, usage=128)
     assert 0.45 <= result.ttft_s <= 0.8
@@ -183,10 +209,10 @@ def test_server_timings_win_and_ttft_is_measured(one_prompt):
         timings={"predicted_n": 64, "predicted_ms": 500.0},
     )  # fmt: skip
     assert timed.token_source == "server_timings" and timed.completion_tokens == 64
-    assert timed.decode_tps == 128.0
+    assert timed.decode_tps == 126.0  # the first of the 64 was not timed
 
 
-# FS-007.6.8
+# FS-007.6.26
 def test_reasoning_counts_as_decode_and_starts_the_ttft(one_prompt):
     result, _ = measure(
         tokens=20, first_s=0.3, decode_s=0.5, reasoning=10, role_first=True
@@ -195,7 +221,70 @@ def test_reasoning_counts_as_decode_and_starts_the_ttft(one_prompt):
     assert result.completion_tokens == 20
 
 
-# FS-007.6.8
+# FS-007.6.26
+@pytest.mark.parametrize("usage", [100, None])
+def test_server_timings_measure_a_one_event_reply(one_prompt, usage):
+    result, _ = measure(script=[(0, _text("x" * 400)), *_final(usage, (100, 2000.0))])
+    assert result.token_source == "server_timings" and result.completion_tokens == 100
+    assert result.decode_tps == 49.5
+
+
+# FS-007.6.26
+@pytest.mark.parametrize(
+    "timings", [(1, 0.001), (float("inf"), 5.0), (64, float("inf")), (64, 0), ("x", 5)]
+)
+def test_unusable_timings_fall_to_the_next_source(one_prompt, timings):
+    script = [(0, _text("ab")), (0.25, _text("cd")), (0.25, _text("ef"))]
+    result, _ = measure(script=[*script, *_final(6, timings)])
+    assert result.token_source == "usage" and result.completion_tokens == 6
+    assert 6 <= result.decode_tps <= 8.5  # 4 of the 6 tokens in half a second
+    counted, _ = measure(script=[*script, *_final(float("inf"), timings)])
+    assert counted.token_source == "stream_events"
+
+
+# FS-007.6.26
+@pytest.mark.parametrize("key", ["content", "reasoning"])
+@pytest.mark.parametrize(
+    "script, low, high",
+    [
+        ([(0, 4), (1.0, 396)], 85, 100),  # 1 token, then 99 in a second
+        ([(0, 360)] + [(0.1, 4)] * 10, 8, 10.5),  # 90 tokens, then 10
+    ],
+    ids=["small-first", "large-first"],
+)
+def test_uneven_events_are_timed_by_their_text(one_prompt, key, script, low, high):
+    events = [(wait, _text("x" * n, key)) for wait, n in script]
+    result, _ = measure(script=[*events, *_final(100)])
+    assert result.token_source == "usage"
+    assert low <= result.decode_tps <= high
+
+
+# FS-007.6.26
+@pytest.mark.parametrize("hidden", [-64, 97, "x"])
+def test_an_impossible_reasoning_count_is_ignored(one_prompt, hidden):
+    script = [(0, _text("ab")), (0.2, _text("cd"))]
+    result, _ = measure(script=[*script, *_final(96, hidden=hidden)])
+    assert result.token_source == "usage" and result.completion_tokens == 96
+
+
+# FS-007.6.27
+def test_a_count_too_large_for_a_float_fails_cleanly(one_prompt):
+    with pytest.raises(RuntimeError, match="benchmark failed"):
+        measure(script=[(0, _text("a")), *_final(1, (10**400, 5.0))])
+
+
+# FS-007.6.27
+def test_an_unmeasurable_prompt_is_left_out(monkeypatch):
+    runs = iter([(0.1, 30.0, "usage", 100), None, (0.3, 40.0, "usage", 120)])
+    monkeypatch.setattr(bench, "_json", lambda u: {"data": [{"id": "m"}]})
+    monkeypatch.setattr(bench, "_one", lambda *a: next(runs))
+    assert bench.run("http://x/v1").decode_tps == 35.0
+    monkeypatch.setattr(bench, "_one", lambda *a: None)
+    with pytest.raises(bench.UnmeasurableError, match="benchmark failed"):
+        bench.run("http://x/v1")
+
+
+# FS-007.6.26
 def test_the_weakest_token_source_labels_the_median(monkeypatch):
     runs = iter([
         (0.1, 30.0, "usage", 100), (0.2, 20.0, "stream_events", 90),
@@ -208,15 +297,31 @@ def test_the_weakest_token_source_labels_the_median(monkeypatch):
     assert result.token_source == "stream_events" and result.completion_tokens == 100
 
 
-# FS-007.6.9
+# FS-007.6.27
 @pytest.mark.parametrize(
     "kw",
-    [{"tokens": 0}, {"tokens": 1}, {"done": False}, {"drop": True}],
-    ids=["empty", "one-event", "no-done", "dropped"],
+    [
+        {"tokens": 0},
+        {"tokens": 1},
+        {"tokens": 1, "usage": 100},
+        {"tokens": 32, "decode_s": 0, "usage": 128},
+        {"done": False},
+        {"drop": True},
+        {"script": [(0, _text("a")), (0.2, _text("b")), (0, ERROR), (0, "[DONE]")]},
+    ],
+    ids=[
+        "empty",
+        "one-event",
+        "one-event-usage",
+        "burst",
+        "no-done",
+        "dropped",
+        "error-event",
+    ],  # fmt: skip
 )
 def test_empty_or_interrupted_streams_fail_cleanly(log_dir, monkeypatch, kw):
     monkeypatch.setattr(bench, "PROMPTS", bench.PROMPTS[:1])
-    srv = streaming_server(first_s=0, decode_s=0.2, **{"tokens": 8, **kw})
+    srv = streaming_server(**{"first_s": 0, "decode_s": 0.2, "tokens": 8, **kw})
     try:
         url = f"http://127.0.0.1:{srv.server_port}/v1"
         result = runner.invoke(app, ["bench", "--url", url])

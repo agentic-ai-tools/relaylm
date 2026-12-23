@@ -138,6 +138,7 @@ def _run(model="org/A", tps=4.0, predicted=(1.0, 3.0), version=None, **extra):
             "modeled_io_s": 0.5,
             "active_params_b": 10.0,
             "estimator_version": version or ESTIMATOR_VERSION,
+            "token_source": "usage",
         }
         | extra
     )
@@ -324,8 +325,8 @@ def test_a_too_slow_run_measures_its_own_plan_only(log_dir):
     args = (["org/M"], "hw", "llamacpp", "ram-resident")
     assert telemetry.latest_speed(*args) is None  # routing keeps to ok runs
     # One slow run, a busy machine say, is outvoted by the others.
-    telemetry.record(_event(6.0))
-    telemetry.record(_event(6.0))
+    telemetry.record(_event(6.0) | {"token_source": "usage"})
+    telemetry.record(_event(6.0) | {"token_source": "usage"})
     assert _history().lookup(MODEL, PLAN, MACHINE) == 6.0
 
 
@@ -386,3 +387,25 @@ def test_a_speed_counted_from_events_says_so(log_dir, source, tags):
     telemetry.record(_event(5.0) | {"token_source": "usage"})  # an exact run wins
     est = estimate(PLAN, MODEL, MACHINE, _history())
     assert est.assumed == () and est.decode_tps[0] in (5.0, 5.5)
+
+
+# FS-007.6.28
+@pytest.mark.parametrize("source", ["stream_events", None])
+def test_a_speed_counted_from_events_corrects_no_other_model(log_dir, source):
+    telemetry.record(_run(token_source=source))
+    assert _cal() is None
+    # The engine's own per-turn figures do not depend on how tokens were counted.
+    telemetry.record(
+        _run(token_source=source, io_s_per_token=1.0, compute_s_per_token=0.2)
+    )
+    cal = _cal()
+    assert cal.io_scale == pytest.approx(2.0)
+    assert cal.compute_s_per_b == pytest.approx(0.02)
+
+
+# FS-007.6.28
+def test_event_counts_do_not_push_out_a_reliable_ratio(log_dir):
+    telemetry.record(_run(tps=4.0, token_source="server_timings"))
+    for _ in range(5):
+        telemetry.record(_run(tps=1.0, token_source="stream_events"))
+    assert _cal().ratio == pytest.approx(2.0)
