@@ -332,3 +332,15 @@ def test_a_command_ended_by_a_signal_exits_as_in_a_shell() -> None:
 
     kill = "import os; os.kill(os.getpid(), 15)"
     assert _child([sys.executable, "-c", kill], dict(os.environ)) == 128 + 15
+
+
+def test_a_command_that_cannot_run_is_a_clear_error() -> None:
+    with patch(
+        "relaylm.cloud.run.subprocess.Popen",
+        side_effect=PermissionError(13, "Permission denied"),
+    ):
+        result = runner.invoke(
+            app, ["cloud", "run", "--target", "direct", "--", "./script"]
+        )
+    assert result.exit_code == 126  # as a shell says
+    assert "cannot run ./script" in result.output

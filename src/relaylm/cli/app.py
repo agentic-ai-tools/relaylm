@@ -14,16 +14,22 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from relaylm.ami.analyzer import ModelArchitecture
+    from relaylm.ami.backends import Choice
     from relaylm.ami.bench import BenchResult
     from relaylm.ami.endpoints import InferenceEndpoint
     from relaylm.ami.estimator import Estimate
-    from relaylm.ami.planner import Plan
+    from relaylm.ami.planner import Plan, Row
     from relaylm.ami.profiler import MemoryTopology
     from relaylm.cloud.log import CallLog
-    from relaylm.container.vllm import ResolvedVLLMArgs, VLLMOverrides
+    from relaylm.container.vllm import ResolvedVLLMArgs, VLLMManager, VLLMOverrides
     from relaylm.hardware.detector import HardwareProfile
     from relaylm.models.registry import ModelSpec
     from relaylm.models.selector import Backend
+
+    # (arch, hardware plan, its estimate, a backend's choice, why others cannot)
+    FitRow = tuple[
+        ModelArchitecture, Plan | None, Estimate | None, Choice | None, dict[str, str]
+    ]
 
 
 def _version_callback(value: bool) -> None:
@@ -584,6 +590,350 @@ def setup(
     )
 
 
+def _named_model(
+    models: str,
+    label: str,
+    llamacpp: bool,
+    probe: "Callable[[ModelSpec], tuple[str, str]]",
+    has_token: bool,
+) -> "ModelSpec":
+    """The model `--models` names, or an error exit when it cannot be served."""
+    from relaylm.models.access import gated_help
+    from relaylm.models.registry import REGISTRY, find
+    from relaylm.models.selector import resolve_specs, validate_models
+
+    model_list = [m.strip() for m in models.split(",")]
+    invalid = validate_models(model_list)
+    if invalid:
+        typer.echo(f"Error: Invalid model names: {invalid}", err=True)
+        raise typer.Exit(code=2)
+    if len(model_list) > 1:
+        typer.echo(
+            f"Error: {label} serves one model per process; pass a single model "
+            "to --models.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    spec = resolve_specs(model_list)[0]
+    if llamacpp and spec.gguf is None:
+        usable = ", ".join(s.name for s in REGISTRY if s.gguf)
+        typer.echo(
+            f"Error: llama.cpp needs a GGUF build of '{model_list[0]}', and "
+            f"RelayLM knows none. Models it can serve: {usable}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if find(model_list[0]) is None:
+        typer.echo(
+            f"Warning: '{model_list[0]}' is not in the curated registry. "
+            f"Auto-sizing will use heuristic estimates "
+            f"(~{spec.params_b:.1f}B FP16). Pass --max-model-len / "
+            f"--gpu-memory-util to tune if needed."
+        )
+    repo, access = probe(spec)
+    if access == "gated":
+        typer.echo("Error: " + gated_help(repo, has_token), err=True)
+        raise typer.Exit(code=1)
+    if access == "missing":
+        typer.echo(
+            f"Error: '{repo}' was not found on Hugging Face "
+            "(check the spelling; private repos also need HF_TOKEN).",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    return spec
+
+
+def _auto_model(
+    hardware: "HardwareProfile",
+    manager: "VLLMManager | None",
+    *,
+    backend: "Backend",
+    contexts: list[int],
+    tp: int,
+    held_share: float,
+    probe: "Callable[[ModelSpec], tuple[str, str]]",
+    label: str,
+) -> "tuple[ModelSpec, HardwareProfile]":
+    """The model to serve on this hardware, and the hardware it was sized for;
+    an error exit when none fits. `manager` is None for a native install, whose
+    vLLM holds `held_share` of each GPU."""
+    from relaylm.config.loader import load_config
+    from relaylm.models.selector import resolve_specs
+    from relaylm.native import vllm_active
+
+    saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
+    if manager is None:
+        running = vllm_active()
+    else:
+        try:
+            existing = manager.find_existing()
+        except RuntimeError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        running = any(c.status == "running" for c in existing)
+    saved_specs = resolve_specs(saved[:1])
+    # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
+    # can't move to llama.cpp: pick afresh, reconcile replaces the container.
+    saved_ok = bool(saved) and not (
+        backend == "llamacpp" and saved_specs[0].gguf is None
+    )
+    current = saved_specs[0] if running and saved_ok else None
+    if manager is None:
+        # Team mode always gives vLLM this share of each GPU, so it is
+        # ours to reuse, even when this run can't find the saved model.
+        held = held_share * hardware.primary_gpu_vram_gb if running else None
+    else:
+        held = (
+            manager.held_memory_gb(saved_specs[0], hardware.primary_gpu_vram_gb)
+            if saved and running
+            else None
+        )
+    skipped: list[str] = []
+
+    def _available(spec: "ModelSpec") -> bool:
+        repo, access = probe(spec)
+        if access in ("gated", "missing"):
+            skipped.append(repo)
+            return False
+        return True
+
+    chosen, select_hw, note = _pick_model(
+        hardware,
+        backend=backend,
+        contexts=contexts,
+        tp=tp,
+        current=current,
+        held=held,
+        is_available=_available,
+        label=label,
+    )
+    for name in dict.fromkeys(skipped):
+        typer.echo(
+            f"Skipping {name}: gated model, your account has no access. "
+            f"Accept the license at https://huggingface.co/{name} "
+            "and set HF_TOKEN to use it."
+        )
+    if note:
+        typer.echo(note)
+    if chosen is None:
+        if hardware.has_nvidia_gpu:
+            free_gb = hardware.primary_gpu_vram_free_gb
+            total_gb = hardware.primary_gpu_vram_gb
+            room = f"VRAM ({free_gb:.1f} GB free of {total_gb:.1f} GB total)"
+        else:
+            room = (
+                f"RAM ({hardware.ram_available_gb:.1f} GB available "
+                f"of {hardware.ram_gb:.1f} GB total)"
+            )
+        typer.echo(
+            f"No local model fits your available {room}.\n"
+            "Configure a cloud provider to use cloud inference instead:\n"
+            "  relaylm providers add anthropic --key sk-ant-...\n"
+            "  relaylm providers add openai    --key sk-...",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    return chosen, select_hw
+
+
+def _serve_model(
+    manager: "VLLMManager",
+    spec: "ModelSpec",
+    hardware: "HardwareProfile",
+    overrides: "VLLMOverrides",
+    *,
+    llamacpp: bool,
+    hf_token: str | None,
+    assume_yes: bool,
+) -> None:
+    """Start or reuse the model server and wait until it answers, showing
+    progress; an error exit when it does not."""
+    from relaylm.container.runtime import container_logs, container_status
+    from relaylm.container.vllm import VLLM_IMAGE, explain_startup_failure
+    from relaylm.hardware.detector import detect
+
+    label, rt = manager.label, manager.runtime
+    total_vram_gb = hardware.primary_gpu_vram_gb
+    free_vram_gb = hardware.primary_gpu_vram_free_gb
+
+    def _measure_free_vram() -> float:
+        # Called after old containers are removed, so their VRAM counts as free.
+        nonlocal free_vram_gb
+        free_vram_gb = detect().primary_gpu_vram_free_gb
+        return free_vram_gb
+
+    typer.echo(f"Checking for existing {label} container...")
+
+    def _confirm(prompt: str) -> bool:
+        return typer.confirm(prompt, default=False)
+
+    tty = sys.stdout.isatty()
+    last_emit = float("-inf")
+    pull_announced = False
+
+    def _emit(msg: str, elapsed: float) -> None:
+        nonlocal last_emit
+        if tty:
+            typer.echo(f"\r\033[K{msg}", nl=False)
+        elif elapsed - last_emit >= _PROGRESS_THROTTLE_SECONDS:
+            typer.echo(msg)
+            last_emit = elapsed
+
+    def _pull_progress(done: int, total: int, elapsed: float) -> None:
+        nonlocal pull_announced
+        if not pull_announced:
+            pull_announced = True
+            typer.echo(
+                f"Pulling vLLM image ({VLLM_IMAGE}, ~10 GB). "
+                "First pull can take 10-30 minutes depending on your connection."
+                if not llamacpp
+                else f"Pulling llama.cpp image ({manager.image})."
+            )
+        mins, secs = divmod(int(elapsed), 60)
+        _emit(
+            f"  Pulling layers: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
+            elapsed,
+        )
+
+    def _wait_progress(elapsed: float, last_log: str | None) -> None:
+        mins, secs = divmod(int(elapsed), 60)
+        snippet = (last_log or "starting up...").strip()
+        if len(snippet) > _WAIT_LOG_MAX_CHARS:
+            snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
+        _emit(f"  Waiting for {label} ({mins}m{secs:02d}s) | {snippet}", elapsed)
+
+    try:
+        container_id, reused, resolved = manager.reconcile(
+            specs=[spec],
+            gpu=hardware.has_nvidia_gpu,
+            total_vram_gb=total_vram_gb,
+            free_vram_gb=_measure_free_vram,
+            overrides=overrides,
+            hf_token=hf_token,
+            assume_yes=assume_yes,
+            confirm=_confirm,
+            on_pull_progress=_pull_progress,
+        )
+    except RuntimeError as exc:
+        if tty:
+            typer.echo("")
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if tty and pull_announced:
+        typer.echo("")
+
+    if resolved is not None:
+        # vLLM only: llama.cpp has no utilization share (util is 0.0).
+        if total_vram_gb > 0 and not llamacpp:
+            typer.echo(
+                f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
+                f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
+                f"{free_vram_gb:.1f} GB free)"
+            )
+        if total_vram_gb > 0:
+            typer.echo(
+                f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
+                f"overhead {resolved.overhead_gb:.1f} GB + "
+                f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
+            )
+        if llamacpp:
+            where = "GPU" if hardware.has_nvidia_gpu else "CPU"
+            typer.echo(
+                f"llama.cpp: context {resolved.max_model_len} tokens, "
+                f"KV cache {resolved.kv_budget_gb:.1f} GB, all layers on {where}"
+            )
+        else:
+            typer.echo(f"Auto-tuned: {_tuned(resolved)}")
+
+    if reused:
+        typer.echo(f"Reusing existing {label} container: {container_id}")
+    else:
+        typer.echo(f"{label} container started: {container_id}")
+
+    typer.echo(f"Waiting for {label} to load models (5-15 minutes on first run)...")
+    last_emit = float("-inf")
+    ready_start = time.monotonic()
+    ready = manager.wait_until_ready(
+        timeout=900.0,
+        container_id=container_id,
+        on_tick=_wait_progress,
+    )
+    if tty:
+        typer.echo("")
+    if not ready:
+        status = container_status(rt, container_id)
+        if status in ("exited", "dead"):
+            # A Python traceback runs ~50 lines; 80 keeps the root cause.
+            advice = explain_startup_failure(
+                container_logs(rt, container_id, 80),
+                spec.name,
+                bool(hf_token),
+            )
+            typer.echo(
+                f"{label} container exited during startup (status: {status}).\n"
+                f"{advice}\nFull logs: `{rt} logs {container_id}`",
+                err=True,
+            )
+        else:
+            typer.echo(
+                f"{label} did not become ready within 15 minutes. "
+                f"Check container logs: `{rt} logs {container_id}`",
+                err=True,
+            )
+        raise typer.Exit(code=1)
+    ready_elapsed = int(time.monotonic() - ready_start)
+    typer.echo(
+        f"{label} ready at {manager.endpoint_url} "
+        f"(took {ready_elapsed // 60}m{ready_elapsed % 60:02d}s)"
+    )
+
+
+def _undo_agents(config: dict[str, Any], entries: dict[str, Any]) -> None:
+    """Take the router out of the agent files in `entries`, and save `config`
+    with those that could not be edited."""
+    from relaylm.agents.detector import revert_agent_files
+    from relaylm.agents.jsonfile import BY_HAND
+    from relaylm.config.loader import save_config
+
+    skipped_files = revert_agent_files(entries)
+    for name, entry in entries.items():
+        file = entry.get("config_file") if isinstance(entry, dict) else None
+        if name in skipped_files:
+            typer.echo(f"Could not edit {file}: {BY_HAND}.", err=True)
+        elif file:
+            typer.echo(f"Removed the RelayLM router from {file}")
+    if skipped_files:
+        config["agents"] = skipped_files  # tried again next time
+    save_config(config)
+
+
+def _print_router_use(endpoint: str, *, team: bool, agents: bool) -> None:
+    from relaylm.router.litellm import AUTO_MODEL, master_key
+
+    if not (agents or team):
+        # `cloud setup`: only `cloud run`'s proxy uses the key, and it reads it.
+        typer.echo("The router's API key is kept in your keychain.")
+        return
+    typer.echo(
+        f"Use model '{AUTO_MODEL}' for automatic routing ('local' or a "
+        "provider name to pin one).\n"
+        f"API key for the router: {master_key()}"
+    )
+    if team:
+        typer.echo(
+            "On each developer's machine, point the agent at this URL and key."
+            "\nTry it: "
+            f"curl {endpoint}/chat/completions "
+            f'-H "Authorization: Bearer {master_key()}" '
+            '-H "Content-Type: application/json" '
+            f'-d \'{{"model": "{AUTO_MODEL}", '
+            '"messages": [{"role": "user", "content": "Hello"}]}\''
+        )
+    elif agents:
+        typer.echo("Run `relaylm autoconfig --claude-code` to route Claude Code too.")
+
+
 def _run_setup(
     *,
     models: str | None = None,
@@ -607,9 +957,8 @@ def _run_setup(
     from relaylm.container.runtime import detect_runtime, image_id
     from relaylm.container.vllm import server_port
     from relaylm.hardware.detector import detect
-    from relaylm.models.access import check_access, gated_help
-    from relaylm.models.registry import REGISTRY, ModelSpec
-    from relaylm.models.registry import find as find_spec
+    from relaylm.models.access import check_access
+    from relaylm.models.registry import ModelSpec
     from relaylm.models.selector import (
         AGENT_MIN_PARAMS_B,
         LOCAL_ONLY_CONTEXT_TOKENS,
@@ -618,11 +967,9 @@ def _run_setup(
         VLLM_MIN_VRAM_GB,
         Backend,
         pick_backend,
-        resolve_specs,
         select_model,
         spec_to_config_entry,
         tensor_parallel_size,
-        validate_models,
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
     from relaylm.router.litellm import (
@@ -719,7 +1066,6 @@ def _run_setup(
 
     from relaylm.container.vllm import (
         TEAM_GPU_UTIL,
-        VLLM_IMAGE,
         VLLMManager,
         VLLMOverrides,
     )
@@ -791,122 +1137,20 @@ def _run_setup(
 
     select_hw = hardware
     if models:
-        model_list = [m.strip() for m in models.split(",")]
-        invalid = validate_models(model_list)
-        if invalid:
-            typer.echo(f"Error: Invalid model names: {invalid}", err=True)
-            raise typer.Exit(code=2)
-        if len(model_list) > 1:
-            typer.echo(
-                f"Error: {label} serves one model per process; pass a single model "
-                "to --models.",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        selected_specs = resolve_specs(model_list)
-        if llamacpp and selected_specs[0].gguf is None:
-            usable = ", ".join(s.name for s in REGISTRY if s.gguf)
-            typer.echo(
-                f"Error: llama.cpp needs a GGUF build of '{model_list[0]}', and "
-                f"RelayLM knows none. Models it can serve: {usable}",
-                err=True,
-            )
-            raise typer.Exit(code=2)
-        for name, spec in zip(model_list, selected_specs):
-            if find_spec(name) is None:
-                typer.echo(
-                    f"Warning: '{name}' is not in the curated registry. "
-                    f"Auto-sizing will use heuristic estimates "
-                    f"(~{spec.params_b:.1f}B FP16). Pass --max-model-len / "
-                    f"--gpu-memory-util to tune if needed."
-                )
-        repo, access = _probe(selected_specs[0])
-        if access == "gated":
-            typer.echo("Error: " + gated_help(repo, bool(hf_token)), err=True)
-            raise typer.Exit(code=1)
-        if access == "missing":
-            typer.echo(
-                f"Error: '{repo}' was not found on Hugging Face "
-                "(check the spelling; private repos also need HF_TOKEN).",
-                err=True,
-            )
-            raise typer.Exit(code=2)
+        primary = _named_model(models, label, llamacpp, _probe, bool(hf_token))
     else:
-        saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
-        if manager is None:
-            running = native_mod.vllm_active()
-        else:
-            try:
-                existing = manager.find_existing()
-            except RuntimeError as exc:
-                typer.echo(f"Error: {exc}", err=True)
-                raise typer.Exit(code=1) from exc
-            running = any(c.status == "running" for c in existing)
-        saved_specs = resolve_specs(saved[:1])
-        # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
-        # can't move to llama.cpp: pick afresh, reconcile replaces the container.
-        saved_ok = bool(saved) and not (llamacpp and saved_specs[0].gguf is None)
-        current = saved_specs[0] if running and saved_ok else None
-        if manager is None:
-            # Team mode always gives vLLM this share of each GPU, so it is
-            # ours to reuse, even when this run can't find the saved model.
-            util = gpu_memory_util or TEAM_GPU_UTIL
-            held = util * hardware.primary_gpu_vram_gb if running else None
-        else:
-            held = (
-                manager.held_memory_gb(saved_specs[0], hardware.primary_gpu_vram_gb)
-                if saved and running
-                else None
-            )
-        skipped: list[str] = []
-
-        def _available(spec: ModelSpec) -> bool:
-            repo, access = _probe(spec)
-            if access in ("gated", "missing"):
-                skipped.append(repo)
-                return False
-            return True
-
-        chosen, select_hw, note = _pick_model(
+        primary, select_hw = _auto_model(
             hardware,
+            manager,
             backend=backend,
             contexts=contexts,
             tp=tp,
-            current=current,
-            held=held,
-            is_available=_available,
+            held_share=gpu_memory_util or TEAM_GPU_UTIL,
+            probe=_probe,
             label=label,
         )
-        for name in dict.fromkeys(skipped):
-            typer.echo(
-                f"Skipping {name}: gated model, your account has no access. "
-                f"Accept the license at https://huggingface.co/{name} "
-                "and set HF_TOKEN to use it."
-            )
-        if note:
-            typer.echo(note)
-        if chosen is None:
-            if hardware.has_nvidia_gpu:
-                free_gb = hardware.primary_gpu_vram_free_gb
-                total_gb = hardware.primary_gpu_vram_gb
-                room = f"VRAM ({free_gb:.1f} GB free of {total_gb:.1f} GB total)"
-            else:
-                room = (
-                    f"RAM ({hardware.ram_available_gb:.1f} GB available "
-                    f"of {hardware.ram_gb:.1f} GB total)"
-                )
-            typer.echo(
-                f"No local model fits your available {room}.\n"
-                "Configure a cloud provider to use cloud inference instead:\n"
-                "  relaylm providers add anthropic --key sk-ant-...\n"
-                "  relaylm providers add openai    --key sk-...",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        selected_specs = [chosen]
 
-    typer.echo(f"Selected models: {[s.name for s in selected_specs]}")
-    primary = selected_specs[0]
+    typer.echo(f"Selected models: {[primary.name]}")
     if primary.params_b < AGENT_MIN_PARAMS_B:
         typer.echo(
             f"Warning: {primary.name} has under 3B parameters, so coding agents "
@@ -944,13 +1188,10 @@ def _run_setup(
         team=team or None,
         tensor_parallel_size=tp if tp > 1 else None,
     )
-    total_vram_gb = hardware.primary_gpu_vram_gb
-    free_vram_gb = hardware.primary_gpu_vram_free_gb
-
     windows: dict[str, Any]
     if manager is None or rt is None:  # --native
         endpoint, windows = _install_native(
-            selected_specs,
+            [primary],
             hardware,
             overrides,
             hf_token,
@@ -959,139 +1200,14 @@ def _run_setup(
             bind=bind,
         )
     else:
-
-        def _measure_free_vram() -> float:
-            # Called after old containers are removed, so their VRAM counts as free.
-            nonlocal free_vram_gb
-            free_vram_gb = detect().primary_gpu_vram_free_gb
-            return free_vram_gb
-
-        typer.echo(f"Checking for existing {label} container...")
-
-        def _confirm(prompt: str) -> bool:
-            return typer.confirm(prompt, default=False)
-
-        tty = sys.stdout.isatty()
-        last_emit = float("-inf")
-        pull_announced = False
-
-        def _emit(msg: str, elapsed: float) -> None:
-            nonlocal last_emit
-            if tty:
-                typer.echo(f"\r\033[K{msg}", nl=False)
-            elif elapsed - last_emit >= _PROGRESS_THROTTLE_SECONDS:
-                typer.echo(msg)
-                last_emit = elapsed
-
-        def _pull_progress(done: int, total: int, elapsed: float) -> None:
-            nonlocal pull_announced
-            if not pull_announced:
-                pull_announced = True
-                typer.echo(
-                    f"Pulling vLLM image ({VLLM_IMAGE}, ~10 GB). "
-                    "First pull can take 10-30 minutes depending on your connection."
-                    if not llamacpp
-                    else f"Pulling llama.cpp image ({manager.image})."
-                )
-            mins, secs = divmod(int(elapsed), 60)
-            _emit(
-                f"  Pulling layers: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
-                elapsed,
-            )
-
-        def _wait_progress(elapsed: float, last_log: str | None) -> None:
-            mins, secs = divmod(int(elapsed), 60)
-            snippet = (last_log or "starting up...").strip()
-            if len(snippet) > _WAIT_LOG_MAX_CHARS:
-                snippet = snippet[: _WAIT_LOG_MAX_CHARS - 1] + "…"
-            _emit(f"  Waiting for {label} ({mins}m{secs:02d}s) | {snippet}", elapsed)
-
-        try:
-            container_id, reused, resolved = manager.reconcile(
-                specs=selected_specs,
-                gpu=use_gpu,
-                total_vram_gb=total_vram_gb,
-                free_vram_gb=_measure_free_vram,
-                overrides=overrides,
-                hf_token=hf_token,
-                assume_yes=yes,
-                confirm=_confirm,
-                on_pull_progress=_pull_progress,
-            )
-        except RuntimeError as exc:
-            if tty:
-                typer.echo("")
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-        if tty and pull_announced:
-            typer.echo("")
-
-        if resolved is not None:
-            # vLLM only: llama.cpp has no utilization share (util is 0.0).
-            if total_vram_gb > 0 and not llamacpp:
-                typer.echo(
-                    f"GPU budget: {resolved.util * total_vram_gb:.2f} GB "
-                    f"({resolved.util:.0%} of {total_vram_gb:.1f} GB total, "
-                    f"{free_vram_gb:.1f} GB free)"
-                )
-            if total_vram_gb > 0:
-                typer.echo(
-                    f"Runtime allocation: weights {resolved.weights_gb:.1f} GB + "
-                    f"overhead {resolved.overhead_gb:.1f} GB + "
-                    f"KV cache up to {resolved.kv_budget_gb:.1f} GB"
-                )
-            if llamacpp:
-                where = "GPU" if hardware.has_nvidia_gpu else "CPU"
-                typer.echo(
-                    f"llama.cpp: context {resolved.max_model_len} tokens, "
-                    f"KV cache {resolved.kv_budget_gb:.1f} GB, all layers on {where}"
-                )
-            else:
-                typer.echo(f"Auto-tuned: {_tuned(resolved)}")
-
-        if reused:
-            typer.echo(f"Reusing existing {label} container: {container_id}")
-        else:
-            typer.echo(f"{label} container started: {container_id}")
-
-        from relaylm.container.runtime import container_logs, container_status
-        from relaylm.container.vllm import explain_startup_failure
-
-        typer.echo(f"Waiting for {label} to load models (5-15 minutes on first run)...")
-        last_emit = float("-inf")
-        ready_start = time.monotonic()
-        ready = manager.wait_until_ready(
-            timeout=900.0,
-            container_id=container_id,
-            on_tick=_wait_progress,
-        )
-        if tty:
-            typer.echo("")
-        if not ready:
-            status = container_status(rt, container_id)
-            if status in ("exited", "dead"):
-                # A Python traceback runs ~50 lines; 80 keeps the root cause.
-                advice = explain_startup_failure(
-                    container_logs(rt, container_id, 80),
-                    selected_specs[0].name,
-                    bool(hf_token),
-                )
-                typer.echo(
-                    f"{label} container exited during startup (status: {status}).\n"
-                    f"{advice}\nFull logs: `{rt} logs {container_id}`",
-                    err=True,
-                )
-            else:
-                typer.echo(
-                    f"{label} did not become ready within 15 minutes. "
-                    f"Check container logs: `{rt} logs {container_id}`",
-                    err=True,
-                )
-            raise typer.Exit(code=1)
-        ready_elapsed = int(time.monotonic() - ready_start)
-        typer.echo(
-            f"{label} ready at {manager.endpoint_url} "
-            f"(took {ready_elapsed // 60}m{ready_elapsed % 60:02d}s)"
+        _serve_model(
+            manager,
+            primary,
+            hardware,
+            overrides,
+            llamacpp=llamacpp,
+            hf_token=hf_token,
+            assume_yes=yes,
         )
 
         from relaylm.router.litellm import LiteLLMManager
@@ -1116,14 +1232,14 @@ def _run_setup(
                 team=team,
                 on_gpu=use_gpu,  # what the model server was started with
                 predicted_tok_s=_logged_speed(
-                    selected_specs[0].name,
+                    primary.name,
                     backend,
                     use_gpu,
                     image_id(rt, manager.image),  # the engine version it runs
                 ),
                 fresh=_setup_endpoint(
                     "llamacpp" if llamacpp else "vllm",
-                    selected_specs[0],
+                    primary,
                     manager.endpoint_url,
                     CONTAINER_API_BASE,
                     running_context(rt),
@@ -1137,7 +1253,7 @@ def _run_setup(
     config = load_config()
     config["version"] = 1
     config["container_runtime"] = rt
-    config["models"] = [spec_to_config_entry(s) for s in selected_specs]
+    config["models"] = [spec_to_config_entry(primary)]
     config.setdefault("fallback", {"order": ["local"]})
     config["router"] = {
         "type": router,
@@ -1159,19 +1275,7 @@ def _run_setup(
     from relaylm.agents.detector import run_autoconfig
 
     if router == "none" and (entries := config.pop("agents", None)):
-        from relaylm.agents.detector import revert_agent_files
-        from relaylm.agents.jsonfile import BY_HAND
-
-        skipped_files = revert_agent_files(entries)
-        for name, entry in entries.items():
-            file = entry.get("config_file") if isinstance(entry, dict) else None
-            if name in skipped_files:
-                typer.echo(f"Could not edit {file}: {BY_HAND}.", err=True)
-            elif file:
-                typer.echo(f"Removed the RelayLM router from {file}")
-        if skipped_files:
-            config["agents"] = skipped_files  # tried again next time
-        save_config(config)
+        _undo_agents(config, entries)
     if agents and not team:
         # After the router config is saved, so agent files get the new port.
         # A team server isn't where the coding agents run.
@@ -1184,31 +1288,8 @@ def _run_setup(
         endpoint = f"http://{socket.gethostname()}:{router_port}/v1"
     typer.echo("Configuration saved to ~/.config/relaylm/config.yml")
     typer.echo(f"Setup complete! Router ready at {endpoint}")
-    if router != "none" and not (agents or team):
-        # `cloud setup`: only `cloud run`'s proxy uses the key, and it reads it.
-        typer.echo("The router's API key is kept in your keychain.")
-    elif router != "none":
-        from relaylm.router.litellm import AUTO_MODEL, master_key
-
-        typer.echo(
-            f"Use model '{AUTO_MODEL}' for automatic routing ('local' or a "
-            "provider name to pin one).\n"
-            f"API key for the router: {master_key()}"
-        )
-        if team:
-            typer.echo(
-                "On each developer's machine, point the agent at this URL and key."
-                "\nTry it: "
-                f"curl {endpoint}/chat/completions "
-                f'-H "Authorization: Bearer {master_key()}" '
-                '-H "Content-Type: application/json" '
-                f'-d \'{{"model": "{AUTO_MODEL}", '
-                '"messages": [{"role": "user", "content": "Hello"}]}\''
-            )
-        elif agents:
-            typer.echo(
-                "Run `relaylm autoconfig --claude-code` to route Claude Code too."
-            )
+    if router != "none":
+        _print_router_use(endpoint, team=team, agents=agents)
     _secrets_check()
 
 
@@ -1387,173 +1468,80 @@ def _same_name(name: str) -> str:
     return name.casefold()
 
 
-@app.command()
-def fit(
-    models: list[str] = typer.Argument(
-        None,
-        help="Models to check (Hub ids, catalog names, folders or GGUF files); "
-        "default: the catalog",
-    ),
-    as_json: bool = typer.Option(False, "--json", help="Print one JSON document"),
-    model_dir: Path | None = typer.Option(
-        None, "--model-dir", help="Where models live (default: ami.model_dir)"
-    ),
-    start: bool = typer.Option(
-        False, "--start", help="Start the largest useful model on the fastest backend"
-    ),
-) -> None:
-    """The largest useful model this machine can run, and how fast."""
-    import json
-
-    if start and as_json:
-        typer.echo("Use --start or --json, not both.", err=True)
-        raise typer.Exit(code=2)
-
-    from relaylm.ami import analyzer, artifacts, backends, catalog
-    from relaylm.ami.planner import (
-        is_useful,
-        largest_speed_unknown,
-        largest_useful,
-        plan_best,
-    )
-    from relaylm.config.loader import load_config
+def _fit_doc(
+    rows: "list[FitRow]",
+    failures: list[tuple[str, str, str]],
+    space: dict[str, tuple[bool, float]],
+    min_tps: float,
+    winner: "Row | None",
+    unknown: "Row | None",
+    fit_winner: "Row | None",
+) -> dict[str, Any]:
+    """What `relaylm fit --json` prints."""
+    from relaylm.ami.planner import is_useful
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
 
-    ami = load_config().get("ami") or {}
-    try:
-        min_tps = float(ami.get("min_tokens_per_s", 2.0))
-    except (TypeError, ValueError):
-        typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
-        raise typer.Exit(code=1) from None
-    blocked = ami.get("blocked_models") or []
-    if not isinstance(blocked, list) or not all(isinstance(b, str) for b in blocked):
-        typer.echo(
-            "ami.blocked_models in config.yml must be a list of model names.", err=True
-        )
-        raise typer.Exit(code=1)
-    blocked = {_same_name(b) for b in blocked}
-    from relaylm.ami import profiler
-
-    topo = _ami_topology(model_dir)
-    folder = _ami_folder(model_dir)
-    by_device = {profiler.device(folder): topo}  # one probe per disk
-    read: set[int] = set()  # disks whose speed was read from a model's file
-    engines = _engines(model_dir)
-
-    # (arch, hardware plan, its estimate, backend's choice, reasons)
-    rows: list[
-        tuple[
-            ModelArchitecture,
-            Plan | None,
-            Estimate | None,
-            backends.Choice | None,
-            dict[str, str],
-        ]
-    ] = []
-    # (name, status, why) of each model that is not planned
-    failures: list[tuple[str, str, str]] = []
-    if models:
-        archs = []
-        # `<model> <quant>` names exist only in the catalog, not on the Hub.
-        listed = {a.name: a for a in catalog.candidates() if " " in a.name}
-        for name in models:
-            if _same_name(name) in blocked:
-                failures.append((name, "blocked", _BLOCKED))
-                continue
-            try:
-                # Plan from the files that would be started: a local folder may be
-                # incomplete and a cached copy used, or a later split part named.
-                files = None
-                if os.path.exists(os.path.expanduser(name)):
-                    roots = artifacts.search_roots(folder)
-                    files = artifacts.local_artifact(name, roots)
-                elif name in listed:
-                    archs.append(listed[name])
-                    continue
-                archs.append(analyzer.analyze(name, files=files))
-            except analyzer.AnalyzerError as exc:
-                failures.append((name, "error", str(exc)))
-    else:
-        archs = []
-        for arch in catalog.candidates():
-            if _same_name(arch.name) in blocked:
-                failures.append((arch.name, "blocked", _BLOCKED))
-            else:
-                archs.append(arch)
-    # Per model: whether its files are on disk, and the free GB where they are
-    # or would be downloaded. Judged per model, never summed (FS-005.3.15).
-    space: dict[str, tuple[bool, float]] = {}
-    for arch in archs:
-        here, on_disk = _model_topology(arch.name, folder, by_device, read)
-        space[arch.name] = (on_disk, here.storage.free_gb)
-        # Hardware alone: modeled, since speeds belong to a backend (FS-005.3.19).
-        best = plan_best(arch, here, MIN_CONTEXT_TOKENS)
-        if best is None:
-            rows.append((arch, None, None, None, {}))
-        else:
-            choice, reasons = backends.pick(arch, here, MIN_CONTEXT_TOKENS, engines)
-            rows.append((arch, *best, choice, reasons))
-    # The largest model a backend here can run, and the largest the hardware fits.
-    runnable = {r[0].name: r[3] for r in rows if r[3]}
-    run_rows = [(r[0], r[3][1], r[3][2]) for r in rows if r[3]]
-    winner = largest_useful(run_rows, min_tps)
-    unknown = largest_speed_unknown(run_rows)
-    fit_winner = largest_useful([r[:3] for r in rows], min_tps)
-    # What a backend runs usefully fits, whatever was modeled (FS-005.3.31).
-    if winner and (
-        not fit_winner or winner[0].total_params_b >= fit_winner[0].total_params_b
-    ):
-        fit_winner = winner
-
-    if as_json:
-        out = []
-        for arch, plan, est, choice, reasons in rows:
-            on_disk, free = space[arch.name]
-            row: dict[str, Any] = {
-                "model": arch.name,
-                "total_params_b": arch.total_params_b,
-                "size_estimated": bool(_size_note(arch)),
-                "on_disk": on_disk,
-            }
-            if not on_disk:
-                row |= {"download_gb": arch.weights_gb, "free_gb": free}
-            if plan is None:
-                row |= {"status": "does_not_fit", "problem": "does not fit"}
-            else:
-                if choice:
-                    plan, est = choice[1], choice[2]
-                    row["status"] = "ok" if est else "speed_unknown"
-                else:
-                    row |= {"status": "no_backend", "backend_problems": reasons}
-                if est is None:
-                    row["problem"] = "not enough data"
-                row |= {
-                    "backend": choice[0].name if choice else None,
-                    "policy": plan.policy,
-                    "decode_tps": list(est.decode_tps) if est else None,
-                    "full_context_tps": est.full_context_tps if est else None,
-                    "basis": est.basis if est else None,
-                    "assumed": list(est.assumed) if est else [],
-                    "load_s": est.load_s if est else None,
-                    "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
-                    **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
-                }
-            out.append(row)
-        out += [
-            {"model": name, "status": status, "problem": why}
-            for name, status, why in failures
-        ]
-        doc = {
-            "context": MIN_CONTEXT_TOKENS,
-            "min_tokens_per_s": min_tps,
-            "models": out,
-            "largest_useful": winner[0].name if winner else None,
-            "largest_fit": fit_winner[0].name if fit_winner else None,
-            "largest_speed_unknown": unknown[0].name if unknown else None,
+    out = []
+    for arch, plan, est, choice, reasons in rows:
+        on_disk, free = space[arch.name]
+        row: dict[str, Any] = {
+            "model": arch.name,
+            "total_params_b": arch.total_params_b,
+            "size_estimated": bool(_size_note(arch)),
+            "on_disk": on_disk,
         }
-        typer.echo(json.dumps(doc, indent=2))
-        return
+        if not on_disk:
+            row |= {"download_gb": arch.weights_gb, "free_gb": free}
+        if plan is None:
+            row |= {"status": "does_not_fit", "problem": "does not fit"}
+        else:
+            if choice:
+                plan, est = choice[1], choice[2]
+                row["status"] = "ok" if est else "speed_unknown"
+            else:
+                row |= {"status": "no_backend", "backend_problems": reasons}
+            if est is None:
+                row["problem"] = "not enough data"
+            row |= {
+                "backend": choice[0].name if choice else None,
+                "policy": plan.policy,
+                "decode_tps": list(est.decode_tps) if est else None,
+                "full_context_tps": est.full_context_tps if est else None,
+                "basis": est.basis if est else None,
+                "assumed": list(est.assumed) if est else [],
+                "load_s": est.load_s if est else None,
+                "useful": bool(choice) and is_useful((arch, plan, est), min_tps),
+                **{f"{t}_gb": plan.tier_gb(t) for t in ("gpu", "ram", "nvme")},
+            }
+        out.append(row)
+    out += [
+        {"model": name, "status": status, "problem": why}
+        for name, status, why in failures
+    ]
+    return {
+        "context": MIN_CONTEXT_TOKENS,
+        "min_tokens_per_s": min_tps,
+        "models": out,
+        "largest_useful": winner[0].name if winner else None,
+        "largest_fit": fit_winner[0].name if fit_winner else None,
+        "largest_speed_unknown": unknown[0].name if unknown else None,
+    }
 
+
+def _print_fit(
+    rows: "list[FitRow]",
+    failures: list[tuple[str, str, str]],
+    space: dict[str, tuple[bool, float]],
+    folder: Path,
+    min_tps: float,
+    winner: "Row | None",
+    unknown: "Row | None",
+    fit_winner: "Row | None",
+) -> None:
+    """The table `relaylm fit` prints, and its largest models."""
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+
+    runnable = {r[0].name: r[3] for r in rows if r[3]}
     width = max([len(r[0].name) for r in rows] + [len(f[0]) for f in failures] + [5])
     for arch, plan, est, choice, reasons in rows:
         size = f"{arch.total_params_b:.1f}B"
@@ -1631,6 +1619,121 @@ def fit(
         f"Context {MIN_CONTEXT_TOKENS} tokens. "
         "Prompt processing speed is not estimated."
     )
+
+
+@app.command()
+def fit(
+    models: list[str] = typer.Argument(
+        None,
+        help="Models to check (Hub ids, catalog names, folders or GGUF files); "
+        "default: the catalog",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print one JSON document"),
+    model_dir: Path | None = typer.Option(
+        None, "--model-dir", help="Where models live (default: ami.model_dir)"
+    ),
+    start: bool = typer.Option(
+        False, "--start", help="Start the largest useful model on the fastest backend"
+    ),
+) -> None:
+    """The largest useful model this machine can run, and how fast."""
+    import json
+
+    if start and as_json:
+        typer.echo("Use --start or --json, not both.", err=True)
+        raise typer.Exit(code=2)
+
+    from relaylm.ami import analyzer, artifacts, backends, catalog
+    from relaylm.ami.planner import (
+        largest_speed_unknown,
+        largest_useful,
+        plan_best,
+    )
+    from relaylm.config.loader import load_config
+    from relaylm.models.selector import MIN_CONTEXT_TOKENS
+
+    ami = load_config().get("ami") or {}
+    try:
+        min_tps = float(ami.get("min_tokens_per_s", 2.0))
+    except (TypeError, ValueError):
+        typer.echo("ami.min_tokens_per_s in config.yml must be a number.", err=True)
+        raise typer.Exit(code=1) from None
+    blocked = ami.get("blocked_models") or []
+    if not isinstance(blocked, list) or not all(isinstance(b, str) for b in blocked):
+        typer.echo(
+            "ami.blocked_models in config.yml must be a list of model names.", err=True
+        )
+        raise typer.Exit(code=1)
+    blocked = {_same_name(b) for b in blocked}
+    from relaylm.ami import profiler
+
+    topo = _ami_topology(model_dir)
+    folder = _ami_folder(model_dir)
+    by_device = {profiler.device(folder): topo}  # one probe per disk
+    read: set[int] = set()  # disks whose speed was read from a model's file
+    engines = _engines(model_dir)
+
+    rows: list[FitRow] = []
+    # (name, status, why) of each model that is not planned
+    failures: list[tuple[str, str, str]] = []
+    if models:
+        archs = []
+        # `<model> <quant>` names exist only in the catalog, not on the Hub.
+        listed = {a.name: a for a in catalog.candidates() if " " in a.name}
+        for name in models:
+            if _same_name(name) in blocked:
+                failures.append((name, "blocked", _BLOCKED))
+                continue
+            try:
+                # Plan from the files that would be started: a local folder may be
+                # incomplete and a cached copy used, or a later split part named.
+                files = None
+                if os.path.exists(os.path.expanduser(name)):
+                    roots = artifacts.search_roots(folder)
+                    files = artifacts.local_artifact(name, roots)
+                elif name in listed:
+                    archs.append(listed[name])
+                    continue
+                archs.append(analyzer.analyze(name, files=files))
+            except analyzer.AnalyzerError as exc:
+                failures.append((name, "error", str(exc)))
+    else:
+        archs = []
+        for arch in catalog.candidates():
+            if _same_name(arch.name) in blocked:
+                failures.append((arch.name, "blocked", _BLOCKED))
+            else:
+                archs.append(arch)
+    # Per model: whether its files are on disk, and the free GB where they are
+    # or would be downloaded. Judged per model, never summed (FS-005.3.15).
+    space: dict[str, tuple[bool, float]] = {}
+    for arch in archs:
+        here, on_disk = _model_topology(arch.name, folder, by_device, read)
+        space[arch.name] = (on_disk, here.storage.free_gb)
+        # Hardware alone: modeled, since speeds belong to a backend (FS-005.3.19).
+        best = plan_best(arch, here, MIN_CONTEXT_TOKENS)
+        if best is None:
+            rows.append((arch, None, None, None, {}))
+        else:
+            choice, reasons = backends.pick(arch, here, MIN_CONTEXT_TOKENS, engines)
+            rows.append((arch, *best, choice, reasons))
+    # The largest model a backend here can run, and the largest the hardware fits.
+    run_rows = [(r[0], r[3][1], r[3][2]) for r in rows if r[3]]
+    winner = largest_useful(run_rows, min_tps)
+    unknown = largest_speed_unknown(run_rows)
+    fit_winner = largest_useful([r[:3] for r in rows], min_tps)
+    # What a backend runs usefully fits, whatever was modeled (FS-005.3.31).
+    if winner and (
+        not fit_winner or winner[0].total_params_b >= fit_winner[0].total_params_b
+    ):
+        fit_winner = winner
+
+    if as_json:
+        doc = _fit_doc(rows, failures, space, min_tps, winner, unknown, fit_winner)
+        typer.echo(json.dumps(doc, indent=2))
+        return
+
+    _print_fit(rows, failures, space, folder, min_tps, winner, unknown, fit_winner)
     if start:
         chosen = winner or unknown
         if unknown and not winner:
@@ -2094,6 +2197,8 @@ def autoconfig(
         result = run_autoconfig(**opts)
         typer.echo(result.summary)
         _secrets_check()
+        if result.failed:
+            raise typer.Exit(code=1)
 
     except (typer.Exit, typer.Abort):
         raise  # both are RuntimeErrors: not a failure of autoconfig
@@ -2276,6 +2381,9 @@ def cloud_run(
     except FileNotFoundError as exc:
         typer.echo(f"Error: command not found: {cmd[0]}", err=True)
         raise typer.Exit(code=127) from exc
+    except OSError as exc:  # e.g. a script that is not executable
+        typer.echo(f"Error: cannot run {cmd[0]}: {exc}", err=True)
+        raise typer.Exit(code=126) from exc
     if log is not None:
         typer.echo(one_line(log, code), err=True)
     raise typer.Exit(code=code)

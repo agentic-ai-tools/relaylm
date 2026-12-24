@@ -33,6 +33,7 @@ class AutoconfigResult:
     changes: list[ConfigChange] = field(default_factory=list)
     backup: ConfigBackup | None = None
     summary: str = ""
+    failed: bool = False  # an agent file could not be written
 
 
 @dataclass
@@ -44,7 +45,9 @@ class RevertResult:
 @dataclass
 class AgentConfigResult:
     agent: str
-    status: str  # "written", "unchanged" or "manual" (file has comments)
+    # "written", "unchanged", "manual" (file has comments) or "failed" (the
+    # file cannot be written; `snippet` says why)
+    status: str
     path: Path
     backup: Path | None = None
     snippet: str = ""

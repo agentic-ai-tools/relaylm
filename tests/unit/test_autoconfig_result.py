@@ -1,4 +1,7 @@
+from pathlib import Path
+
 from relaylm.schemas.autoconfig import (
+    AgentConfigResult,
     AutoconfigResult,
     CodingAgent,
     ConfigBackup,
@@ -252,3 +255,53 @@ def test_agents_get_an_address_they_can_open(host: str, url: str) -> None:
     with patch("relaylm.agents.opencode.apply") as apply:
         detector._configure_agent_files(config, found, False, False, False)
     assert apply.call_args.args[0] == url
+
+
+def test_an_agent_file_that_cannot_be_written_is_reported(tmp_path: Path) -> None:
+    """A read-only settings file (Nix) must not hide what was written before it."""
+    from unittest.mock import patch
+
+    from relaylm.agents import detector
+    from relaylm.config.loader import load_config, save_config
+
+    save_config({"router": {"type": "litellm", "host": "127.0.0.1", "port": 4000}})
+    found = [CodingAgent(name="opencode", display_name="OpenCode", detected=True)]
+    written = AgentConfigResult(
+        agent="opencode",
+        status="written",
+        path=tmp_path / "opencode.json",
+        backup=tmp_path / "before.json",
+    )
+    with (
+        patch.object(detector, "detect_agents", return_value=found),
+        patch("relaylm.agents.opencode.apply", return_value=written),
+        patch(
+            "relaylm.agents.claude_code.apply",
+            side_effect=PermissionError(13, "Read-only", "settings.json"),
+        ),
+    ):
+        summary = detector.run_autoconfig(claude_code=True).summary
+    assert "could not write" in summary
+    assert "settings.json" in summary
+    agents = load_config()["agents"]
+    assert agents["opencode"]["backup_file"] == str(tmp_path / "before.json")
+    assert "config_file" not in agents.get("claude-code", {})
+    save_config({})
+
+
+def test_revert_keeps_the_entry_of_a_file_it_cannot_write(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from relaylm.agents import detector
+
+    entries = {
+        "opencode": {"config_file": str(tmp_path / "opencode.json")},
+        "claude-code": {"config_file": str(tmp_path / "settings.json")},
+    }
+    with (
+        patch("relaylm.agents.opencode.remove", side_effect=PermissionError("ro")),
+        patch("relaylm.agents.claude_code.remove") as remove,
+    ):
+        skipped = detector.revert_agent_files(entries)
+    assert skipped == {"opencode": entries["opencode"]}
+    remove.assert_called_once()
