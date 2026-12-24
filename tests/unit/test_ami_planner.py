@@ -89,8 +89,9 @@ def test_huge_moe_only_streams_experts():
     plans = plan_policies(MOE_700B, topo(), CTX)
     assert [p for p, plan in plans.items() if plan] == ["stream-experts"]
     plan = plans["stream-experts"]
-    assert plan.tier_of("experts") == "nvme"
-    assert plan.tier_of("resident") == "ram"  # 10 GB does not fit an 8 GB card
+    tiers = {part: tier for part, tier, _ in plan.placements}
+    assert tiers["experts"] == "nvme"
+    assert tiers["resident"] == "ram"  # 10 GB does not fit an 8 GB card
 
 
 # FS-005.6.1

@@ -376,7 +376,7 @@ as the `relaylm` system user, with the model cache in
 `/var/lib/relaylm/hf`. It needs the NVIDIA driver already installed.
 The services start at boot and restart after a crash, so a reboot needs
 nothing from you. Running setup again changes nothing unless the settings
-changed. Logs:
+changed or the last run failed. Logs:
 `journalctl -u relaylm-vllm`. After `relaylm providers add`, run setup
 again to apply the new key.
 
@@ -879,7 +879,8 @@ relaylm providers remove openai
 ```
 
 This deletes the provider's key and settings. A running router stops sending
-prompts to it right away.
+prompts to it right away. If the credential manager won't delete the key, the
+command says so and changes nothing.
 
 ### Prompt Routing
 
@@ -1122,7 +1123,8 @@ reply failed to parse as JSON (`bad_json`). RelayLM doesn't check the reply
 against the schema: valid JSON that breaks it is for your app's own checks to
 catch. `cloud run` prints a one-line summary when the command ends, naming
 the model that served the run; if the command fails before any model call,
-the summary says so with its exit code.
+the summary says so with its exit code. Ctrl-C goes to your command, and
+`cloud run` waits for it to clean up.
 
 ```bash
 relaylm cloud log                  # summary of the last run, per model

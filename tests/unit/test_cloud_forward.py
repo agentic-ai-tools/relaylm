@@ -186,3 +186,19 @@ def test_placeholder_or_missing_credentials_are_refused(
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", PLACEHOLDER)
     with pytest.raises(RuntimeError, match="AWS credentials"):
         Forwarder.from_env({"AWS_REGION": "us-east-1"})
+
+
+def test_a_reply_cut_off_midway_is_an_error_reply(
+    bedrock: StubBedrock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+
+    def cut(self: http.client.HTTPResponse, amt: int | None = None) -> bytes:
+        raise http.client.IncompleteRead(b"{", 99)
+
+    monkeypatch.setattr(http.client.HTTPResponse, "read", cut)
+    status, body, _ = _forwarder(bedrock, KEYS | {"AWS_REGION": "us-east-1"}).send(
+        "POST", "/model/m/converse", b"{}", {}
+    )
+    assert status == 503
+    assert b"not reachable" in body

@@ -7,6 +7,7 @@ chain (environment, profile, SSO). Replies and errors come back as Bedrock
 sent them. A failure is never answered by the local model (FR-009a).
 """
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -134,7 +135,7 @@ class Forwarder:
             return exc.code, exc.read(), dict(exc.headers.items())
         except TimeoutError:
             return _error(408, "ModelTimeoutException", "Bedrock took too long.")
-        except (urllib.error.URLError, ConnectionError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:  # or cut off mid-reply
             return _error(
                 503, "ServiceUnavailableException", f"Bedrock is not reachable: {exc}"
             )

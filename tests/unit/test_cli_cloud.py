@@ -286,9 +286,49 @@ def test_child_runs_the_command_found_on_the_childs_path(tmp_path: Path) -> None
     exe = tmp_path / (name + (".bat" if os.name == "nt" else ""))
     exe.write_text("exit 0\n")
     exe.chmod(0o755)
-    run = MagicMock(return_value=MagicMock(returncode=0))
-    with patch("relaylm.cloud.run.subprocess.run", run):
+    popen = MagicMock()
+    popen.return_value.__enter__.return_value.wait.return_value = 0
+    with patch("relaylm.cloud.run.subprocess.Popen", popen):
         _child([name, "-x"], {"PATH": str(tmp_path)})
-    argv = run.call_args.args[0]
+    argv = popen.call_args.args[0]
     assert Path(argv[0]).resolve() == exe.resolve()
     assert argv[1:] == ["-x"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sends a POSIX signal")
+def test_ctrl_c_lets_the_command_clean_up(tmp_path: Path) -> None:
+    """The terminal sends Ctrl-C to the command too: `cloud run` waits for it."""
+    import signal
+    import subprocess
+    import time
+
+    child = (
+        "import pathlib, sys, time\n"
+        "try:\n"
+        "    pathlib.Path('started').touch(); time.sleep(30)\n"
+        "except KeyboardInterrupt:\n"
+        "    time.sleep(1); pathlib.Path('cleaned').touch(); sys.exit(7)\n"
+    )
+    parent = (
+        "import os, signal, sys\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        "from relaylm.cloud.run import _child\n"
+        "sys.exit(_child([sys.executable, '-c', sys.argv[1]], dict(os.environ)))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", parent, child], cwd=tmp_path, start_new_session=True
+    )
+    deadline = time.monotonic() + 15
+    while not (tmp_path / "started").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGINT)
+    assert proc.wait(timeout=15) == 7
+    assert (tmp_path / "cleaned").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX exit codes")
+def test_a_command_ended_by_a_signal_exits_as_in_a_shell() -> None:
+    from relaylm.cloud.run import _child
+
+    kill = "import os; os.kill(os.getpid(), 15)"
+    assert _child([sys.executable, "-c", kill], dict(os.environ)) == 128 + 15

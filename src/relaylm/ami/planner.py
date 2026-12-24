@@ -31,10 +31,6 @@ class Plan:
         used = sum(gb for _, t, gb in self.placements if t == tier)
         return used + (self.cache_gb if tier == "ram" else 0.0)
 
-    def tier_of(self, part: str) -> str | None:
-        tiers = [(gb, t) for p, t, gb in self.placements if p == part]
-        return max(tiers)[1] if tiers else None
-
 
 @dataclass(frozen=True)
 class _Sizes:

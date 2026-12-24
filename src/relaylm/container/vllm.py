@@ -4,9 +4,10 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from relaylm import netproxy
 from relaylm.container.runtime import (
@@ -68,6 +69,11 @@ TEAM_GPU_UTIL = 0.90
 _TEAM_AVG_CONTEXT = 8192
 _TEAM_SEQS_MIN = 8
 _TEAM_SEQS_MAX = 256
+
+
+def server_port(config: Mapping[str, Any]) -> int:
+    """The model server's port on this machine: the last setup's, else 8000."""
+    return int((config.get("router") or {}).get("vllm_port", LOCAL_PORT))
 
 
 def _tool_args(model_name: str) -> list[str]:

@@ -116,3 +116,22 @@ def test_wait_stops_when_unit_restarts() -> None:
     ):
         assert native._wait("http://127.0.0.1:8000/v1/models", "u", 5) is False
     sleep.assert_not_called()
+
+
+def test_a_failed_install_restarts_the_services_next_time(tmp_path: Path) -> None:
+    _install(tmp_path, MagicMock(), installed=False)
+
+    def fail(cmd: list[str]) -> None:
+        if cmd[:2] == ["systemctl", "daemon-reload"]:
+            raise native.subprocess.CalledProcessError(1, cmd, stderr="busy")
+
+    env = {"LITELLM_MASTER_KEY": "sk-new"}
+    with pytest.raises(RuntimeError, match="busy"):
+        _install(tmp_path, MagicMock(side_effect=fail), installed=True, env=env)
+    # The files are already as wanted, but the running services are not.
+    again = MagicMock()
+    _install(tmp_path, again, installed=True, env=env)
+    assert ["systemctl", "restart", "relaylm-vllm", "relaylm-litellm"] in _cmds(again)
+    last = MagicMock()
+    _install(tmp_path, last, installed=True, env=env)
+    assert not any(c[:2] == ["systemctl", "restart"] for c in _cmds(last))

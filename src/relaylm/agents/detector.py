@@ -337,12 +337,13 @@ def _configure_agent_files(
     run, the files that would be written instead."""
     from relaylm.agents import claude_code, opencode
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
-    from relaylm.router.litellm import master_key
+    from relaylm.router.litellm import local_host, master_key
 
     router = config.get("router", {})
     if router.get("type") != "litellm":
         return [], []
-    url = f"http://{router.get('host', '127.0.0.1')}:{router.get('port', 4000)}/v1"
+    host = local_host(router.get("host", "127.0.0.1"))
+    url = f"http://{host}:{router.get('port', 4000)}/v1"
     want_opencode = any(a.name == "opencode" for a in detected)
     if dry_run:
         files = [str(opencode.config_path())] if want_opencode else []

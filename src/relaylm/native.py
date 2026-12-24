@@ -242,9 +242,15 @@ def install(
     """Install or update both services, then wait until they answer.
 
     Idempotent: packages already at the wanted version are not reinstalled,
-    and a service restarts only when its unit, config or env changed.
-    Raises RuntimeError on failure.
+    and a service restarts only when its unit, config or env changed, or when
+    the last install ended before its restart. Raises RuntimeError on failure.
     """
+    # There until the services run what is on disk: a later run finds the files
+    # as wanted, and could not tell that the old ones are still in use.
+    pending = ETC / "restart-pending"
+    unfinished = pending.exists()
+    ETC.mkdir(parents=True, exist_ok=True)
+    pending.touch()
     try:
         _ensure_user()
         new_vllm = _ensure_venv(
@@ -287,12 +293,13 @@ def install(
         _run(["systemctl", "daemon-reload"])
         _run(["systemctl", "enable", VLLM_UNIT, LITELLM_UNIT])
         restart = []
-        if vllm_changed or vllm_env_changed or new_vllm:
+        if unfinished or vllm_changed or vllm_env_changed or new_vllm:
             restart.append(VLLM_UNIT)
-        if litellm_changed or cfg_changed or env_changed or new_litellm:
+        if unfinished or litellm_changed or cfg_changed or env_changed or new_litellm:
             restart.append(LITELLM_UNIT)
         if restart:
             _run(["systemctl", "restart", *restart])
+        pending.unlink()
         # No-op for running units; starts them after a reboot-less stop.
         _run(["systemctl", "start", VLLM_UNIT, LITELLM_UNIT])
     except subprocess.CalledProcessError as exc:

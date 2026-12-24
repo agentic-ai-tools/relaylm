@@ -98,10 +98,14 @@ def _child(cmd: Sequence[str], env: Mapping[str, str]) -> int:
     # Windows looks for a bare name next to RelayLM's own python.exe before
     # PATH, so `python` would skip an active venv: find it on the child's PATH.
     argv = [shutil.which(cmd[0], path=env.get("PATH")) or cmd[0], *cmd[1:]]
-    try:
-        return subprocess.run(argv, env=dict(env), check=False).returncode
-    except KeyboardInterrupt:
-        return 130
+    with subprocess.Popen(argv, env=dict(env)) as child:
+        while True:
+            try:
+                code = child.wait()
+                break
+            except KeyboardInterrupt:
+                continue  # the terminal sent it Ctrl-C too: let it clean up
+    return code if code >= 0 else 128 - code  # ended by a signal: as a shell says
 
 
 def run(

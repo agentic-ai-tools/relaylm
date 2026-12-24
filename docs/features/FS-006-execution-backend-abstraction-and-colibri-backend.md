@@ -90,6 +90,7 @@ The earlier backend work is in `specs/011-backend-merge` and `specs/010-cpu-back
 - **FS-006.3.34** `relaylm fit --start` starts the largest useful model (FS-006.3.19). When there is none, it starts `largest_speed_unknown` (FS-005.3.30), after printing `The speed of <name> is unknown; starting it to measure it.` Either way it calls `pick`, on a fresh read of the topology, with the engines `fit` used, so with the topology unchanged it starts the backend and policy that `fit` printed. How a start of unknown speed is judged is FS-007.3.24. When there is nothing to start, the model named by `No backend can run <name>:` is the one of FS-006.3.19 or, when no hardware speed is known (`largest_fit` is `null`), the largest `no_backend` model; it exits 1.
 - **FS-006.3.35** A model of unknown speed whose newest logged start on this machine (at most 90 days old) is `failed_start` gives way to the largest other one: a failed start leaves the speed unknown, so the same model would be tried at every run. `fit --start` prints `<name> did not start last time; skipping it.` With no other, as when it is named alone, it is tried again.
 - **FS-006.3.36** The `vllm` and `llamacpp` backends use the container runtime `relaylm setup` saved (`container_runtime`) when it works, since the router can only reach containers of its own runtime; otherwise Podman, then Docker.
+- **FS-006.3.37** They also use the model server port setup saved (`router.vllm_port`, else 8000), as does `relaylm bench` without `--url`, so setup's own server is recognized on any port.
 
 ## 4. Design
 
@@ -173,6 +174,7 @@ The exact `coli` flags are not fixed in this spec. They are those of `MIN_VERSIO
 - **FS-006.6.58** Verifies FS-006.3.35. After the larger of two models of unknown speed failed to start, `fit --start` says so and starts the smaller; named alone, the larger one is tried again.
 - **FS-006.6.59** Verifies FS-006.3.27. Without an index, shards 1 to 3 of 3, and 0 to 2, are complete; a missing middle or last one, 1, 2 and 4 of 3, a number present twice in place of another, and files that declare different totals are not, and the reason gives the first missing number. Shards 1 to 4 of 3 are refused. A folder in `COLI_MODEL_DIRS` supplies missing numbers, and a number outside the range there changes nothing.
 - **FS-006.6.60** Verifies FS-006.3.36. With `container_runtime: docker` saved and Podman also working, the `vllm` backend's runtime is `docker`.
+- **FS-006.6.61** Verifies FS-006.3.37. With `vllm_port: 9000` saved, the `vllm` backend's URL, launch port and signature are those of setup's server on port 9000, and `relaylm bench` measures that URL.
 
 ## 7. Decomposition and dependencies
 
@@ -207,3 +209,4 @@ None.
 - 2026-12-23: FS-006.3.27 and FS-006.3.28 corrected after an external review, FS-006.6.59 added and FS-006.6.44 extended: shards 1, 2 and 4 of 3 counted as complete, because only the count of numbers was checked, and any GGUF with `ngram` in its name stood in for a missing last part.
 - 2026-12-23: FS-006.3.16 and FS-006.3.33 rank by FS-005.3.34.
 - 2026-12-24: after an audit, FS-006.3.36 added (`fit --start` could pick another runtime than setup's), the `cloud` backend and `list_backends()` removed from FS-006.3.2 (only tests used them), FS-006.6.2 checks the values setup passes (`fit --start` refused setup's own llama.cpp server), and FS-006.3.15 limits Colibrì to Linux (without `/proc`, `stop` reported a server stopped that still ran).
+- 2026-12-24: FS-006.3.37 added after a second audit: after `relaylm setup --port 9000`, `fit --start` refused setup's own server and `relaylm bench` measured port 8000.

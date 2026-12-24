@@ -108,3 +108,14 @@ def test_a_refused_write_never_leaves_the_old_key_in_use(own_dir, monkeypatch) -
     monkeypatch.setattr(vault, "delete_password", vault.set_password, raising=False)
     with pytest.raises(RuntimeError, match="kept the old key"):
         store_key(TEST_SERVICE, "newer")
+
+
+def test_a_key_the_manager_keeps_is_not_reported_deleted(own_dir, monkeypatch) -> None:
+    from relaylm.providers import keychain
+
+    vault = _ReadOnlyVault()
+    vault.items[TEST_SERVICE, "api_key"] = "k"
+    monkeypatch.setattr(vault, "delete_password", vault.set_password, raising=False)
+    monkeypatch.setattr(keychain, "_keyring_module", vault)
+    with pytest.raises(RuntimeError, match="kept the key"):
+        delete_key(TEST_SERVICE)

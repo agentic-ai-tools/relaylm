@@ -182,7 +182,7 @@ def _router_endpoints(
     record holds it (an install from before FS-010.3.7)."""
     from relaylm.ami import endpoints
     from relaylm.ami.backends import colibri
-    from relaylm.container.vllm import running_context
+    from relaylm.container.vllm import running_context, server_port
     from relaylm.router.litellm import CONTAINER_API_BASE
 
     stored = [r for r in endpoints.load() if not fresh or r.host_url != fresh.host_url]
@@ -197,8 +197,7 @@ def _router_endpoints(
     kept = [r for r in kept if r.router_url]  # `stop` alone needs the others
     models = config.get("models") or []
     if models and not any(_is_setups(r) for r in kept):
-        port = (config.get("router") or {}).get("vllm_port", 8000)
-        local = f"http://127.0.0.1:{port}/v1"
+        local = f"http://127.0.0.1:{server_port(config)}/v1"
         native = config.get("install") == "native"
         name = models[0]["name"]
         rt = config.get("container_runtime", "docker")
@@ -606,6 +605,7 @@ def _run_setup(
     from relaylm.config.backup import create_backup
     from relaylm.config.loader import load_config, save_config
     from relaylm.container.runtime import detect_runtime, image_id
+    from relaylm.container.vllm import server_port
     from relaylm.hardware.detector import detect
     from relaylm.models.access import check_access, gated_help
     from relaylm.models.registry import REGISTRY, ModelSpec
@@ -649,7 +649,7 @@ def _run_setup(
     last = load_config()
     last_router = last.get("router") or {}
     if port is None:
-        port = last_router.get("vllm_port", 8000)
+        port = server_port(last)
     if router_port is None:
         # With --router none, `port` is where agents reach the model server.
         routed = last_router.get("type") == "litellm"
@@ -1233,11 +1233,12 @@ def add(
         )
         raise typer.Exit(code=2)
 
-    resolved_key = key
-    if resolved_key is None and not yes:
-        resolved_key = getpass.getpass(f"Enter {name} API key: ")
+    if key is None and not yes:
+        resolved_key = getpass.getpass(f"Enter {name} API key: ").strip()
+    else:
+        resolved_key = (key or "").strip()
 
-    if resolved_key is None:
+    if not resolved_key:
         typer.echo(
             "Error: API key is required (use --key or enter when prompted)", err=True
         )
@@ -1274,7 +1275,11 @@ def remove_cmd(
             f"Error: provider must be 'anthropic' or 'openai', got '{name}'", err=True
         )
         raise typer.Exit(code=2)
-    ProviderManager().remove_provider(name)
+    try:
+        ProviderManager().remove_provider(name)
+    except RuntimeError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     typer.echo(f"Provider '{name}' removed.")
     _apply_providers()
 
@@ -1668,9 +1673,10 @@ def bench(
     """Measure time to first token and decode speed of a running server."""
     from relaylm.ami import bench as ami_bench
     from relaylm.ami import profiler, telemetry
-    from relaylm.container.vllm import LOCAL_PORT
+    from relaylm.config.loader import load_config
+    from relaylm.container.vllm import server_port
 
-    target = (url or f"http://127.0.0.1:{LOCAL_PORT}/v1").rstrip("/")
+    target = (url or f"http://127.0.0.1:{server_port(load_config())}/v1").rstrip("/")
     try:
         result = ami_bench.run(target, tokens)
     except RuntimeError as exc:
@@ -2089,6 +2095,8 @@ def autoconfig(
         typer.echo(result.summary)
         _secrets_check()
 
+    except (typer.Exit, typer.Abort):
+        raise  # both are RuntimeErrors: not a failure of autoconfig
     except PermissionError:
         typer.echo(
             "Error: Could not write config. "

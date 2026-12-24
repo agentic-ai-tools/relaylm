@@ -112,6 +112,32 @@ def test_backends_use_the_runtime_setup_saved(monkeypatch):
         vllm_backend._runtime.cache_clear()
 
 
+# FS-006.6.61
+def test_fit_and_bench_use_the_port_setup_saved(podman, monkeypatch):
+    monkeypatch.setattr(
+        "relaylm.config.loader.load_config",
+        lambda: {"container_runtime": "podman", "router": {"vllm_port": 9000}},
+    )
+    spec = find("Qwen/Qwen3-8B-AWQ")
+    b = backends.get_backend("vllm")
+    assert b.endpoint() == "http://127.0.0.1:9000/v1"
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", spec.weights_gb),))
+    launch = b.configure(arch(spec.name, total=spec.params_b), plan)
+    setups = VLLMManager(runtime="podman", port=9000, backend="vllm", gpu=True)
+    assert launch.port == 9000
+    assert launch.signature == setups._signature([spec], True, VLLMOverrides())
+
+    seen = []
+
+    def run(url, tokens):
+        seen.append(url)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(bench, "run", run)
+    runner.invoke(app, ["bench"])
+    assert seen == ["http://127.0.0.1:9000/v1"]
+
+
 # FS-006.6.2
 def test_start_never_replaces_setups_server(podman, monkeypatch):
     spec = find("Qwen/Qwen3-8B-AWQ")

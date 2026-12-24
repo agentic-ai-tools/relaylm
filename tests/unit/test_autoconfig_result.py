@@ -217,3 +217,38 @@ class TestAgentFiles:
         assert json.loads(_oc(env).read_text())["provider"] == {}
         settings = json.loads((env / ".claude" / "settings.json").read_text())
         assert settings["env"] == {}
+
+
+def test_refusing_without_a_prompt_prints_no_second_error() -> None:
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from relaylm.cli.app import app
+
+    found = [CodingAgent(name="opencode", display_name="OpenCode", detected=True)]
+    with patch("relaylm.agents.detector.detect_agents", return_value=found):
+        result = CliRunner().invoke(app, ["autoconfig"])
+    assert result.exit_code == 1
+    assert "Refusing to apply" in result.output
+    assert "Error during autoconfig" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("host", "url"),
+    [
+        ("0.0.0.0", "http://127.0.0.1:4000/v1"),
+        ("::", "http://127.0.0.1:4000/v1"),
+        ("fd00::5", "http://[fd00::5]:4000/v1"),
+    ],
+)
+def test_agents_get_an_address_they_can_open(host: str, url: str) -> None:
+    from unittest.mock import patch
+
+    from relaylm.agents import detector
+
+    found = [CodingAgent(name="opencode", display_name="OpenCode", detected=True)]
+    config = {"router": {"type": "litellm", "host": host, "port": 4000}}
+    with patch("relaylm.agents.opencode.apply") as apply:
+        detector._configure_agent_files(config, found, False, False, False)
+    assert apply.call_args.args[0] == url
