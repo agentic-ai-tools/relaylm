@@ -53,8 +53,8 @@ def blocked(path: Path) -> bool:
 
 
 BY_HAND = (
-    "it has comments or is not plain JSON. Delete the settings that mention "
-    "relaylm by hand (for Claude Code, also ANTHROPIC_BASE_URL and "
+    "it has comments, is not plain JSON or is read-only. Delete the settings "
+    "that mention relaylm by hand (for Claude Code, also ANTHROPIC_BASE_URL and "
     "ANTHROPIC_AUTH_TOKEN)"
 )
 

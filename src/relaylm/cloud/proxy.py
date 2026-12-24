@@ -244,8 +244,13 @@ def _handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
             for name, value in headers.items():
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError:
+                # The app stopped waiting (boto3 does after 60 s); the call was
+                # still made, so the caller goes on to log it.
+                self.close_connection = True
 
         def _bedrock(self, fwd: Forwarder, method: str) -> None:
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))

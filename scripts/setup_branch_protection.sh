@@ -25,11 +25,6 @@ if ! command -v gh &>/dev/null; then
   exit 1
 fi
 
-if ! command -v jq &>/dev/null; then
-  echo "Error: jq is not installed." >&2
-  exit 1
-fi
-
 # Detect repository
 REPO="${GITHUB_REPOSITORY:-}"
 if [ -z "$REPO" ]; then
@@ -72,31 +67,8 @@ JSON
 
 API_URL="repos/$REPO/branches/main/protection"
 
-# Fetch current settings
-echo "Fetching current branch protection settings..."
-CURRENT=$(gh api "$API_URL" 2>/dev/null || echo "null")
-
-if [ "$CURRENT" = "null" ]; then
-  echo "  No existing protection rules found."
-  CHANGES=$(echo "$EXPECTED" | jq '{add: .}')
-else
-  echo "  Existing protection rules detected."
-  CHANGES=$(jq -n \
-    --argjson expected "$EXPECTED" \
-    --argjson current "$CURRENT" \
-    '{
-      add: $expected,
-      remove: null
-    }')
-fi
-
-echo ""
-echo "=== Changes to apply ==="
-echo "$CHANGES" | jq '.add' | head -20
-if echo "$CHANGES" | jq '.remove != null' | grep -q true; then
-  echo "... and removals:"
-  echo "$CHANGES" | jq '.remove'
-fi
+echo "=== Settings to apply ==="
+echo "$EXPECTED"
 
 if [ "$DRY_RUN" = true ]; then
   echo ""

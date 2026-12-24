@@ -80,3 +80,14 @@ def test_cli_prints_and_writes(tmp_path: Path) -> None:
     written = runner.invoke(app, ["cloud", "instructions", "--write", str(target)])
     assert written.exit_code == 0
     assert START in target.read_text()
+
+
+def test_write_keeps_the_files_line_endings(tmp_path: Path) -> None:
+    for before in (b"# Mine\nx\n", b"# Mine\r\nx\r\n"):
+        path = tmp_path / "AGENTS.md"
+        path.write_bytes(before)
+        write(path)
+        after = path.read_bytes()
+        assert after.startswith(before)
+        crlf = after.count(b"\r\n")
+        assert crlf == (after.count(b"\n") if b"\r" in before else 0)

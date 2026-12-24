@@ -29,31 +29,24 @@ def _call(
         raise RuntimeError(f"`{cmd[0]} {cmd[1]}` could not run: {exc}") from exc
 
 
-def detect_runtime() -> str | None:
-    podman_path = shutil.which("podman")
-    docker_path = shutil.which("docker")
+def _works(name: str) -> bool:
+    path = shutil.which(name)
+    if path is None:
+        return False
+    try:
+        result = subprocess.run(
+            [path, "info"], capture_output=True, text=True, timeout=10
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+    return result.returncode == 0
 
-    if podman_path:
-        try:
-            result = subprocess.run(
-                [podman_path, "info"], capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                return "podman"
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
 
-    if docker_path:
-        try:
-            result = subprocess.run(
-                [docker_path, "info"], capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                return "docker"
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
-
-    return None
+def detect_runtime(prefer: str | None = None) -> str | None:
+    """The first runtime that works: `prefer` (the one setup saved, which holds
+    RelayLM's containers), then Podman, then Docker."""
+    names = dict.fromkeys(filter(None, (prefer, "podman", "docker")))
+    return next((name for name in names if _works(name)), None)
 
 
 def runtime_limits(runtime: str) -> tuple[float | None, int | None]:

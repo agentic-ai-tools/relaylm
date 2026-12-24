@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -164,54 +165,48 @@ def _wsl2_windows_home() -> Path | None:
     return None
 
 
-def _detect_claude_code() -> CodingAgent:
-    settings = Path.home() / ".claude" / "settings.json"
-    if settings.exists():
-        path = str(settings)
-        return CodingAgent(
-            name="claude-code",
-            display_name="Claude Code",
-            detected=True,
-            detected_via="config",
-            install_path=path,
-            version=_agent_version("claude", path),
-        )
-    shim = shutil.which("claude")
-    if shim:
-        return CodingAgent(
-            name="claude-code",
-            display_name="Claude Code",
-            detected=True,
-            detected_via="path",
-            install_path=shim,
-            version=_agent_version("claude", shim),
-        )
-    win_home = _wsl2_windows_home()
-    if win_home is not None:
-        npm_globals = win_home / "AppData" / "Roaming" / "npm"
-        for win_path in (
-            win_home / ".claude" / "settings.json",
-            npm_globals / "claude.cmd",
-            npm_globals / "claude",
-        ):
-            if win_path.exists():
-                path = str(win_path)
-                return CodingAgent(
-                    name="claude-code",
-                    display_name="Claude Code",
-                    detected=True,
-                    detected_via="wsl-windows-host",
-                    install_path=path,
-                    version=_agent_version("claude", path),
-                )
-    return CodingAgent(
-        name="claude-code",
-        display_name="Claude Code",
-        detected=False,
-    )
-
-
+_NPM = "AppData/Roaming/npm"
 _OPENCODE_CONFIG_NAMES = ("opencode.json", "opencode.jsonc")
+
+
+def _detect(
+    name: str,
+    display_name: str,
+    binary: str,
+    configs: list[Path],
+    windows_configs: list[str],
+) -> CodingAgent:
+    """Look for an agent by its config files, then on PATH, then, from WSL2, in
+    the Windows home (`windows_configs` are relative to it)."""
+
+    def found(via: str, at: str) -> CodingAgent:
+        return CodingAgent(
+            name=name,
+            display_name=display_name,
+            detected=True,
+            detected_via=via,
+            install_path=at,
+            version=_agent_version(binary, at),
+        )
+
+    for config in configs:
+        if config.exists():
+            return found("config", str(config))
+    if shim := shutil.which(binary):
+        return found("path", shim)
+    if win_home := _wsl2_windows_home():
+        npm = (f"{_NPM}/{binary}.cmd", f"{_NPM}/{binary}")
+        for relative in (*windows_configs, *npm):
+            if (win_home / relative).exists():
+                return found("wsl-windows-host", str(win_home / relative))
+    return CodingAgent(name=name, display_name=display_name, detected=False)
+
+
+def _detect_claude_code() -> CodingAgent:
+    settings = ".claude/settings.json"
+    return _detect(
+        "claude-code", "Claude Code", "claude", [Path.home() / settings], [settings]
+    )
 
 
 def _opencode_config_candidates() -> list[Path]:
@@ -228,51 +223,16 @@ def _opencode_config_candidates() -> list[Path]:
 
 
 def _detect_opencode() -> CodingAgent:
-    for candidate in _opencode_config_candidates():
-        if candidate.exists():
-            path = str(candidate)
-            return CodingAgent(
-                name="opencode",
-                display_name="OpenCode",
-                detected=True,
-                detected_via="config",
-                install_path=path,
-                version=_agent_version("opencode", path),
-            )
-    shim = shutil.which("opencode")
-    if shim:
-        return CodingAgent(
-            name="opencode",
-            display_name="OpenCode",
-            detected=True,
-            detected_via="path",
-            install_path=shim,
-            version=_agent_version("opencode", shim),
-        )
-    win_home = _wsl2_windows_home()
-    if win_home is not None:
-        appdata = win_home / "AppData" / "Roaming"
-        npm_globals = appdata / "npm"
-        for win_path in (
-            *(win_home / ".config" / "opencode" / n for n in _OPENCODE_CONFIG_NAMES),
-            *(appdata / "opencode" / n for n in _OPENCODE_CONFIG_NAMES),
-            npm_globals / "opencode.cmd",
-            npm_globals / "opencode",
-        ):
-            if win_path.exists():
-                path = str(win_path)
-                return CodingAgent(
-                    name="opencode",
-                    display_name="OpenCode",
-                    detected=True,
-                    detected_via="wsl-windows-host",
-                    install_path=path,
-                    version=_agent_version("opencode", path),
-                )
-    return CodingAgent(
-        name="opencode",
-        display_name="OpenCode",
-        detected=False,
+    return _detect(
+        "opencode",
+        "OpenCode",
+        "opencode",
+        _opencode_config_candidates(),
+        [
+            f"{folder}/opencode/{name}"
+            for folder in (".config", "AppData/Roaming")
+            for name in _OPENCODE_CONFIG_NAMES
+        ],
     )
 
 
@@ -317,6 +277,8 @@ def _agent_config_lines(results: list[AgentConfigResult]) -> str:
                 f"  {name}: {r.path} has comments, so RelayLM left it alone. "
                 f"Add this to it:\n{r.snippet}"
             )
+        elif r.status == "failed":
+            lines.append(f"  {name}: could not write {r.path} ({r.snippet})")
         elif r.status == "unchanged":
             lines.append(f"  {name}: already configured ({r.path})")
         elif r.agent == "opencode":
@@ -337,32 +299,51 @@ def _configure_agent_files(
     run, the files that would be written instead."""
     from relaylm.agents import claude_code, opencode
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
-    from relaylm.router.litellm import master_key
+    from relaylm.router.litellm import local_host, master_key
 
     router = config.get("router", {})
     if router.get("type") != "litellm":
         return [], []
-    url = f"http://{router.get('host', '127.0.0.1')}:{router.get('port', 4000)}/v1"
+    host = local_host(router.get("host", "127.0.0.1"))
+    url = f"http://{host}:{router.get('port', 4000)}/v1"
     want_opencode = any(a.name == "opencode" for a in detected)
+    # Opted in before: follow a router that moved, or Claude Code stops working.
+    entry = (config.get("agents") or {}).get("claude-code") or {}
+    if entry.get("config_file") == str(claude_code.settings_path()):
+        claude_code_flag = claude_code_flag or claude_code.routed()
     if dry_run:
         files = [str(opencode.config_path())] if want_opencode else []
         if claude_code_flag:
             files.append(str(claude_code.settings_path()))
         return [], files
     key = master_key()
-    results = []
+    results: list[AgentConfigResult] = []
+
+    def attempt(agent: str, path: Path, apply: Callable[[], AgentConfigResult]) -> None:
+        # One read-only file must not lose the record of what another got.
+        try:
+            results.append(apply())
+        except OSError as exc:
+            results.append(AgentConfigResult(agent, "failed", path, snippet=str(exc)))
+
     if want_opencode:
-        results.append(
-            opencode.apply(
+        attempt(
+            "opencode",
+            opencode.config_path(),
+            lambda: opencode.apply(
                 url,
                 key,
                 set_default=set_default,
                 context=router.get("context", MIN_CONTEXT_TOKENS),
                 auto_context=router.get("auto_context", MIN_CONTEXT_TOKENS),
-            )
+            ),
         )
     if claude_code_flag:
-        results.append(claude_code.apply(url, key))
+        attempt(
+            "claude-code",
+            claude_code.settings_path(),
+            lambda: claude_code.apply(url, key),
+        )
     return results, []
 
 
@@ -421,7 +402,7 @@ def run_autoconfig(
             # Merge: an agent not configured this run keeps its file and backup.
             agents_config[name] = {**(agents_config.get(name) or {}), **change.value}
         for r in agent_results:
-            if r.status == "manual":
+            if r.status in ("manual", "failed"):
                 continue
             entry = agents_config.setdefault(r.agent, {})
             old = previous.get(r.agent, {})
@@ -483,10 +464,11 @@ def run_autoconfig(
         changes=changes,
         backup=backup,
         summary=summary,
+        failed=any(r.status == "failed" for r in agent_results),
     )
 
 
-def _revert_agent_files(agents: dict[str, Any]) -> dict[str, Any]:
+def revert_agent_files(agents: dict[str, Any]) -> dict[str, Any]:
     """Undo only what RelayLM wrote into each agent file: edits the developer
     made since are kept. Returns the entries whose file cannot be edited."""
     from relaylm.agents import claude_code, jsonfile, opencode
@@ -501,10 +483,13 @@ def _revert_agent_files(agents: dict[str, Any]) -> dict[str, Any]:
             continue
         saved = entry.get("backup_file")
         backup = Path(saved) if saved else None  # a missing file reads as {}
-        if name == "opencode":
-            opencode.remove(Path(target), backup)
-        elif name == "claude-code":
-            claude_code.remove(Path(target), backup)
+        try:
+            if name == "opencode":
+                opencode.remove(Path(target), backup)
+            elif name == "claude-code":
+                claude_code.remove(Path(target), backup)
+        except OSError:  # read-only: tried again next time
+            skipped[name] = entry
     return skipped
 
 
@@ -518,7 +503,7 @@ def revert_autoconfig() -> RevertResult:
             success=False,
             message="No autoconfig backup found. Run `relaylm autoconfig` first.",
         )
-    if skipped := _revert_agent_files(config.get("agents") or {}):
+    if skipped := revert_agent_files(config.get("agents") or {}):
         config["agents"] = skipped  # so the next revert tries these again
         save_config(config)
         files = ", ".join(e["config_file"] for e in skipped.values())

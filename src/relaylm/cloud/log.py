@@ -182,7 +182,12 @@ class Prices:
 
 def load_prices(path: Path) -> Prices:
     """Read `model: {input: x, output: y}` (USD per 1k tokens); ValueError if bad."""
-    data = yaml.safe_load(path.read_text()) or {}
+    try:
+        data = yaml.safe_load(path.read_text()) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path} is not valid YAML: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold `model-id: {{input: x, output: y}}` lines")
     table = {}
     for model, rates in data.items():
         try:

@@ -235,16 +235,16 @@ relaylm setup [OPTIONS]
 |--------|-------------|
 | `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
-| `--runtime TEXT` | Force container runtime: `podman` or `docker` |
-| `--port INTEGER` | vLLM port (default: 8000) |
+| `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman) |
+| `--port INTEGER` | vLLM port (default: the last setup's, else 8000) |
 | `--router TEXT` | Prompt router: `litellm` (default) or `none` |
-| `--router-port INTEGER` | Prompt router port (default: 4000) |
+| `--router-port INTEGER` | Prompt router port (default: the last setup's, else 4000) |
 | `--max-model-len INTEGER` | *Advanced.* Override the auto-computed vLLM context length |
 | `--max-num-seqs INTEGER` | *Advanced.* Override the default concurrent-sequence cap (1) |
 | `--gpu-memory-util FLOAT` | *Advanced.* Override the auto-computed vLLM memory fraction |
 | `--team` | Shared server: LiteLLM listens on the network and vLLM is sized for many users and all GPUs. See [Team Mode](#team-mode) |
 | `--native` | With `--team`, on Linux: install vLLM and LiteLLM as systemd services instead of containers (run with `sudo`) |
-| `--bind TEXT` | With `--team`: the address LiteLLM listens on (default: `0.0.0.0`). vLLM always stays on localhost |
+| `--bind TEXT` | With `--team`: the address LiteLLM listens on (default: the last team setup's, else `0.0.0.0`). vLLM always stays on localhost |
 
 The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
@@ -277,6 +277,10 @@ RelayLM picks the model server from **total** VRAM on GPU 0:
 | NVIDIA, 24 GB VRAM or more | vLLM | `vllm/vllm-openai` | fp16 or 4-bit AWQ (AWQ needs an Ampere or newer GPU), from the registry |
 | NVIDIA, under 24 GB | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server-cuda` | Qwen3 GGUF, all layers on GPU 0 |
 | No NVIDIA GPU | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server` | Qwen3 GGUF, on the CPU |
+
+Each RelayLM release uses one tested version of these images, and of the
+vLLM package that `--native` installs. After an upgrade that raises it, the
+next `relaylm setup` downloads the new image and restarts the model server.
 
 With llama.cpp, RelayLM uses the official Qwen3 GGUF builds from Hugging
 Face (`Q8_0` for 0.6B/1.7B, `Q4_K_M` for 4B/8B/14B). It picks the largest
@@ -372,7 +376,7 @@ as the `relaylm` system user, with the model cache in
 `/var/lib/relaylm/hf`. It needs the NVIDIA driver already installed.
 The services start at boot and restart after a crash, so a reboot needs
 nothing from you. Running setup again changes nothing unless the settings
-changed. Logs:
+changed or the last run failed. Logs:
 `journalctl -u relaylm-vllm`. After `relaylm providers add`, run setup
 again to apply the new key.
 
@@ -542,7 +546,7 @@ CPU only; to use the GPU, build Colibrì for CUDA yourself.
 `coli` runs on the first `python3` on `PATH`, so activate that venv in the
 shell where you run `relaylm fit` and `fit --start` too.
 
-It runs on Linux and in WSL2, not native Windows. Keep its models on a local
+It runs on Linux and in WSL2 only, not on macOS or native Windows. Keep its models on a local
 NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
 experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
 then on `PATH`, then in `~/colibri/c/coli`.
@@ -875,7 +879,8 @@ relaylm providers remove openai
 ```
 
 This deletes the provider's key and settings. A running router stops sending
-prompts to it right away.
+prompts to it right away. If the credential manager won't delete the key, the
+command says so and changes nothing.
 
 ### Prompt Routing
 
@@ -903,7 +908,8 @@ change the list in `config.yml`; see
 for the local model's context window goes to the cloud providers, in
 `fallback.order`. "Too long" means more than the context minus 4,096
 tokens kept for the reply, minus 10% because the router counts tokens
-differently from the model: about 11k tokens at a 16k context. A coding
+differently from the model: about 11k tokens at a 16k context. Below an
+8k context, half of it is kept for the reply instead. A coding
 agent's session therefore starts locally and moves to the cloud as it
 grows.
 
@@ -920,7 +926,8 @@ server, and an address on port 8001 is Colibrì.
 
 It speaks both the OpenAI API (`/v1/chat/completions`) and the Anthropic API
 (`/v1/messages`). To run without a router, use `relaylm setup --router none`;
-this removes the router container and agents talk to vLLM directly.
+this removes the router container, and the router from the config files of
+OpenCode and Claude Code. Point your agent at vLLM yourself.
 
 The router needs an API key, because it spends your cloud credits and other
 users on the same machine can reach `127.0.0.1`. `relaylm setup` creates the
@@ -943,8 +950,8 @@ This scans for Claude Code (`~/.claude/settings.json` or `claude` on PATH) and O
 
 With the LiteLLM router configured, autoconfig also writes the agents' own config files. It backs up each file to `~/.config/relaylm/backups/` before changing it and keeps every other setting:
 
-- **OpenCode** (automatic): adds a `relaylm` provider with models `relaylm-auto` and `local` to `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `%USERPROFILE%\.config\opencode\` on Windows). Each model gets its real context window as its limit, so OpenCode compacts the conversation before it overflows: `local` gets the local model's; `relaylm-auto` gets the smallest window among your cloud models (it sends long prompts there), or the local one without a cloud provider. Session titles use `local` (`small_model`). Unless you have picked other models, the default becomes `relaylm/relaylm-auto` with a cloud provider and `relaylm/local` without; `--set-default` forces `relaylm/relaylm-auto`. If the file contains comments, RelayLM leaves it alone and prints the block to paste, because rewriting would delete the comments.
-- **Claude Code** (opt-in): `relaylm autoconfig --claude-code` sets the router's `env` keys in `~/.claude/settings.json`. After that, every Claude Code session goes through the router, so Claude Code stops working while the router is down. `relaylm setup --router none` removes these keys again.
+- **OpenCode** (automatic): adds a `relaylm` provider with models `relaylm-auto` and `local` to `~/.config/opencode/opencode.json` (or `opencode.jsonc`; `%USERPROFILE%\.config\opencode\` on Windows). Each model gets its real context window as its limit, so OpenCode compacts the conversation before it overflows: `local` gets the local model's; `relaylm-auto` gets the smallest window among your cloud models (it sends long prompts there), or the local one without a cloud provider. Session titles use `local` (`small_model`). Unless you have picked other models, the default becomes `relaylm/relaylm-auto` with a cloud provider and `relaylm/local` without; `--set-default` forces `relaylm/relaylm-auto`. If the file contains comments, RelayLM leaves it alone and prints the block to paste, because rewriting would delete the comments. A file it cannot write is named in the summary, and the other agents are still set up.
+- **Claude Code** (opt-in): `relaylm autoconfig --claude-code` sets the router's `env` keys in `~/.claude/settings.json`. After that, every Claude Code session goes through the router, so Claude Code stops working while the router is down. Once opted in, later runs of `relaylm setup` or `relaylm autoconfig` keep the address up to date. `relaylm setup --router none` removes these keys again.
 
 If no supported agents are detected, the command lists Claude Code and OpenCode as the currently supported tools and exits without changing anything.
 
@@ -1116,7 +1123,8 @@ reply failed to parse as JSON (`bad_json`). RelayLM doesn't check the reply
 against the schema: valid JSON that breaks it is for your app's own checks to
 catch. `cloud run` prints a one-line summary when the command ends, naming
 the model that served the run; if the command fails before any model call,
-the summary says so with its exit code.
+the summary says so with its exit code. Ctrl-C goes to your command, and
+`cloud run` waits for it to clean up.
 
 ```bash
 relaylm cloud log                  # summary of the last run, per model
@@ -1296,7 +1304,8 @@ relaylm cloud setup --yes    # if you use only the local cloud stack
 relaylm setup --team --yes   # team server installed with containers
 ```
 
-Setup starts new containers with your saved settings:
+Setup starts new containers with your saved settings (ports, container
+runtime and, with `--team`, the listen address):
 
 - **Model files**: they are cached in `~/.cache/huggingface`, so nothing is
   downloaded again.

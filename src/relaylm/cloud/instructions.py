@@ -22,7 +22,8 @@ def render() -> str:
 def write(path: Path) -> None:
     """Add the instructions to `path` as one marked section, replacing it if present."""
     section = f"{START}\n{render()}{END}"
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    raw = path.read_bytes().decode("utf-8") if path.exists() else ""
+    text = raw.replace("\r\n", "\n")
     head, start, rest = text.partition(START)
     if start:
         _, end, tail = rest.partition(END)
@@ -31,4 +32,6 @@ def write(path: Path) -> None:
         text = head + section + tail
     else:
         text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + section + "\n"
-    path.write_text(text, encoding="utf-8")
+    # In the file's own line endings, or every line of it would show as changed.
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    path.write_bytes(text.replace("\n", newline).encode("utf-8"))

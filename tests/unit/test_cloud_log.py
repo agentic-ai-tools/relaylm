@@ -195,3 +195,13 @@ def test_one_line_names_the_served_model() -> None:
     text = one_line(_log(_records()), exit_code=0)
     assert "Qwen/Qwen3-4B" in text
     assert "1 bad JSON" in text
+
+
+@pytest.mark.parametrize("text", ["- a list\n", "model: {input: 1\n"])
+def test_a_price_file_of_the_wrong_shape_is_a_clear_error(
+    tmp_path: Path, text: str
+) -> None:
+    path = tmp_path / "prices.yml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="prices.yml"):
+        load_prices(path)

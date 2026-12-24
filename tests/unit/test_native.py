@@ -39,12 +39,17 @@ def test_preflight_requires_root() -> None:
 def _install(
     tmp_path: Path,
     run: MagicMock,
-    installed: str | None,
+    installed: bool,
     env: dict[str, str] | None = None,
 ) -> None:
+    pins = {"vllm": native.VLLM_VERSION, "litellm": native.LITELLM_VERSION}
+
+    def versions(venv: Path, package: str) -> str | None:
+        return pins[package] if installed else None
+
     with (
         patch.object(native, "_ensure_user"),
-        patch.object(native, "_installed", return_value=installed),
+        patch.object(native, "_installed", side_effect=versions),
         patch.object(native, "_run", run),
         patch.object(native, "_wait", return_value=True),
         patch.object(native, "ETC", tmp_path / "etc"),
@@ -68,16 +73,15 @@ def _cmds(run: MagicMock) -> list[list[str]]:
 
 def test_first_install_then_rerun_is_a_no_op(tmp_path: Path) -> None:
     first = MagicMock()
-    _install(tmp_path, first, installed=None)
+    _install(tmp_path, first, installed=False)
     cmds = _cmds(first)
-    assert any("pip" in c[0] and c[-1] == "vllm" for c in cmds)
+    assert any("pip" in c[0] and c[-1] == f"vllm=={native.VLLM_VERSION}" for c in cmds)
     assert any(c[-1] == f"litellm[proxy]=={native.LITELLM_VERSION}" for c in cmds)
     assert ["systemctl", "restart", "relaylm-vllm", "relaylm-litellm"] in cmds
     assert (tmp_path / "units" / "relaylm-vllm.service").exists()
 
     again = MagicMock()
-    # vllm unpinned: any version counts; litellm must match the pin.
-    _install(tmp_path, again, installed=native.LITELLM_VERSION)
+    _install(tmp_path, again, installed=True)
     cmds = _cmds(again)
     assert not any("pip" in c[0] or "venv" in c for c in cmds)
     assert not any(c[:2] == ["systemctl", "restart"] for c in cmds)
@@ -92,13 +96,13 @@ def test_saved_env_reads_last_install(tmp_path: Path) -> None:
 
 def test_new_cloud_key_restarts_only_litellm(tmp_path: Path) -> None:
     env = {"LITELLM_MASTER_KEY": "sk-x", "HF_TOKEN": "hf_x"}
-    _install(tmp_path, MagicMock(), installed=None, env=env)
+    _install(tmp_path, MagicMock(), installed=False, env=env)
     assert (tmp_path / "etc" / "vllm.env").read_text() == "HF_TOKEN=hf_x\n"
     assert "HF_TOKEN" not in (tmp_path / "etc" / "env").read_text()
 
     again = MagicMock()
     env = {**env, "OPENAI_API_KEY": "sk-o"}
-    _install(tmp_path, again, installed=native.LITELLM_VERSION, env=env)
+    _install(tmp_path, again, installed=True, env=env)
     assert ["systemctl", "restart", "relaylm-litellm"] in _cmds(again)
 
 
@@ -112,3 +116,22 @@ def test_wait_stops_when_unit_restarts() -> None:
     ):
         assert native._wait("http://127.0.0.1:8000/v1/models", "u", 5) is False
     sleep.assert_not_called()
+
+
+def test_a_failed_install_restarts_the_services_next_time(tmp_path: Path) -> None:
+    _install(tmp_path, MagicMock(), installed=False)
+
+    def fail(cmd: list[str]) -> None:
+        if cmd[:2] == ["systemctl", "daemon-reload"]:
+            raise native.subprocess.CalledProcessError(1, cmd, stderr="busy")
+
+    env = {"LITELLM_MASTER_KEY": "sk-new"}
+    with pytest.raises(RuntimeError, match="busy"):
+        _install(tmp_path, MagicMock(side_effect=fail), installed=True, env=env)
+    # The files are already as wanted, but the running services are not.
+    again = MagicMock()
+    _install(tmp_path, again, installed=True, env=env)
+    assert ["systemctl", "restart", "relaylm-vllm", "relaylm-litellm"] in _cmds(again)
+    last = MagicMock()
+    _install(tmp_path, last, installed=True, env=env)
+    assert not any(c[:2] == ["systemctl", "restart"] for c in _cmds(last))

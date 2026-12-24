@@ -62,3 +62,40 @@ class TestProviderManager:
         matching = [p for p in providers if p["name"] == "openai"]
         assert len(matching) > 0
         delete_key("relaylm-openai")
+
+
+def test_an_empty_key_is_refused_and_spaces_are_dropped() -> None:
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from relaylm.cli.app import app
+
+    delete_key("relaylm-openai")
+    for typed in ("", "  "):
+        with patch("getpass.getpass", return_value=typed):
+            result = CliRunner().invoke(app, ["providers", "add", "openai"])
+        assert result.exit_code == 2
+        assert get_key("relaylm-openai") is None
+    with (
+        patch("getpass.getpass", return_value=" sk-x\n"),
+        patch("relaylm.providers.manager.store_key") as store,
+    ):
+        CliRunner().invoke(app, ["providers", "add", "openai"])
+    store.assert_called_once_with("relaylm-openai", "sk-x")
+
+
+def test_remove_says_when_the_key_is_still_there() -> None:
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from relaylm.cli.app import app
+
+    with patch(
+        "relaylm.providers.manager.delete_key", side_effect=RuntimeError("kept")
+    ):
+        result = CliRunner().invoke(app, ["providers", "remove", "openai"])
+    assert result.exit_code == 1
+    assert "Error: kept" in result.output
+    assert "removed" not in result.output

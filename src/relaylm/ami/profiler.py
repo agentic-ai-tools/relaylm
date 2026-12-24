@@ -40,22 +40,18 @@ _PROBE_VERSION = "v2"
 STORAGE_PROBE_BYTES = 1 << 30
 CACHE_FILE = "hardware.json"
 CACHE_MAX_AGE_S = 30 * 86400
-LINKS_FILE = "gpu_links.json"
+NAMES_FILE = "gpu_links.json"  # held the PCIe links too, once
 # Slower than this and the machine was busy, so the numbers are not kept.
 _MAX_CACHEABLE_PROBE_S = 20.0
 _STORAGE_PROBE_LIMIT_S = 10.0
 # Flush this often while writing: one fsync of the whole file could block for
 # minutes on a slow disk, out of reach of the limit above.
 _SYNC_EVERY = 64 * (1 << 20)
-_RAND_READS = 4000
-_RAND_BUDGET_S = 2.0
 # Engines read experts as blocks of a size the model sets, several at once
 # (Colibrì reads with 8 threads); the estimator interpolates between sizes.
 BLOCK_SIZES = (256 << 10, 4 << 20, 16 << 20)
 BLOCK_THREADS = (1, 8)
 _BLOCK_BUDGET_S = 0.75
-# GB/s per PCIe lane after encoding overhead, by generation.
-_PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}
 
 
 @dataclass(frozen=True)
@@ -75,29 +71,24 @@ class GpuInfo:
     vram_free_gb: float
     compute_cap: float | None
     mem_bandwidth_gbs: Measure
-    pcie_gen: int | None
-    pcie_width: int | None
-    pcie_bandwidth_gbs: Measure
 
 
 @dataclass(frozen=True)
 class StorageInfo:
     kind: str
     seq_read_gbs: Measure
-    rand_read_iops: Measure
     free_gb: float
     # GB/s by (block bytes, threads), random offsets aligned to the block.
     block_read_gbs: dict[tuple[int, int], Measure] = field(default_factory=dict)
 
 
 Blocks = dict[tuple[int, int], Measure]
-Speeds = tuple[Measure, Measure, Blocks]  # sequential, 4 KiB IOPS, blocks
-NO_SPEEDS: Speeds = (UNKNOWN, UNKNOWN, {})
+Speeds = tuple[Measure, Blocks]  # sequential, random blocks
+NO_SPEEDS: Speeds = (UNKNOWN, {})
 # The probe hit its time limit: at best this fast, never "unknown", or a hard
 # disk would be offered for streaming (WSL2 cannot tell its kind).
 TOO_SLOW: Speeds = (
     Measure(STORAGE_PROBE_BYTES / _STORAGE_PROBE_LIMIT_S / 1e9, "assumed"),
-    UNKNOWN,
     {},
 )
 
@@ -111,7 +102,7 @@ class MemoryTopology:
     ram_bandwidth_gbs: Measure
     gpus: list[GpuInfo] = field(default_factory=list)
     storage: StorageInfo = field(
-        default_factory=lambda: StorageInfo("unknown", UNKNOWN, UNKNOWN, 0.0)
+        default_factory=lambda: StorageInfo("unknown", UNKNOWN, 0.0)
     )
     key: str = ""  # the probe cache key: telemetry's hardware signature
 
@@ -161,12 +152,6 @@ def ram_bandwidth(clock: Callable[[], float] = time.perf_counter) -> Measure:
     return Measure(n * step / best / 1e9, "measured")
 
 
-def pcie_bandwidth(gen: int | None, width: int | None) -> Measure:
-    if gen not in _PCIE_LANE_GBS or not width:
-        return UNKNOWN
-    return Measure(round(_PCIE_LANE_GBS[gen] * width, 1), "nominal")
-
-
 def gpu_bandwidth(name: str) -> Measure:
     if value := GPU_BANDWIDTH_GBS.get(name):
         return Measure(value, "nominal")
@@ -174,33 +159,20 @@ def gpu_bandwidth(name: str) -> Measure:
     return UNKNOWN if name == "unknown" else Measure(UNLISTED_NVIDIA_GBS, "assumed")
 
 
-def _gpu_links() -> list[tuple[str, int | None, int | None]]:
-    """(name, PCIe generation, PCIe width) per GPU. Its own query: old drivers
-    reject some fields, and that must not hide the GPU.
-
-    The maximum generation, because an idle GPU drops its link to Gen1."""
+def _gpu_names() -> list[str]:
+    """Its own query: old drivers reject some fields, and that must not hide
+    the GPU."""
     binary = _nvidia_smi_path()
     if binary is None:
         return []
     out = subprocess.run(
-        [
-            binary,
-            "--query-gpu=name,pcie.link.gen.max,pcie.link.width.current",
-            "--format=csv,noheader,nounits",
-        ],
+        [binary, "--query-gpu=name", "--format=csv,noheader"],
         capture_output=True,
         text=True,
         timeout=10,
         check=True,
     ).stdout
-    rows = []
-    for line in out.strip().splitlines():
-        name, gen, width = (p.strip() for p in line.split(",")[:3])
-        rows.append(
-            (name, int(gen) if gen.isdigit() else None,
-             int(width) if width.isdigit() else None)
-        )  # fmt: skip
-    return rows
+    return [line.strip() for line in out.strip().splitlines()]
 
 
 def _fs_type(path: Path) -> str:
@@ -310,24 +282,15 @@ def _timed_reads(path: Path, size: int, deadline: float) -> Speeds:
             read += len(chunk)
             _check_deadline(deadline)
         seq = Measure(read / (time.perf_counter() - start) / 1e9, "measured")
-        _drop_cache(fd)
-        rng = random.Random(0)
-        blocks = max(size // 4096, 1)
-        start = time.perf_counter()
-        n = 0
-        while n < _RAND_READS and time.perf_counter() - start < _RAND_BUDGET_S:
-            _read_at(fd, rng.randrange(blocks) * 4096, 4096)
-            n += 1
-        iops = Measure(n / (time.perf_counter() - start), "measured")
     finally:
         os.close(fd)
-    # Past the deadline a block probe is unknown; the figures above stay.
+    # Past the deadline a block probe is unknown; the figure above stays.
     by_block = {
         (b, t): _block_read(path, size, b, t, deadline)
         for b in BLOCK_SIZES
         for t in BLOCK_THREADS
     }
-    return seq, iops, by_block
+    return seq, by_block
 
 
 def _writable_on_same_disk(model_dir: Path) -> Path | None:
@@ -409,12 +372,10 @@ def storage_read_in_place(model_dir: Path, size: int = STORAGE_PROBE_BYTES) -> S
 def read_in_place(topo: MemoryTopology, folder: Path) -> MemoryTopology | None:
     """`topo` with its disk's speed read from a model file in `folder`; None
     when no file there can tell."""
-    seq, iops, by_block = _safe(lambda: storage_read_in_place(folder), NO_SPEEDS)
+    seq, by_block = _safe(lambda: storage_read_in_place(folder), NO_SPEEDS)
     if seq.value is None:
         return None
-    storage = replace(
-        topo.storage, seq_read_gbs=seq, rand_read_iops=iops, block_read_gbs=by_block
-    )
+    storage = replace(topo.storage, seq_read_gbs=seq, block_read_gbs=by_block)
     return replace(topo, storage=storage)
 
 
@@ -480,7 +441,7 @@ def _block_key(block: int, threads: int) -> str:
 
 
 # An entry missing any of these is measured again (FS-003.3.16).
-_CACHED = ("ram", "seq", "iops") + tuple(
+_CACHED = ("ram", "seq") + tuple(
     _block_key(b, t) for b in BLOCK_SIZES for t in BLOCK_THREADS
 )
 
@@ -510,37 +471,37 @@ def device(path: Path) -> int:
     return _safe(lambda: os.stat(path).st_dev, 0)
 
 
-def _links() -> list[tuple[str, int | None, int | None]]:
-    """The GPUs' links, or the last ones read when nvidia-smi fails: the GPU
-    names are in the hardware key, so one failure would hide every logged run."""
-    path = CONFIG_DIR / LINKS_FILE
-    none: list[tuple[str, int | None, int | None]] = []
-    last = _safe(lambda: [(n, g, w) for n, g, w in json.loads(path.read_text())], none)
+def _names() -> list[str]:
+    """The GPUs' names, or the last ones read when nvidia-smi fails: they are
+    in the hardware key, so one failure would hide every logged run."""
+    path = CONFIG_DIR / NAMES_FILE
+    none: list[str] = []
+    last = _safe(
+        lambda: [n for n in json.loads(path.read_text()) if isinstance(n, str)], none
+    )
     try:
-        links = _gpu_links()
+        names = _gpu_names()
     except Exception:  # noqa: BLE001 - a probe must never stop setup
         return last
-    if links and links != last:
+    if names and names != last:
         with contextlib.suppress(OSError):
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(links))
-    return links
+            path.write_text(json.dumps(names))
+    return names
 
 
 def hardware_key(model_dir: Path) -> str:
     """The probe cache key, without probing: telemetry's hardware signature."""
-    return _cache_key(model_dir, [n for n, _, _ in _links()])
+    return _cache_key(model_dir, _names())
 
 
 def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
     hw = detect()
-    links = _links()
-    key = _cache_key(model_dir, [n for n, _, _ in links])
+    names = _names()
+    key = _cache_key(model_dir, names)
     cached = None if refresh else _load_cache(key)
     if cached is not None:
-        ram_bw, seq, iops = (
-            Measure(cached[k], "measured") for k in ("ram", "seq", "iops")
-        )
+        ram_bw, seq = (Measure(cached[k], "measured") for k in ("ram", "seq"))
         # 0 marks a block probe the time limit cut off.
         by_block = {
             (b, t): Measure(v, "measured")
@@ -554,30 +515,26 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         print("Measuring RAM and disk speed (once)...", file=sys.stderr)
         start = time.monotonic()
         ram_bw = _safe(ram_bandwidth, UNKNOWN)
-        seq, iops, by_block = _safe(lambda: storage_read(model_dir), NO_SPEEDS)
+        seq, by_block = _safe(lambda: storage_read(model_dir), NO_SPEEDS)
         in_time = time.monotonic() - start <= _MAX_CACHEABLE_PROBE_S
         if seq.value is None:
             # A full disk: read the model's own file. Pages another program has
             # mapped stay in memory and read too fast, so this is never cached.
-            seq, iops, by_block = _safe(
-                lambda: storage_read_in_place(model_dir), NO_SPEEDS
-            )
+            seq, by_block = _safe(lambda: storage_read_in_place(model_dir), NO_SPEEDS)
             in_time = False
-        values = {"ram": ram_bw.value, "seq": seq.value, "iops": iops.value}
-        known = {k: v for k, v in values.items() if v is not None}
-        # A failure may be temporary (a full disk), so it is tried again; a
-        # block probe the limit cut off is kept as 0, so a slow disk is
-        # measured once.
-        if in_time and len(known) == len(values):
+        # Only measured figures are kept: a failure may be temporary (a full
+        # disk), so it is tried again. A block probe the limit cut off is kept
+        # as 0, so a slow disk is measured once.
+        if in_time and ram_bw.value and seq.value and seq.source == "measured":
             blocks = {
                 _block_key(b, t): by_block.get((b, t), UNKNOWN).value or 0.0
                 for b in BLOCK_SIZES
                 for t in BLOCK_THREADS
             }
-            _save_cache(key, known | blocks)
+            _save_cache(key, {"ram": ram_bw.value, "seq": seq.value} | blocks)
     gpus = []
     for i, total in enumerate(hw.gpu_vram_gb):
-        name, gen, width = links[i] if i < len(links) else ("unknown", None, None)
+        name = names[i] if i < len(names) else "unknown"
         gpus.append(
             GpuInfo(
                 name=name,
@@ -585,9 +542,6 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
                 vram_free_gb=hw.gpu_vram_free_gb[i],
                 compute_cap=hw.gpu_compute_cap if i == 0 else None,
                 mem_bandwidth_gbs=gpu_bandwidth(name),
-                pcie_gen=gen,
-                pcie_width=width,
-                pcie_bandwidth_gbs=pcie_bandwidth(gen, width),
             )
         )
     kind = _safe(lambda: storage_kind(model_dir), "unknown")
@@ -599,6 +553,6 @@ def profile_topology(model_dir: Path, refresh: bool = False) -> MemoryTopology:
         ram_free_gb=hw.ram_available_gb,
         ram_bandwidth_gbs=ram_bw,
         gpus=gpus,
-        storage=StorageInfo(kind, seq, iops, free, by_block),
+        storage=StorageInfo(kind, seq, free, by_block),
         key=key,
     )

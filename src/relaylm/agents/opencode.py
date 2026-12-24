@@ -7,7 +7,7 @@ from typing import Any
 
 from relaylm.agents import jsonfile
 from relaylm.models.selector import MIN_CONTEXT_TOKENS
-from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL, OUTPUT_RESERVE_TOKENS
+from relaylm.router.litellm import AUTO_MODEL, LOCAL_MODEL, output_reserve
 from relaylm.schemas.autoconfig import AgentConfigResult
 
 NAME = "opencode"
@@ -42,7 +42,7 @@ def provider_block(
     local model's, and for auto the cloud's (it sends long prompts there)."""
 
     def limit(window: int) -> dict[str, int]:
-        return {"context": window, "output": OUTPUT_RESERVE_TOKENS}
+        return {"context": window, "output": output_reserve(window)}
 
     return {
         "npm": "@ai-sdk/openai-compatible",

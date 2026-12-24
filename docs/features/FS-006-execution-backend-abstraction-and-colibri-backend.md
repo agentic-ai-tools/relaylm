@@ -1,7 +1,7 @@
 ---
 type: Capability
 title: "Execution backend abstraction and Colibri backend"
-description: "Puts vLLM, llama.cpp, cloud providers and the Colibrì out-of-core engine behind one backend interface that AMI plans for, configures and monitors."
+description: "Puts vLLM, llama.cpp and the Colibrì out-of-core engine behind one backend interface that AMI plans for, configures and monitors."
 tags: [feature-spec]
 x-fs-id: FS-006
 x-fs-status: implemented
@@ -26,7 +26,7 @@ The earlier backend work is in `specs/011-backend-merge` and `specs/010-cpu-back
 ### In scope
 
 - An `InferenceBackend` interface and a registry of backends.
-- Adapters for vLLM, llama.cpp and cloud that wrap the existing code without changing what it produces.
+- Adapters for vLLM and llama.cpp that wrap the existing code without changing what it produces.
 - A Colibrì adapter that runs `coli` as a host process, with a tool-call probe.
 - The `relaylm fit --start` path that starts the chosen plan on a backend.
 
@@ -40,7 +40,7 @@ The earlier backend work is in `specs/011-backend-merge` and `specs/010-cpu-back
 ## 3. Requirements
 
 - **FS-006.3.1** `InferenceBackend` in `src/relaylm/ami/backends/base.py` has: `name`; `capabilities()` (supported policies, whether it can run a MoE model out of core, whether it supports tool calls, maximum context); `can_run(arch, plan)` returning `None` or a reason string; `configure(arch, plan)` returning a `LaunchSpec` (command or container arguments, environment, port); `start(launch)`, `health()`, `stop()` and `endpoint()` (the OpenAI base URL).
-- **FS-006.3.2** `get_backend(name)` and `list_backends()` in `src/relaylm/ami/backends/__init__.py` return the registered backends `vllm`, `llamacpp`, `colibri` and `cloud`. An unknown name raises an error that lists the known names.
+- **FS-006.3.2** `get_backend(name)` in `src/relaylm/ami/backends/__init__.py` returns the backend `vllm`, `llamacpp` or `colibri`. An unknown name raises an error that lists the known names.
 - **FS-006.3.3** The `vllm` and `llamacpp` adapters delegate to `VLLMManager` and `build_llamacpp_args`. For the same inputs as `relaylm setup`, the container arguments and the value of `compute_config_signature` are identical to those produced today, so running containers are not recreated.
 - **FS-006.3.4** The `colibri` adapter finds `coli` from `ami.colibri.path` in `config.yml`, then `PATH`, then `~/colibri/c/coli`. Its `can_run` returns a reason when `coli` is missing, when the plan's policy is not `stream-experts` or `ram-resident`, or when the model is not one Colibrì can run from disk (FS-006.3.12).
 - **FS-006.3.5** `ColibriBackend.configure` builds the `coli` command from the plan in one function, `colibri_args(plan, model_dir, port)`, covering the model directory, the RAM budget for resident weights and cache, whether the GPU tier is on, and the port, bound to `127.0.0.1`.
@@ -58,7 +58,7 @@ The earlier backend work is in `specs/011-backend-merge` and `specs/010-cpu-back
 - **FS-006.3.12** Colibrì runs a model folder whose `config.json` `model_type` it lists, or a GGUF file. Its `can_run` resolves the model with FS-006.3.11 and returns a reason that names the model when: nothing is found (the reason lists the roots searched and the `hf download` command that would fetch it); the file found is neither a folder nor a `.gguf`; what was found is not complete (FS-006.3.30); the folder has no `config.json` with a `model_type`; the folder's only weights are in a format Colibrì does not read (FS-006.3.31); or the `model_type` is not one the installed Colibrì runs (FS-006.3.21; the reason names the type and the version).
 - **FS-006.3.13** For a GGUF, Colibrì uses a folder `coli import` already made, `<file>.colibri` next to the file (without `-00001-of-0000N` for a split GGUF, as `coli import` names it) or `colibri/<name>.colibri` under the config directory, when that folder is complete (FS-006.3.27) and its `config.json` names this GGUF as its source (`colibri_gguf.source`): `m.gguf` and a split `m-00001-of-0000N.gguf` share a folder name. With neither, `configure` runs `coli import <file> --out <config>/colibri/<name>.colibri` (arguments as a list, 10-minute timeout) and uses that folder. A failed or timed-out import removes its partial folder and raises an error carrying coli's last output line; `fit --start` reports it as a failed start and tries the next plan.
 - **FS-006.3.14** `ColibriBackend.configure` raises the `can_run` reason when there is one, so it never builds a `coli` command for a model it cannot run.
-- **FS-006.3.15** A plan the planner returns fits the hardware (FS-005); it is executable only when a backend's `can_run` returns `None` for it. `can_run` answers four questions, each with its own reason: installed (`coli was not found ...`, `no container runtime (install Podman or Docker)`); available now (`podman is installed but not running (podman info failed)`, `Colibrì runs on Linux and WSL2, not native Windows`); supports the model (`vllm runs registry models only`, the FS-006.3.12 reasons); supports the policy (`<backend> does not run the <policy> policy`). The planner stays pure and backend-free (FS-005.3.7): it receives no backend descriptor.
+- **FS-006.3.15** A plan the planner returns fits the hardware (FS-005); it is executable only when a backend's `can_run` returns `None` for it. `can_run` answers four questions, each with its own reason: installed (`coli was not found ...`, `no container runtime (install Podman or Docker)`); available now (`podman is installed but not running (podman info failed)`, `Colibrì runs on Linux and WSL2 only`); supports the model (`vllm runs registry models only`, the FS-006.3.12 reasons); supports the policy (`<backend> does not run the <policy> policy`). The planner stays pure and backend-free (FS-005.3.7): it receives no backend descriptor.
 - **FS-006.3.16** `pick(arch, topology, context, engines, tried=())` in `src/relaylm/ami/backends/__init__.py`, where `engines` is a sequence of `(backend, history)` with each backend's own telemetry history, returns the `(backend, plan, estimate)` that ranks highest (FS-005.3.34) among the plans `can_run` accepts (a tie goes to the order of `engines`), and for each backend that can run none of the plans, the reasons joined. A plan whose context exceeds a backend's non-zero `capabilities().max_context` is refused with `at most <n> tokens of context`. `fit` and `fit --start` both use it, with one list of engines per command, in the order `vllm`, `llamacpp`, `colibri`.
 - **FS-006.3.17** `relaylm fit` shows, for each candidate whose hardware plan exists, the plan and speed `pick` returns with the backend's name, or, when no backend can run it, the best hardware plan followed by `fits, but no backend can run it` and one indented line `<backend>: <reasons>` per backend. The largest useful model is chosen among executable rows only and printed as `Largest useful model: <name> on <backend>, <policy>, <low>-<high> tok/s`. When the largest model the hardware fits usefully is another model, `fit` also prints `Largest model this hardware fits: <name>, <policy> (see its row for why it cannot run here)`, or, when a backend runs that model only under the minimum speed, `(a backend here runs it only as <policy>, <low> tok/s, under the minimum)`. `fit` exits 0 in every case.
 - **FS-006.3.18** In `relaylm fit --json` each row has `backend` (a name, or `null` when none can run it) and, when `backend` is `null` and the hardware fits, `backend_problems` (backend name to reasons). `useful` and `largest_useful` count executable rows only; `largest_fit` names the largest useful model by hardware alone, or `null`.
@@ -89,13 +89,15 @@ The earlier backend work is in `specs/011-backend-merge` and `specs/010-cpu-back
 - **FS-006.3.33** `pick` never treats an unknown speed as a refusal: the estimate in its result is `None` when a backend can run a plan and no plan any backend can run has one. Every plan `can_run` accepts is a candidate, and `estimate` is asked with that backend's own history. A plan with an estimate ranks above any without one, whichever backend runs it; between plans with one, FS-005.3.34 decides; between plans without, the policy order of FS-005.3.2, then the order of `engines`. The reasons `pick` returns hold refusals only (installed, available, model, policy, context, already tried), never a missing speed. `pick` stays the only place where plans, backends and measured speeds meet; no backend is named in it, in the planner or in the estimator. `shortcut: a plan known to be slow hides one of unknown speed; list both when users meet that case.`
 - **FS-006.3.34** `relaylm fit --start` starts the largest useful model (FS-006.3.19). When there is none, it starts `largest_speed_unknown` (FS-005.3.30), after printing `The speed of <name> is unknown; starting it to measure it.` Either way it calls `pick`, on a fresh read of the topology, with the engines `fit` used, so with the topology unchanged it starts the backend and policy that `fit` printed. How a start of unknown speed is judged is FS-007.3.24. When there is nothing to start, the model named by `No backend can run <name>:` is the one of FS-006.3.19 or, when no hardware speed is known (`largest_fit` is `null`), the largest `no_backend` model; it exits 1.
 - **FS-006.3.35** A model of unknown speed whose newest logged start on this machine (at most 90 days old) is `failed_start` gives way to the largest other one: a failed start leaves the speed unknown, so the same model would be tried at every run. `fit --start` prints `<name> did not start last time; skipping it.` With no other, as when it is named alone, it is tried again.
+- **FS-006.3.36** The `vllm` and `llamacpp` backends use the container runtime `relaylm setup` saved (`container_runtime`) when it works, since the router can only reach containers of its own runtime; otherwise Podman, then Docker.
+- **FS-006.3.37** They also use the model server port setup saved (`router.vllm_port`, else 8000), as does `relaylm bench` without `--url`, so setup's own server is recognized on any port.
 
 ## 4. Design
 
 Files changed:
 
 - `src/relaylm/ami/backends/base.py` (`InferenceBackend`, `Capabilities`, `LaunchSpec`), `src/relaylm/ami/backends/__init__.py` (registry).
-- `src/relaylm/ami/backends/vllm.py`, `llamacpp.py`, `cloud.py`: thin adapters over `src/relaylm/container/vllm.py` and `src/relaylm/providers/manager.py`.
+- `src/relaylm/ami/backends/vllm.py`, `llamacpp.py`: thin adapters over `src/relaylm/container/vllm.py`.
 - `src/relaylm/ami/backends/colibri.py`: finder, `colibri_args`, process control, tool-call probe, GGUF import.
 - `src/relaylm/ami/artifacts.py`: `local_artifact`, the search roots (FS-006.3.11) and the completeness checks (FS-006.3.26 to FS-006.3.30).
 - `src/relaylm/cli/app.py`: `fit --start`.
@@ -112,8 +114,8 @@ The exact `coli` flags are not fixed in this spec. They are those of `MIN_VERSIO
 
 ## 6. Acceptance criteria
 
-- **FS-006.6.1** Verifies FS-006.3.1, FS-006.3.2. `list_backends()` returns the four names, each backend implements every member of the interface, and `get_backend("nope")` raises an error naming the four known names.
-- **FS-006.6.2** Verifies FS-006.3.3. For a registry model, the `vllm` and `llamacpp` adapters' `configure` arguments equal `_tool_args` and `build_llamacpp_args(...).args`, and the signature equals the one `VLLMManager._signature` gives.
+- **FS-006.6.1** Verifies FS-006.3.1, FS-006.3.2. Each of the three backends implements every member of the interface, and `get_backend("nope")` raises an error naming the three known names.
+- **FS-006.6.2** Verifies FS-006.3.3. For a registry model, the `vllm` and `llamacpp` adapters' `configure` arguments equal `_tool_args` and `build_llamacpp_args(...).args`, and the signature equals the one `VLLMManager._signature` gives for the values setup passes: for llama.cpp, no context at all when a cloud provider is set up.
 - **FS-006.6.3** Verifies FS-006.3.4. With `coli` on a stubbed `PATH`, the finder returns it; with `ami.colibri.path` set it wins over `PATH`; with neither, `can_run` returns a reason naming `coli`; a `gpu-layers` plan returns a reason naming the policy.
 - **FS-006.6.4** Verifies FS-006.3.5. `colibri_args` for a `stream-experts` plan returns a list that binds `127.0.0.1`, carries the model directory and the plan's RAM budget, and contains no shell metacharacters from a model directory containing spaces.
 - **FS-006.6.5** Verifies FS-006.3.6. With a fake `coli` that serves `/v1/models` after 2 seconds, `start` returns when it answers and `colibri.pid` holds its pid; `stop` ends it; with the pid file naming a process that is not `coli`, `stop` ends nothing.
@@ -171,6 +173,8 @@ The exact `coli` flags are not fixed in this spec. They are those of `MIN_VERSIO
 - **FS-006.6.57** Verifies FS-006.3.34. With a small useful model and a larger one of unknown speed, `fit --start` starts the useful one; named alone, the larger one is started.
 - **FS-006.6.58** Verifies FS-006.3.35. After the larger of two models of unknown speed failed to start, `fit --start` says so and starts the smaller; named alone, the larger one is tried again.
 - **FS-006.6.59** Verifies FS-006.3.27. Without an index, shards 1 to 3 of 3, and 0 to 2, are complete; a missing middle or last one, 1, 2 and 4 of 3, a number present twice in place of another, and files that declare different totals are not, and the reason gives the first missing number. Shards 1 to 4 of 3 are refused. A folder in `COLI_MODEL_DIRS` supplies missing numbers, and a number outside the range there changes nothing.
+- **FS-006.6.60** Verifies FS-006.3.36. With `container_runtime: docker` saved and Podman also working, the `vllm` backend's runtime is `docker`.
+- **FS-006.6.61** Verifies FS-006.3.37. With `vllm_port: 9000` saved, the `vllm` backend's URL, launch port and signature are those of setup's server on port 9000, and `relaylm bench` measures that URL.
 
 ## 7. Decomposition and dependencies
 
@@ -204,3 +208,5 @@ None.
 - 2026-12-22: FS-006.3.35 added after a review: a model that could not start was picked again at every run.
 - 2026-12-23: FS-006.3.27 and FS-006.3.28 corrected after an external review, FS-006.6.59 added and FS-006.6.44 extended: shards 1, 2 and 4 of 3 counted as complete, because only the count of numbers was checked, and any GGUF with `ngram` in its name stood in for a missing last part.
 - 2026-12-23: FS-006.3.16 and FS-006.3.33 rank by FS-005.3.34.
+- 2026-12-24: after an audit, FS-006.3.36 added (`fit --start` could pick another runtime than setup's), the `cloud` backend and `list_backends()` removed from FS-006.3.2 (only tests used them), FS-006.6.2 checks the values setup passes (`fit --start` refused setup's own llama.cpp server), and FS-006.3.15 limits Colibrì to Linux (without `/proc`, `stop` reported a server stopped that still ran).
+- 2026-12-24: FS-006.3.37 added after a second audit: after `relaylm setup --port 9000`, `fit --start` refused setup's own server and `relaylm bench` measured port 8000.

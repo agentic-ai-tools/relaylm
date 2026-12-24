@@ -85,9 +85,15 @@ def cloud_window(base_url: str, key: str, names: list[str]) -> int:
     return min(known.get(n, DEFAULT_CLOUD_WINDOW) for n in names)
 
 
+def output_reserve(context_tokens: int) -> int:
+    """Tokens kept for the reply: at most half, so a small context still
+    takes a prompt."""
+    return min(OUTPUT_RESERVE_TOKENS, context_tokens // 2)
+
+
 def local_input_limit(context_tokens: int) -> int:
     # 10% margin: LiteLLM counts with its own tokenizer, not the model's.
-    return int((context_tokens - OUTPUT_RESERVE_TOKENS) * 0.9)
+    return int((context_tokens - output_reserve(context_tokens)) * 0.9)
 
 
 CONFIG_FILE = CONFIG_DIR / "router" / "litellm.yml"

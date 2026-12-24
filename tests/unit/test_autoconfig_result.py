@@ -1,4 +1,7 @@
+from pathlib import Path
+
 from relaylm.schemas.autoconfig import (
+    AgentConfigResult,
     AutoconfigResult,
     CodingAgent,
     ConfigBackup,
@@ -217,3 +220,128 @@ class TestAgentFiles:
         assert json.loads(_oc(env).read_text())["provider"] == {}
         settings = json.loads((env / ".claude" / "settings.json").read_text())
         assert settings["env"] == {}
+
+
+def test_refusing_without_a_prompt_prints_no_second_error() -> None:
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from relaylm.cli.app import app
+
+    found = [CodingAgent(name="opencode", display_name="OpenCode", detected=True)]
+    with patch("relaylm.agents.detector.detect_agents", return_value=found):
+        result = CliRunner().invoke(app, ["autoconfig"])
+    assert result.exit_code == 1
+    assert "Refusing to apply" in result.output
+    assert "Error during autoconfig" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("host", "url"),
+    [
+        ("0.0.0.0", "http://127.0.0.1:4000/v1"),
+        ("::", "http://127.0.0.1:4000/v1"),
+        ("fd00::5", "http://[fd00::5]:4000/v1"),
+    ],
+)
+def test_agents_get_an_address_they_can_open(host: str, url: str) -> None:
+    from unittest.mock import patch
+
+    from relaylm.agents import detector
+
+    found = [CodingAgent(name="opencode", display_name="OpenCode", detected=True)]
+    config = {"router": {"type": "litellm", "host": host, "port": 4000}}
+    with patch("relaylm.agents.opencode.apply") as apply:
+        detector._configure_agent_files(config, found, False, False, False)
+    assert apply.call_args.args[0] == url
+
+
+def test_an_agent_file_that_cannot_be_written_is_reported(tmp_path: Path) -> None:
+    """A read-only settings file (Nix) must not hide what was written before it."""
+    from unittest.mock import patch
+
+    from relaylm.agents import detector
+    from relaylm.config.loader import load_config, save_config
+
+    save_config({"router": {"type": "litellm", "host": "127.0.0.1", "port": 4000}})
+    found = [CodingAgent(name="opencode", display_name="OpenCode", detected=True)]
+    written = AgentConfigResult(
+        agent="opencode",
+        status="written",
+        path=tmp_path / "opencode.json",
+        backup=tmp_path / "before.json",
+    )
+    with (
+        patch.object(detector, "detect_agents", return_value=found),
+        patch("relaylm.agents.opencode.apply", return_value=written),
+        patch(
+            "relaylm.agents.claude_code.apply",
+            side_effect=PermissionError(13, "Read-only", "settings.json"),
+        ),
+    ):
+        summary = detector.run_autoconfig(claude_code=True).summary
+    assert "could not write" in summary
+    assert "settings.json" in summary
+    agents = load_config()["agents"]
+    assert agents["opencode"]["backup_file"] == str(tmp_path / "before.json")
+    assert "config_file" not in agents.get("claude-code", {})
+    save_config({})
+
+
+def test_revert_keeps_the_entry_of_a_file_it_cannot_write(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from relaylm.agents import detector
+
+    entries = {
+        "opencode": {"config_file": str(tmp_path / "opencode.json")},
+        "claude-code": {"config_file": str(tmp_path / "settings.json")},
+    }
+    with (
+        patch("relaylm.agents.opencode.remove", side_effect=PermissionError("ro")),
+        patch("relaylm.agents.claude_code.remove") as remove,
+    ):
+        skipped = detector.revert_agent_files(entries)
+    assert skipped == {"opencode": entries["opencode"]}
+    remove.assert_called_once()
+
+
+def test_a_moved_router_is_followed_by_claude_code(env) -> None:
+    """`setup --router-port 4001` left Claude Code, opted in before, on 4000."""
+    settings = env / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text("{}")
+
+    def base_url() -> str | None:
+        return json.loads(settings.read_text()).get("env", {}).get("ANTHROPIC_BASE_URL")
+
+    def move_to(port: int) -> None:
+        config = load_config()
+        config["router"] = {"type": "litellm", "host": "127.0.0.1", "port": port}
+        save_config(config)
+
+    move_to(4000)
+    detector.run_autoconfig()
+    assert base_url() is None  # opt-in
+    detector.run_autoconfig(claude_code=True)
+    move_to(4001)
+    detector.run_autoconfig()
+    assert base_url() == "http://127.0.0.1:4001"
+    settings.write_text("{}")  # undone by hand: stays undone
+    detector.run_autoconfig()
+    assert base_url() is None
+
+
+def test_a_moved_router_is_named_when_claude_settings_have_comments(env) -> None:
+    settings = env / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    save_config({"router": {"type": "litellm", "host": "127.0.0.1", "port": 4000}})
+    detector.run_autoconfig(claude_code=True)
+    settings.write_text("// mine\n" + settings.read_text())
+    config = load_config()
+    config["router"]["port"] = 4001
+    save_config(config)
+    summary = detector.run_autoconfig().summary
+    assert "has comments, so RelayLM left it alone" in summary
+    assert '"ANTHROPIC_BASE_URL": "http://127.0.0.1:4001"' in summary

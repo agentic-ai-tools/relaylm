@@ -242,6 +242,26 @@ def test_unwritable_log_still_starts(machine, monkeypatch, capsys):
     assert result.output.count("telemetry not saved") == 1
 
 
+# FS-007.6.32
+@pytest.mark.parametrize("during", ["start", "measuring"])
+def test_ctrl_c_stops_the_server_it_started(machine, monkeypatch, during):
+    # `stop` finds only registered servers, and this one never gets that far.
+    stub = Stub("vllm", ["all-gpu"], "http://a/v1")
+    _use(monkeypatch, stub)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    if during == "start":
+        stub.start = interrupt
+    else:
+        monkeypatch.setattr(bench, "run", interrupt)
+    result = _fit_start(machine)
+    assert result.exit_code != 0
+    assert stub.stopped
+
+
 BIG = "org/Big-700B"
 
 
@@ -553,7 +573,7 @@ def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
         artifacts, "local_artifact", lambda n, roots: files if "AWQ" in n else None
     )
     monkeypatch.setattr(profiler, "device", lambda p: 2 if "other" in str(p) else 1)
-    monkeypatch.setattr(profiler, "_links", lambda: [])
+    monkeypatch.setattr(profiler, "_names", lambda: [])
     telemetry.record(
         {
             "hardware": profiler.hardware_key(files),
@@ -969,3 +989,10 @@ def test_a_failed_router_download_keeps_the_running_router(routed):
     router.ensure_image.side_effect = RuntimeError("offline")
     assert not cli._refresh_router(config, None)
     router.remove.assert_not_called()
+
+
+# FS-010.6.5
+def test_stop_refuses_a_backend_it_does_not_know():
+    result = runner.invoke(app, ["stop", "vlm"])
+    assert result.exit_code == 2
+    assert "Unknown backend 'vlm'; known: vllm, llamacpp, colibri" in result.output

@@ -125,11 +125,15 @@ def get_key(service: str) -> str | None:
 
 
 def delete_key(service: str) -> None:
+    """Delete `key` from both places; RuntimeError when the manager keeps it."""
     if _keyring_module is not None:
         try:
             _keyring_module.delete_password(service, "api_key")
         except Exception:
             pass
-    key_path = KEYCHAIN_FALLBACK_DIR / service
-    if key_path.exists():
-        key_path.unlink()
+    (KEYCHAIN_FALLBACK_DIR / service).unlink(missing_ok=True)
+    if get_key(service) is not None:
+        raise RuntimeError(
+            f"The system credential manager kept the key for {service}. "
+            "Unlock it, or delete that entry there, and try again."
+        )

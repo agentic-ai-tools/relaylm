@@ -20,7 +20,6 @@ from relaylm.container.vllm import (
     CONTAINER_PORT,
     LLAMACPP_CUDA_IMAGE,
     LLAMACPP_IMAGE,
-    LOCAL_PORT,
     VLLM_ALIAS,
     VLLM_IMAGE,
     VLLMManager,
@@ -28,6 +27,7 @@ from relaylm.container.vllm import (
     _tool_args,
     build_llamacpp_args,
     running_context,
+    server_port,
 )
 from relaylm.hardware.detector import detect
 from relaylm.models.registry import REGISTRY, ModelSpec
@@ -38,12 +38,18 @@ _READY_TIMEOUT_S = 900.0
 @functools.cache
 def _runtime() -> str | None:
     # `podman info` can take its 10 s timeout: once per process, for both backends.
-    return detect_runtime()
+    # The one setup saved: the router can only reach containers of its own runtime.
+    from relaylm.config.loader import load_config
+
+    return detect_runtime(prefer=load_config().get("container_runtime"))
 
 
 class ContainerBackend:
     def __init__(self, name: str) -> None:
+        from relaylm.config.loader import load_config
+
         self.name = name
+        self.port = server_port(load_config())
         self.llamacpp = name == "llamacpp"
         self._manager: VLLMManager | None = None
         self._start: tuple[ModelSpec, bool, VLLMOverrides] | None = None
@@ -114,7 +120,10 @@ class ContainerBackend:
             raise ValueError(self.can_run(arch, plan) or "cannot run")
         gpu = plan.policy == "all-gpu"
         self._manager = VLLMManager(
-            runtime=runtime, backend="llamacpp" if self.llamacpp else "vllm", gpu=gpu
+            runtime=runtime,
+            port=self.port,
+            backend="llamacpp" if self.llamacpp else "vllm",
+            gpu=gpu,
         )
         if self.llamacpp:
             overrides = VLLMOverrides(max_model_len=plan.context)
@@ -126,7 +135,7 @@ class ContainerBackend:
             args, env = _tool_args(spec.name), {}
         self._start = (spec, gpu, overrides)
         signature = self._manager._signature([spec], gpu, overrides)
-        return LaunchSpec(args, env, LOCAL_PORT, signature)
+        return LaunchSpec(args, env, self.port, signature)
 
     def start(self, launch: LaunchSpec) -> None:
         if self._manager is None or self._start is None:
@@ -138,7 +147,7 @@ class ContainerBackend:
             for c in self._manager.find_existing()
         ):
             raise RuntimeError(
-                f"a model server with another config runs on port {LOCAL_PORT} "
+                f"a model server with another config runs on port {self.port} "
                 "(from `relaylm setup`); stop it first"
             )
         hw = detect()
@@ -194,4 +203,4 @@ class ContainerBackend:
         return self._versions[image]
 
     def endpoint(self) -> str:
-        return f"http://127.0.0.1:{LOCAL_PORT}/v1"
+        return f"http://127.0.0.1:{self.port}/v1"

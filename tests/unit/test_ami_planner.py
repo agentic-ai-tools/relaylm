@@ -53,10 +53,7 @@ def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
          gpu_bw=448.0, blocks=None, gpu_src="nominal") -> MemoryTopology:  # fmt: skip
     gpus = []
     if vram:
-        gpus.append(
-            GpuInfo("GPU", vram, vram, 8.6, Measure(gpu_bw, gpu_src), 4, 16,
-                    Measure(31.5, "nominal"))
-        )  # fmt: skip
+        gpus.append(GpuInfo("GPU", vram, vram, 8.6, Measure(gpu_bw, gpu_src)))
     seq_m = Measure(seq, "measured") if seq else Measure(None, "unknown")
     if blocks is None:  # a profiled disk: block reads as fast as sequential
         blocks = {(b, 8): seq_m for b in (256 << 10, 4 << 20, 16 << 20)} if seq else {}
@@ -67,7 +64,7 @@ def topo(vram=8.0, ram=32.0, disk=1000.0, kind="nvme", seq=5.0, ram_bw=50.0,
         ram_free_gb=ram,
         ram_bandwidth_gbs=Measure(ram_bw, "measured"),
         gpus=gpus,
-        storage=StorageInfo(kind, seq_m, Measure(1e5, "measured"), disk, blocks),
+        storage=StorageInfo(kind, seq_m, disk, blocks),
     )
 
 
@@ -92,8 +89,9 @@ def test_huge_moe_only_streams_experts():
     plans = plan_policies(MOE_700B, topo(), CTX)
     assert [p for p, plan in plans.items() if plan] == ["stream-experts"]
     plan = plans["stream-experts"]
-    assert plan.tier_of("experts") == "nvme"
-    assert plan.tier_of("resident") == "ram"  # 10 GB does not fit an 8 GB card
+    tiers = {part: tier for part, tier, _ in plan.placements}
+    assert tiers["experts"] == "nvme"
+    assert tiers["resident"] == "ram"  # 10 GB does not fit an 8 GB card
 
 
 # FS-005.6.1
