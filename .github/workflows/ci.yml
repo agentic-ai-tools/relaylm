@@ -105,7 +105,19 @@ jobs:
           cp -r . ~/relaylm
           cd ~/relaylm
           uv sync --python 3.11 --extra dev
-          uv run --no-sync pytest tests/unit -q --durations=10
+          # Four at once: the tests mostly wait on servers, not on the CPU.
+          pids=()
+          for i in 0 1 2 3; do
+            find tests/unit -name 'test_*.py' | sort | awk "NR % 4 == $i" |
+              xargs uv run --no-sync pytest -q --durations=3 > "shard$i.log" 2>&1 &
+            pids+=($!)
+          done
+          failed=0
+          for i in 0 1 2 3; do
+            wait "${pids[$i]}" || failed=1
+            cat "shard$i.log"
+          done
+          exit $failed
 
   docs:
     name: "Gate: Docs"
