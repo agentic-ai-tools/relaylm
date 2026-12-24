@@ -93,16 +93,31 @@ jobs:
         with:
           distribution: Ubuntu-22.04
           wsl-version: 2
-          additional-packages: python3 python3-pip python3-venv git curl ca-certificates
+          # No additional-packages: the image has git, curl and python3, and
+          # asking for them runs a 35 s apt upgrade.
       - name: Install uv and run unit tests inside WSL2
         shell: wsl-bash {0}
         run: |
           set -euo pipefail
           curl -LsSf https://astral.sh/uv/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
-          uv venv --python 3.11
-          uv pip install ".[dev]"
-          uv run --with pytest pytest tests/unit -q
+          # Off the Windows drive: every file access there crosses a slow bridge.
+          cp -r . ~/relaylm
+          cd ~/relaylm
+          uv sync --python 3.11 --extra dev
+          # Four at once: the tests mostly wait on servers, not on the CPU.
+          pids=()
+          for i in 0 1 2 3; do
+            find tests/unit -name 'test_*.py' | sort | awk "NR % 4 == $i" |
+              xargs uv run --no-sync pytest -q --durations=3 > "shard$i.log" 2>&1 &
+            pids+=($!)
+          done
+          failed=0
+          for i in 0 1 2 3; do
+            wait "${pids[$i]}" || failed=1
+            cat "shard$i.log"
+          done
+          exit $failed
 
   docs:
     name: "Gate: Docs"

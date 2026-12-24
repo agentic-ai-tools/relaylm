@@ -656,6 +656,8 @@ def test_container_router_reaches_colibri_on_the_gateway(monkeypatch, tmp_path):
 # FS-010.6.7
 @pytest.mark.parametrize("gateway", [None, "203.0.113.7"])  # none, not on host
 def test_no_usable_gateway_keeps_loopback(monkeypatch, tmp_path, gateway):
+    # No coli to ask: `stop` waits this long before it ends the server itself.
+    monkeypatch.setattr(colibri, "_STOP_WAIT_S", 1.0)
     b = _routed(monkeypatch, tmp_path, gateway)
     launch = b.configure(arch(str(_model_dir(tmp_path))), STREAM)
     assert launch.args[launch.args.index("--host") + 1] == "127.0.0.1"
