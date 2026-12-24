@@ -17,7 +17,6 @@ from relaylm.schemas.autoconfig import (
     AgentConfigResult,
     AutoconfigResult,
     CodingAgent,
-    ConfigBackup,
     ConfigChange,
     RevertResult,
 )
@@ -248,7 +247,6 @@ def _build_changes(detected: list[CodingAgent], timestamp: str) -> list[ConfigCh
         changes.append(
             ConfigChange(
                 path=f"agents.{agent.name}",
-                operation="added",
                 value={
                     "detected": True,
                     "version": agent.version,
@@ -375,7 +373,6 @@ def run_autoconfig(
     timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     changes = _build_changes(detected, timestamp)
 
-    backup = None
     backup_path = None
     config = load_config()
     agent_results, would_write = _configure_agent_files(
@@ -383,12 +380,6 @@ def run_autoconfig(
     )
     if not dry_run:
         backup_path = create_backup()
-        if backup_path:
-            backup = ConfigBackup(
-                file_path=backup_path,
-                timestamp=timestamp,
-                reason="autoconfig-pre-write",
-            )
 
         # Autoconfig changes only `agents`; revert puts back the section as
         # the first run found it, leaving later edits (providers) alone.
@@ -461,8 +452,6 @@ def run_autoconfig(
 
     return AutoconfigResult(
         agents=agents,
-        changes=changes,
-        backup=backup,
         summary=summary,
         failed=any(r.status == "failed" for r in agent_results),
     )

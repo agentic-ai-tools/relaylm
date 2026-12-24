@@ -175,7 +175,7 @@ def test_stop_removes_only_a_container_it_created(podman, monkeypatch, reused):
 
 # FS-006.6.2
 def test_container_adapters_refuse_what_setup_cannot_run(podman, monkeypatch):
-    plan = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),), gpu_layers=10)
+    plan = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),))
     llama = backends.get_backend("llamacpp")
     assert "gpu-layers" in llama.can_run(arch("Qwen/Qwen3-8B Q4_K_M"), plan)
     ok = Plan("all-gpu", CTX, (("resident", "gpu", 6.1),))
@@ -213,7 +213,7 @@ class StubBackend:
         self.name, self.policies, self.started = name, policies, False
 
     def capabilities(self):
-        return base.Capabilities(tuple(self.policies), False, True, 0)
+        return base.Capabilities(tuple(self.policies), True, 0)
 
     def can_run(self, arch, plan):
         return None if plan.policy in self.policies else "no"
@@ -341,7 +341,7 @@ def test_installed_but_unavailable(monkeypatch):
 
 class _ShortContext(StubBackend):
     def capabilities(self):
-        return base.Capabilities(tuple(self.policies), False, True, 4096)
+        return base.Capabilities(tuple(self.policies), True, 4096)
 
 
 # FS-006.6.21

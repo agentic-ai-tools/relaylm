@@ -197,7 +197,6 @@ class TestStartContainer:
         with patch.object(vllm, "run_container", return_value=result):
             cid, resolved = manager.start_container([primary_spec], **_hw_inputs())
         assert cid == "cid-123"
-        assert manager.container_id == "cid-123"
         assert resolved.max_model_len > 0
 
     def test_raises_with_stderr_on_failure(

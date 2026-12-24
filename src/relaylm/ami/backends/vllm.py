@@ -63,8 +63,8 @@ class ContainerBackend:
 
     def capabilities(self) -> Capabilities:
         if self.llamacpp:
-            return Capabilities(("all-gpu", "ram-resident"), False, True, 32768)
-        return Capabilities(("all-gpu",), False, True, _MAX_MODEL_LEN_CAP)
+            return Capabilities(("all-gpu", "ram-resident"), True, 32768)
+        return Capabilities(("all-gpu",), True, _MAX_MODEL_LEN_CAP)
 
     def _spec(self, arch: ModelArchitecture) -> ModelSpec | None:
         for spec in REGISTRY:
