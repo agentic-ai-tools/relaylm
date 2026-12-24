@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from relaylm.config.loader import CONFIG_DIR
+from relaylm.httpcheck import UNANSWERED
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,7 @@ def served_id(url: str) -> str | None:
     try:
         with urllib.request.urlopen(f"{url}/models", timeout=5) as resp:
             return str(json.load(resp)["data"][0]["id"])
-    except (OSError, ValueError, LookupError, TypeError):
+    except (*UNANSWERED, LookupError, TypeError):
         return None
 
 

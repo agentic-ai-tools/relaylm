@@ -33,6 +33,7 @@ from relaylm.container.vllm import (
     NETWORK,
     VLLM_ALIAS,
 )
+from relaylm.httpcheck import http_ok
 from relaylm.models.selector import resolve_specs
 from relaylm.providers.keychain import get_key, store_key
 from relaylm.providers.manager import DEFAULT_MODELS, DEFAULT_URLS
@@ -400,12 +401,8 @@ class LiteLLMManager:
         url = f"http://{local_host(self.host)}:{self.port}/health/liveliness"
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(url, timeout=5) as resp:
-                    if 200 <= resp.status < 300:
-                        return True
-            except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
-                pass
+            if http_ok(url):
+                return True
             if container_status(self.runtime, container_id) in ("exited", "dead"):
                 return False
             time.sleep(poll_interval)

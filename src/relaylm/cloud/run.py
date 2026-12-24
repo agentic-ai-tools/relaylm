@@ -10,14 +10,13 @@ import os
 import shutil
 import subprocess
 import threading
-import urllib.error
-import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from relaylm.cloud.env import cloud_env, strip_env
 from relaylm.cloud.log import CallLog
 from relaylm.cloud.proxy import Proxy
+from relaylm.httpcheck import http_ok
 
 # The shared team server's router key, kept apart from this machine's own.
 TEAM_KEY_SERVICE = "relaylm-team-server"
@@ -48,11 +47,7 @@ def router_target(config: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def router_ready(url: str) -> bool:
-    try:
-        with urllib.request.urlopen(f"{url}/health/liveliness", timeout=3) as resp:
-            return bool(200 <= resp.status < 300)
-    except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
-        return False
+    return http_ok(f"{url}/health/liveliness", timeout=3)
 
 
 def server_url(url: str) -> str:
@@ -62,14 +57,7 @@ def server_url(url: str) -> str:
 
 def server_accepts(url: str, key: str) -> bool:
     """True when the router at `url` accepts `key` (a 401 says it doesn't)."""
-    req = urllib.request.Request(
-        f"{url}/v1/models", headers={"Authorization": f"Bearer {key}"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return bool(200 <= resp.status < 300)
-    except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
-        return False
+    return http_ok(f"{url}/v1/models", timeout=10, key=key)
 
 
 def make_proxy(
