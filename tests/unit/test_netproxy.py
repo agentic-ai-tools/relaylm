@@ -134,7 +134,7 @@ def test_containers_started_without_the_proxy_are_replaced(proxied: None) -> Non
         ),
         patch.object(litellm, "remove_container"),
         patch.object(litellm, "ensure_network"),
-        patch.object(litellm, "image_exists", return_value=True),
+        patch("relaylm.container.runtime.image_exists", return_value=True),
         patch.object(litellm, "run_container", return_value=done),
     ):
         assert litellm.LiteLLMManager("docker").reconcile(cfg, {}) == ("new", False)

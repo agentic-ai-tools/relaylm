@@ -6,27 +6,7 @@ from relaylm.cli.app import app
 runner = CliRunner()
 
 
-@pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.delenv("APPDATA", raising=False)
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    config_dir = tmp_path / ".config" / "relaylm"
-    config_path = config_dir / "config.yml"
-    backup_dir = config_dir / "backups"
-    monkeypatch.setattr("relaylm.config.loader.CONFIG_DIR", config_dir)
-    monkeypatch.setattr("relaylm.config.loader.CONFIG_PATH", config_path)
-    monkeypatch.setattr("relaylm.config.backup.CONFIG_DIR", config_dir)
-    monkeypatch.setattr("relaylm.config.backup.CONFIG_PATH", config_path)
-    monkeypatch.setattr("relaylm.config.backup.BACKUP_DIR", backup_dir)
-    monkeypatch.setattr("relaylm.agents.detector.Path.home", lambda: tmp_path)
-    monkeypatch.setattr("relaylm.agents.detector.shutil.which", lambda _: None)
-    monkeypatch.setattr("relaylm.agents.detector.is_wsl2", lambda: False)
-    monkeypatch.setattr("relaylm.agents.detector._executable_version", lambda _: None)
-    monkeypatch.setattr(
-        "relaylm.agents.detector._windows_native_version", lambda _: None
-    )
+pytestmark = pytest.mark.usefixtures("isolated_home")
 
 
 class TestAutoconfigCli:

@@ -13,10 +13,10 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from relaylm.cloud.env import KEY_PREFIX, MARKER
+from relaylm.cloud.env import ENDPOINTS, KEY_PREFIX, MARKER
 
 _ENDPOINT = re.compile(
-    r"(AWS_ENDPOINT_URL_BEDROCK_RUNTIME|ANTHROPIC_BEDROCK_MANTLE_BASE_URL|OPENAI_BASE_URL)"
+    rf"({'|'.join(ENDPOINTS)})"
     r"[\"']?\s*(?:[:=]\s*)?[\"']?https?://(?:127\.\d|localhost\b|\[::1\])"
 )
 _MARKER = re.compile(rf"\b{MARKER}\b")

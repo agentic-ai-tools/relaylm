@@ -25,33 +25,24 @@ from relaylm.schemas.autoconfig import (
 PRE_AUTOCONFIG = "pre_autoconfig"
 
 
-def _wslpath_to_unix(win_path: str) -> Path | None:
+def _stdout(argv: list[str]) -> str | None:
+    """What a quick command prints; None when it fails or prints nothing."""
     try:
         result = subprocess.run(
-            ["wslpath", "-u", win_path],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    converted = result.stdout.strip()
-    return Path(converted) if converted else None
-
-
-def _wslpath_to_windows(unix_path: str) -> str | None:
-    try:
-        result = subprocess.run(
-            ["wslpath", "-w", unix_path],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=True,
+            argv, capture_output=True, text=True, timeout=2, check=True
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() or None
+
+
+def _wslpath_to_unix(win_path: str) -> Path | None:
+    converted = _stdout(["wslpath", "-u", win_path])
+    return Path(converted) if converted else None
+
+
+def _wslpath_to_windows(unix_path: str) -> str | None:
+    return _stdout(["wslpath", "-w", unix_path])
 
 
 _VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?(?:[-+][\w.\-]+)?")
@@ -73,23 +64,19 @@ def _version_invocation(executable: str) -> list[str] | None:
     return [executable, "--version"]
 
 
+def _run_version(argv: list[str]) -> str | None:
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _VERSION_RE.search(f"{result.stdout or ''} {result.stderr or ''}")
+    return match.group(0) if match else None
+
+
 @functools.lru_cache(maxsize=8)
 def _executable_version(executable: str) -> str | None:
     argv = _version_invocation(executable)
-    if argv is None:
-        return None
-    try:
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    text = f"{result.stdout or ''} {result.stderr or ''}".strip()
-    match = _VERSION_RE.search(text)
-    return match.group(0) if match else None
+    return _run_version(argv) if argv else None
 
 
 @functools.lru_cache(maxsize=8)
@@ -100,18 +87,13 @@ def _windows_native_version(bin_name: str) -> str | None:
     """
     if not is_wsl2():
         return None
-    try:
-        result = subprocess.run(
-            ["cmd.exe", "/c", f"{bin_name} --version"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    text = f"{result.stdout or ''} {result.stderr or ''}".strip()
-    match = _VERSION_RE.search(text)
-    return match.group(0) if match else None
+    return _run_version(["cmd.exe", "/c", f"{bin_name} --version"])
+
+
+def npm_shims(win_home: Path, bin_name: str) -> tuple[Path, Path]:
+    """Where npm on Windows puts a global command."""
+    npm = win_home / "AppData" / "Roaming" / "npm"
+    return npm / f"{bin_name}.cmd", npm / bin_name
 
 
 def _agent_version(bin_name: str, install_path: str | None) -> str | None:
@@ -128,8 +110,7 @@ def _agent_version(bin_name: str, install_path: str | None) -> str | None:
             return v
     win_home = _wsl2_windows_home()
     if win_home is not None:
-        npm_globals = win_home / "AppData" / "Roaming" / "npm"
-        for cand in (npm_globals / f"{bin_name}.cmd", npm_globals / bin_name):
+        for cand in npm_shims(win_home, bin_name):
             if cand.is_file():
                 v = _executable_version(str(cand))
                 if v:
@@ -145,17 +126,7 @@ def _wsl2_windows_home() -> Path | None:
         path = _wslpath_to_unix(win_userprofile)
         if path is not None and path.exists():
             return path
-    try:
-        result = subprocess.run(
-            ["cmd.exe", "/c", "echo %USERPROFILE%"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    win_path = result.stdout.strip()
+    win_path = _stdout(["cmd.exe", "/c", "echo %USERPROFILE%"])
     if not win_path:
         return None
     path = _wslpath_to_unix(win_path)
@@ -164,7 +135,6 @@ def _wsl2_windows_home() -> Path | None:
     return None
 
 
-_NPM = "AppData/Roaming/npm"
 _OPENCODE_CONFIG_NAMES = ("opencode.json", "opencode.jsonc")
 
 
@@ -194,10 +164,10 @@ def _detect(
     if shim := shutil.which(binary):
         return found("path", shim)
     if win_home := _wsl2_windows_home():
-        npm = (f"{_NPM}/{binary}.cmd", f"{_NPM}/{binary}")
-        for relative in (*windows_configs, *npm):
-            if (win_home / relative).exists():
-                return found("wsl-windows-host", str(win_home / relative))
+        in_home = (win_home / relative for relative in windows_configs)
+        for path in (*in_home, *npm_shims(win_home, binary)):
+            if path.exists():
+                return found("wsl-windows-host", str(path))
     return CodingAgent(name=name, display_name=display_name, detected=False)
 
 
@@ -297,13 +267,13 @@ def _configure_agent_files(
     run, the files that would be written instead."""
     from relaylm.agents import claude_code, opencode
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
-    from relaylm.router.litellm import local_host, master_key
+    from relaylm.router.litellm import ROUTER_PORT, local_host, master_key
 
     router = config.get("router", {})
     if router.get("type") != "litellm":
         return [], []
     host = local_host(router.get("host", "127.0.0.1"))
-    url = f"http://{host}:{router.get('port', 4000)}/v1"
+    url = f"http://{host}:{router.get('port', ROUTER_PORT)}/v1"
     want_opencode = any(a.name == "opencode" for a in detected)
     # Opted in before: follow a router that moved, or Claude Code stops working.
     entry = (config.get("agents") or {}).get("claude-code") or {}

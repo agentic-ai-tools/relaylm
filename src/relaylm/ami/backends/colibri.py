@@ -355,24 +355,32 @@ class ColibriBackend:
             CONFIG_DIR / "colibri" / f"{gguf.stem}-{tag}.colibri"
         )
 
+    def _run_coli(self, timeout: float, *args: str) -> tuple[bool, str, str]:
+        """Run a long `coli` command: (exited 0, its last line, all output)."""
+        try:
+            done = subprocess.run(
+                [str(self.coli), *args],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"no result after {timeout:.0f} s", ""
+        output = done.stdout + done.stderr
+        lines = output.strip().splitlines()
+        why = lines[-1] if lines else f"exit code {done.returncode}"
+        return done.returncode == 0, why, output
+
     def _import(self, gguf: Path) -> Path:
         """`coli import` the GGUF into our folder; the weights stay in the GGUF."""
         out = self._imports(gguf)[1]
         out.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            done = subprocess.run(
-                [str(self.coli), "import", str(gguf), "--out", str(out)],
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-                timeout=_IMPORT_TIMEOUT_S,
-                check=False,
-            )
-            lines = (done.stdout + done.stderr).strip().splitlines()
-            why = lines[-1] if lines else f"exit code {done.returncode}"
-            ok = done.returncode == 0 and out.is_dir()
-        except subprocess.TimeoutExpired:
-            ok, why = False, f"no result after {_IMPORT_TIMEOUT_S:.0f} s"
+        ok, why, _ = self._run_coli(
+            _IMPORT_TIMEOUT_S, "import", str(gguf), "--out", str(out)
+        )
+        ok = ok and out.is_dir()
         if not ok:
             shutil.rmtree(out, ignore_errors=True)  # a partial import is ours
             raise RuntimeError(f"coli import of {gguf.name} failed: {why}")
@@ -436,21 +444,10 @@ class ColibriBackend:
         print(f"Building Colibrì's engine for {name}, once; this takes minutes.")
         self._log.parent.mkdir(parents=True, exist_ok=True)
         with self._log.open("a", encoding="utf-8") as log:
-            try:
-                done = subprocess.run(
-                    [str(self.coli), "build", "--model", str(model)],
-                    capture_output=True,
-                    text=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=_BUILD_TIMEOUT_S,
-                    check=False,
-                )
-                log.write(done.stdout + done.stderr)
-                lines = (done.stdout + done.stderr).strip().splitlines()
-                why = lines[-1] if lines else f"exit code {done.returncode}"
-                ok = done.returncode == 0
-            except subprocess.TimeoutExpired:
-                ok, why = False, f"no result after {_BUILD_TIMEOUT_S:.0f} s"
+            ok, why, output = self._run_coli(
+                _BUILD_TIMEOUT_S, "build", "--model", str(model)
+            )
+            log.write(output)
         if not ok:
             why = f"coli build for {name} failed: {why} (full output in {self._log})"
             self._failed_builds[model] = why

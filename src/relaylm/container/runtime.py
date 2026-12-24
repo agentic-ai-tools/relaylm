@@ -10,6 +10,9 @@ from relaylm.netproxy import proxy_env
 
 PullProgress = Callable[[int, int, float], None]
 
+MANAGED_LABEL = "relaylm.managed"
+CONFIG_LABEL = "relaylm.config"
+
 
 def _call(
     cmd: list[str], timeout: float, env: dict[str, str] | None = None
@@ -148,14 +151,14 @@ def run_container(
 
 
 def list_managed_containers(
-    runtime: str, label: str = "relaylm.managed=true"
+    runtime: str, label: str = f"{MANAGED_LABEL}=true"
 ) -> list[tuple[str, str, str]]:
     """List managed containers as (id, status, config_signature) tuples.
 
     Raises RuntimeError when the runtime cannot tell: "no containers" would
     make the caller start a second server on a port in use.
     """
-    fmt = '{{.ID}}|{{.State}}|{{.Label "relaylm.config"}}'
+    fmt = '{{.ID}}|{{.State}}|{{.Label "' + CONFIG_LABEL + '"}}'
     cmd = [runtime, "ps", "-a", "--filter", f"label={label}", "--format", fmt]
     result = _call(cmd, 30)
     if result.returncode != 0:
@@ -167,6 +170,25 @@ def list_managed_containers(
             continue
         out.append((parts[0], parts[1], parts[2]))
     return out
+
+
+def ensure_image(
+    runtime: str, image: str, progress: PullProgress | None = None
+) -> bool:
+    """Pull the image if it's not already present.
+
+    Returns True when the image was already cached (no pull performed),
+    False when a pull was performed. Raises RuntimeError on pull failure.
+    """
+    if image_exists(runtime, image):
+        return True
+    rc = pull_image(runtime, image, progress=progress)
+    if rc != 0:
+        raise RuntimeError(
+            f"Failed to pull {image} (exit code {rc}). "
+            f"Try `{runtime} pull {image}` manually for details."
+        )
+    return False
 
 
 def pull_image(

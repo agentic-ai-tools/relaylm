@@ -86,6 +86,11 @@ class ModelSpec:
         return (self.gguf or "").removesuffix(".gguf").rsplit("-", 1)[-1]
 
     @property
+    def gguf_name(self) -> str:
+        """What fit calls the llama.cpp build: "<name> <quant>"."""
+        return f"{self.name} {self.gguf_quant}"
+
+    @property
     def gguf_weights_gb(self) -> float:
         # GiB, like the VRAM and RAM figures it is compared with.
         return self.gguf_gb * 1e9 / 1024**3

@@ -9,14 +9,15 @@ from typing import Any
 
 from relaylm import netproxy
 from relaylm.container.runtime import (
+    CONFIG_LABEL,
+    MANAGED_LABEL,
     PullProgress,
     container_args,
     container_status,
     detect_runtime,
+    ensure_image,
     ensure_network,
-    image_exists,
     list_managed_containers,
-    pull_image,
     remove_container,
     run_container,
     stop_container,
@@ -49,8 +50,6 @@ CONTAINER_PORT = 8000
 NETWORK = "relaylm"
 VLLM_ALIAS = "relaylm-vllm"
 
-MANAGED_LABEL = "relaylm.managed"
-CONFIG_LABEL = "relaylm.config"
 
 # Tuning constants for auto-sized memory args.
 # Low floor: the selector already guarantees the model fits in free VRAM, and
@@ -340,24 +339,9 @@ class VLLMManager:
             ],
         )
 
-    def image_exists(self) -> bool:
-        return image_exists(self.runtime, self.image)
-
     def ensure_image(self, on_progress: PullProgress | None = None) -> bool:
-        """Pull the server image if it's not already present.
-
-        Returns True when the image was already cached (no pull performed),
-        False when a pull was performed. Raises RuntimeError on pull failure.
-        """
-        if self.image_exists():
-            return True
-        rc = pull_image(self.runtime, self.image, progress=on_progress)
-        if rc != 0:
-            raise RuntimeError(
-                f"Failed to pull {self.image} (exit code {rc}). "
-                f"Try `{self.runtime} pull {self.image}` manually for details."
-            )
-        return False
+        """Pull the server image if missing; True when it was already there."""
+        return ensure_image(self.runtime, self.image, on_progress)
 
     def start_container(
         self,

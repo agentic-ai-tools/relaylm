@@ -89,10 +89,7 @@ def apply(
     for k in ("model", "small_model"):
         if k in wanted:
             new[k] = wanted[k]
-    if new == data:
-        return AgentConfigResult(agent=NAME, status="unchanged", path=path)
-    saved = jsonfile.write(path, new, NAME)
-    return AgentConfigResult(agent=NAME, status="written", path=path, backup=saved)
+    return jsonfile.update(path, data, new, NAME)
 
 
 def remove(path: Path, backup: Path | None = None) -> None:
