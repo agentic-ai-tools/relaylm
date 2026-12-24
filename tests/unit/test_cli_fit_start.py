@@ -31,7 +31,7 @@ class Stub:
         self.ep = None  # what served() reports once started
 
     def capabilities(self):
-        return base.Capabilities(tuple(self.policies), False, True, 0)
+        return base.Capabilities(tuple(self.policies), True, 0)
 
     def can_run(self, arch, plan):
         return None if plan.policy in self.policies else "no"

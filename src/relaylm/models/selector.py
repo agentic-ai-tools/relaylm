@@ -67,7 +67,6 @@ def select_model(
     *,
     backend: Backend = "vllm",
     min_context: int = MIN_CONTEXT_TOKENS,
-    safety_margin: float = SAFETY_MARGIN,
     is_available: Callable[[ModelSpec], bool] = lambda _spec: True,
     tp: int = 1,
 ) -> ModelSpec | None:
@@ -79,12 +78,12 @@ def select_model(
     access check runs for as few models as possible.
     """
     if backend == "llamacpp":
-        return _select_gguf(hardware, min_context, safety_margin, is_available)
+        return _select_gguf(hardware, min_context, is_available)
     free_vram_gb = usable_free_vram_gb(hardware, tp)
     if free_vram_gb <= 0:
         return None
 
-    budget_gb = free_vram_gb * safety_margin
+    budget_gb = free_vram_gb * SAFETY_MARGIN
     cap = hardware.gpu_compute_cap
     no_awq = cap is not None and cap < MIN_AWQ_COMPUTE_CAP
     # Bigger model first; at equal size, higher precision first.
@@ -104,12 +103,11 @@ def select_model(
 def _select_gguf(
     hardware: HardwareProfile,
     min_context: int,
-    safety_margin: float,
     is_available: Callable[[ModelSpec], bool],
 ) -> ModelSpec | None:
     on_gpu = hardware.has_nvidia_gpu
     free_gb = hardware.primary_gpu_vram_free_gb if on_gpu else hardware.ram_available_gb
-    budget_gb = free_gb * safety_margin
+    budget_gb = free_gb * SAFETY_MARGIN
     candidates = sorted(REGISTRY, key=lambda s: s.params_b, reverse=True)
     for spec in candidates:
         if spec.gguf is None:
