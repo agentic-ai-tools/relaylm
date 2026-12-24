@@ -331,3 +331,17 @@ def test_a_moved_router_is_followed_by_claude_code(env) -> None:
     settings.write_text("{}")  # undone by hand: stays undone
     detector.run_autoconfig()
     assert base_url() is None
+
+
+def test_a_moved_router_is_named_when_claude_settings_have_comments(env) -> None:
+    settings = env / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    save_config({"router": {"type": "litellm", "host": "127.0.0.1", "port": 4000}})
+    detector.run_autoconfig(claude_code=True)
+    settings.write_text("// mine\n" + settings.read_text())
+    config = load_config()
+    config["router"]["port"] = 4001
+    save_config(config)
+    summary = detector.run_autoconfig().summary
+    assert "has comments, so RelayLM left it alone" in summary
+    assert '"ANTHROPIC_BASE_URL": "http://127.0.0.1:4001"' in summary
