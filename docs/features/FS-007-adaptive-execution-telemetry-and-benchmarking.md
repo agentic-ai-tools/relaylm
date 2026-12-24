@@ -80,7 +80,7 @@ The estimator (FS-005) models speed from bandwidths and cannot know a machine's 
 - **FS-007.3.34** A healthy server whose reply is complete but unmeasurable keeps running. It is logged with outcome `unmeasured` and no speed, and routed without a speed.
 - **FS-007.3.35** A low-confidence speed never stops a start, neither as `too_slow` nor as under `ami.min_tokens_per_s`. The run is logged `ok`, and the output says the speed is estimated and below what was expected. It replaces the use of `stream_events` speeds in FS-007.3.13's `too_slow` check.
 - **FS-007.3.36** Existing records: the schema version stays 1 and old lines are read as they are; readers that do not know the outcome `unmeasured` skip it. An old `usage` line cannot be checked for a window under 0.1 s; it stops counting after 90 days or with `relaylm telemetry clear`.
-- **FS-007.3.37** A low-confidence speed in the log sets no bar for a later run: the `too_slow` check (FS-007.3.22) compares with `trusted_tps` (FS-005.3.34), and with nothing when that is unknown. How such a speed ranks plans is FS-005.3.34.
+- **FS-007.3.37** A low-confidence speed in the log sets no bar for a later run: the `too_slow` check (FS-007.3.22) compares with `trusted_tps` (FS-005.3.34), and with nothing when that is unknown: the run is then judged by `ami.min_tokens_per_s`, as in FS-007.3.24. How such a speed ranks plans is FS-005.3.34.
 
 ## 4. Design
 
@@ -133,7 +133,7 @@ The log holds hardware identifiers (CPU and GPU names) and speeds, and never pro
 - **FS-007.6.28** Verifies FS-007.3.33. A `stream_events` run, or one without a source, gives no `ratio` but still gives `io_scale` and `compute_s_per_b`; a `usage` or `server_timings` run gives a `ratio`.
 - **FS-007.6.29** Verifies FS-007.3.34. After `fit --start` on a healthy server that sends its reply in one event without timings, the server keeps running, the outcome logged is `unmeasured` without a speed, and the router is built without one; a server whose reply is an `error` event is `failed_start` and is stopped.
 - **FS-007.6.30** Verifies FS-007.3.35. A `stream_events` speed under half the expected one, or under the minimum for a plan of unknown speed, keeps the server running, is logged `ok`, and the output says the speed is only estimated; the same speeds from `usage` stop it.
-- **FS-007.6.31** Verifies FS-007.3.37. With a logged `stream_events` speed of 100 tok/s for a plan modeled at 40, or not modeled, a start measured at 31 from `usage` keeps running and is logged `ok`.
+- **FS-007.6.31** Verifies FS-007.3.37. With a logged `stream_events` speed of 100 tok/s for a plan modeled at 40, or not modeled, a start measured at 31 from `usage` keeps running and is logged `ok`; when not modeled, one measured at 0.1 is stopped as under the minimum.
 
 ## 7. Decomposition and dependencies
 

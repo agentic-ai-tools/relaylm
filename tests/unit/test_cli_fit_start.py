@@ -126,6 +126,19 @@ def test_an_event_count_sets_no_bar_for_a_later_run(machine, monkeypatch, unmeas
     assert _outcomes(machine) == ["ok"]
 
 
+# FS-007.6.31
+def test_a_speed_nothing_can_check_leaves_the_minimum_as_the_bar(machine, monkeypatch):
+    stub = Stub("vllm", ["all-gpu"], "http://a/v1")
+    _use(monkeypatch, stub)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    est = estimator.Estimate((100.0, 100.0), 10.0, "measured", ("stream_events",))
+    monkeypatch.setattr(estimator, "estimate", lambda *a, **k: est)
+    _speeds(monkeypatch, {"http://a/v1": 0.1})
+    result = _fit_start(machine)
+    assert result.exit_code == 1 and "Under the minimum" in result.output
+    assert _outcomes(machine) == ["ok"]  # still a measurement
+
+
 # FS-007.6.20
 def test_a_small_model_under_its_empty_context_range_is_kept(machine, monkeypatch):
     _use(monkeypatch, Stub("vllm", ["all-gpu"], "http://a/v1"))

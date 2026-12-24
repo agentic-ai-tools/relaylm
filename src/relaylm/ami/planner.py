@@ -191,7 +191,7 @@ def is_useful(row: Row, min_tps: float) -> bool:
     arch, plan, est = row
     if plan is None or est is None or not _enough_context(arch, plan):
         return False
-    return est.decode_tps[0] >= min_tps
+    return (est.trusted_tps or est.decode_tps[0]) >= min_tps
 
 
 def largest_useful(rows: Sequence[Row], min_tps: float) -> Row | None:

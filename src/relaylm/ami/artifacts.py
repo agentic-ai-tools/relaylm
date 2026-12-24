@@ -173,9 +173,13 @@ def _has_table(parts: Sequence[Path]) -> bool:
     and does not check whose it is."""
     folder = parts[0].parent
     patterns = ("*ngram*.gguf", "ngram/*ngram*.gguf")
-    tables = sorted(t for p in patterns for t in folder.glob(p))
-    if len(tables) > 1:
-        tables = [t for t in tables if "bf16" in t.name.lower()]
+    # It follows links first, and a Hugging Face cache links to hash-named files.
+    found = {t.resolve(): t for p in patterns for t in folder.glob(p)}
+    tables = [
+        found[real]
+        for real in sorted(found)
+        if len(found) == 1 or "bf16" in real.name.lower()
+    ]
     if not tables:
         return False
     # Named <model>-ngram-<quant>.gguf, for parts named <model>-<build>-0000n-...
@@ -199,7 +203,7 @@ def _split_keys(gguf: Path) -> tuple[Any, Any, Any]:
     try:
         with gguf.open("rb") as f:
             meta = read_gguf(f)["meta"]
-    except (OSError, EOFError, ValueError, OverflowError):
+    except (OSError, EOFError, ValueError, OverflowError, MemoryError):
         meta = {}
     return (
         meta.get("split.no"),
@@ -271,11 +275,8 @@ def _numbers_problem(
             more.setdefault((m[1], int(m[3])), set()).add(int(m[2]))
     for (stem, total), here in found.items():
         have = here | more.get((stem, total), set())
-        # The range that fits best; counting from 1 when both do.
-        want = min(
-            (range(1, total + 1), range(total)),
-            key=lambda r: (sum(n not in r for n in here), -sum(n in r for n in have)),
-        )
+        from_0 = 0 in have and total not in here
+        want = range(total) if from_0 else range(1, total + 1)
         if missing := total - sum(n in want for n in have):
             first = next(n for n in want if n not in have)
             return (

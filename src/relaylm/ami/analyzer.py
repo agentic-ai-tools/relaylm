@@ -172,7 +172,13 @@ def _local_gguf(path: Path) -> tuple[dict[str, Any], int]:
         try:
             with part.open("rb") as f:
                 found.append((read_gguf(f), part.stat().st_size))
-        except (OSError, EOFError, ValueError, OverflowError) as exc:
+        except (
+            OSError,
+            EOFError,
+            ValueError,
+            OverflowError,
+            MemoryError,
+        ) as exc:
             raise AnalyzerError(f"{part} cannot be read as a GGUF: {exc}") from exc
     return _joined(found)
 

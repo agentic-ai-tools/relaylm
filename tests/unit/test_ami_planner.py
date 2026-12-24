@@ -440,6 +440,16 @@ def test_a_speed_counted_from_events_only_lowers_a_rank():
 
 
 # FS-005.6.32
+def test_an_inflated_event_count_does_not_make_a_model_useful():
+    p = plan_for(DENSE_7B)
+    big, small = arch("big", total=70.0), arch("small", total=7.0)
+    rows = [(big, p, events(30.0, 0.5)), (small, p, est(40))]
+    assert largest_useful(rows, 2.0)[0].name == "small"
+    rows[0] = (big, p, events(30.0, None))  # nothing to check it with
+    assert largest_useful(rows, 2.0)[0].name == "big"
+
+
+# FS-005.6.32
 def test_an_event_count_is_checked_against_the_calibrated_model():
     class Events(Ran):
         def counted_events(self, arch, plan, topology):

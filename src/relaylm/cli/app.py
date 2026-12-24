@@ -1542,7 +1542,8 @@ def fit(
     if fit_winner and fit_winner[1] and fit_winner is not winner:
         if slow := runnable.get(fit_winner[0].name):
             speed = (
-                f"{slow[2].decode_tps[0]:.1f} tok/s, under the minimum"
+                f"{slow[2].trusted_tps or slow[2].decode_tps[0]:.1f} tok/s, "
+                "under the minimum"
                 if slow[2]
                 else "at an unknown speed"
             )
@@ -1907,7 +1908,7 @@ def _start_on_best_backend(
         )
         speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""
         # Still logged as ok: it is a measurement, and `fit` shows it from now on.
-        under = est is None and tps is not None and tps < min_tps
+        under = not expected and tps is not None and tps < min_tps
         if outcome == "unmeasured" or (outcome == "ok" and (rough or not under)):
             if tps is not None and (under or tps < expected / 2):
                 typer.echo(

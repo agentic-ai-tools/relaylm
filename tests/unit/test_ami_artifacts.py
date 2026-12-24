@@ -1,5 +1,6 @@
 import json
 import os
+import struct
 
 import pytest
 
@@ -427,11 +428,45 @@ def test_an_unrelated_table_does_not_stand_in(tmp_path, table, header):
 
 
 # FS-006.6.44
-@pytest.mark.parametrize("raw", [b"", b"GGUF", b"<html>", split_header(1, 2)[:60]])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"GGUF",
+        b"<html>",
+        split_header(1, 2)[:60],
+        # One key, 2**40 bytes long.
+        b"GGUF" + struct.pack("<IQQQ", 3, 0, 1, 2**40),
+    ],
+)
 def test_a_table_that_cannot_be_read_does_not_stand_in(tmp_path, raw):
     first = table_layout(tmp_path)
     (tmp_path / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf").write_bytes(raw)
     assert "00002-of-00002" in find_artifact(str(first), [])[1]
+
+
+# FS-006.6.44
+def test_a_gguf_with_a_damaged_header_is_an_error_not_a_crash(tmp_path):
+    bad = tmp_path / "m.gguf"
+    bad.write_bytes(b"GGUF" + struct.pack("<IQQQ", 3, 0, 1, 2**40))
+    with pytest.raises(AnalyzerError, match="cannot be read as a GGUF"):
+        analyze(str(bad))
+
+
+# FS-006.6.44
+def test_a_linked_table_is_chosen_by_the_file_behind_it(tmp_path):
+    # As in a Hugging Face cache: Colibrì follows the links, then looks for BF16.
+    first = table_layout(tmp_path)
+    table = tmp_path / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf"
+    try:
+        for i, name in enumerate((table.name, table.name.replace("Q8_0", "BF16"))):
+            blob = tmp_path / f"blob{i}"
+            blob.write_bytes(split_header(1, 2))
+            table.with_name(name).unlink(missing_ok=True)
+            table.with_name(name).symlink_to(blob)
+            assert (local_artifact(str(first), []) == first) == (i == 0)
+    except OSError:
+        pytest.skip("links need a privilege here")
 
 
 # FS-006.6.44

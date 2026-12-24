@@ -673,7 +673,8 @@ the speed is shown as `(estimated from N stream events)`. Such a speed never
 makes `fit --start` stop a server, does not correct the estimates of other
 models, and does not replace a more exact speed already logged for the model.
 It can move a model or backend down when `fit` ranks them, but not up: `fit`
-shows the speed but ranks it no higher than its own estimate.
+shows the speed but ranks it no higher than its own estimate, and uses the
+lower of the two to decide whether the model is fast enough.
 
 A reply that arrives all at once can only be timed by the server's own timings.
 Without them `relaylm bench` fails, and `fit --start` says the speed could not
