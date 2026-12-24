@@ -7,6 +7,7 @@ import os
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 from relaylm.models.registry import find
 
@@ -161,16 +162,50 @@ def gguf_parts(gguf: Path) -> list[Path]:
 
 def _gguf_problem(gguf: Path, where: Path) -> str | None:
     parts = gguf_parts(gguf)
-    # `coli import` links an n-gram table shipped apart as the last part.
-    if len(parts) > 1 and not parts[-1].is_file():
-        tables = {
-            t
-            for pattern in ("*ngram*.gguf", "ngram/*ngram*.gguf")
-            for t in gguf.parent.glob(pattern)
-        }
-        if any(_file_problem(t) is None for t in tables.difference(parts)):
-            parts.pop()
+    if len(parts) > 1 and not parts[-1].is_file() and _has_table(parts):
+        parts.pop()
     return _files_problem(where, parts)
+
+
+def _has_table(parts: Sequence[Path]) -> bool:
+    """Whether the n-gram table `coli import` would link as the last part is
+    this model's. It takes the only table there, or the BF16 one of several,
+    and does not check whose it is."""
+    folder = parts[0].parent
+    patterns = ("*ngram*.gguf", "ngram/*ngram*.gguf")
+    tables = sorted(t for p in patterns for t in folder.glob(p))
+    if len(tables) > 1:
+        tables = [t for t in tables if "bf16" in t.name.lower()]
+    if not tables:
+        return False
+    # Named <model>-ngram-<quant>.gguf, for parts named <model>-<build>-0000n-...
+    model = tables[0].name.lower().rpartition("ngram")[0].rstrip("-_.")
+    if not model or not re.match(re.escape(model) + r"[-_.]", parts[0].name.lower()):
+        return False
+    # The last of as many parts, of a split holding as many tensors in all.
+    n, (number, count, tensors) = len(parts), _split_keys(tables[0])
+    return (
+        (number, count) == (n - 1, n)
+        and tensors is not None
+        and _split_keys(parts[0])[1:] == (n, tensors)
+    )
+
+
+def _split_keys(gguf: Path) -> tuple[Any, Any, Any]:
+    """The part number (from 0), part count and tensor count of the whole split
+    that a GGUF header declares; None for each one it does not."""
+    from relaylm.ami.analyzer import read_gguf  # the analyzer imports this module
+
+    try:
+        with gguf.open("rb") as f:
+            meta = read_gguf(f)["meta"]
+    except (OSError, EOFError, ValueError, OverflowError):
+        meta = {}
+    return (
+        meta.get("split.no"),
+        meta.get("split.count"),
+        meta.get("split.tensors.count"),
+    )
 
 
 def _folder_problem(folder: Path, elsewhere: Sequence[Path]) -> str | None:
@@ -223,22 +258,32 @@ def _listed(index: Path) -> list[str]:
 def _numbers_problem(
     folder: Path, names: Iterable[str], elsewhere: Sequence[Path]
 ) -> str | None:
-    """Whether a `<stem>-<n>-of-<total>` sequence has gaps; some count from 0.
-    A sequence begun in the folder may go on `elsewhere`."""
+    """Why a `<stem>-<n>-of-<total>` sequence is not exactly 1 to total, or 0 to
+    total - 1. `elsewhere` may supply numbers missing in the folder."""
     found: dict[tuple[str, int], set[int]] = {}
+    more: dict[tuple[str, int], set[int]] = {}
     for name in names:
         if m := _NUMBERED.fullmatch(name):
             found.setdefault((m[1], int(m[3])), set()).add(int(m[2]))
     for f in (f for d in elsewhere for f in d.glob("*.safetensors")):
         m = _NUMBERED.fullmatch(f.name)
         if m and (m[1], int(m[3])) in found and _file_problem(f) is None:
-            found[m[1], int(m[3])].add(int(m[2]))
-    for (stem, total), numbers in found.items():
-        if len(numbers) < total:
+            more.setdefault((m[1], int(m[3])), set()).add(int(m[2]))
+    for (stem, total), here in found.items():
+        have = here | more.get((stem, total), set())
+        # The range that fits best; counting from 1 when both do.
+        want = min(
+            (range(1, total + 1), range(total)),
+            key=lambda r: (sum(n not in r for n in here), -sum(n in r for n in have)),
+        )
+        if missing := total - sum(n in want for n in have):
+            first = next(n for n in want if n not in have)
             return (
-                f"{folder} is incomplete: {total - len(numbers)} of {total} "
-                f"weight files missing ({stem}-*)"
+                f"{folder} is incomplete: {missing} of {total} weight files "
+                f"missing ({stem}-*, first number {first})"
             )
+        if any(n not in want for n in here):
+            return f"{folder} has files {stem}-* numbered outside the {total} declared"
     return None
 
 

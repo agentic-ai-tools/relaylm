@@ -110,6 +110,22 @@ def test_slow_server_is_too_slow(machine, monkeypatch):
     assert _outcomes(machine) == ["too_slow"]
 
 
+# FS-007.6.31
+@pytest.mark.parametrize("unmeasured", [40.0, None])
+def test_an_event_count_sets_no_bar_for_a_later_run(machine, monkeypatch, unmeasured):
+    _use(monkeypatch, Stub("vllm", ["all-gpu"], "http://a/v1"))
+    monkeypatch.setattr(base, "answers", lambda url: True)
+    tags = ("stream_events",)
+    est = estimator.Estimate(
+        (100.0, 100.0), 10.0, "measured", tags, unmeasured_tps=unmeasured
+    )
+    monkeypatch.setattr(estimator, "estimate", lambda *a, **k: est)
+    _speeds(monkeypatch, {"http://a/v1": 31.0})  # under half of 100, not of 40
+    result = _fit_start(machine)
+    assert result.exit_code == 0, result.output
+    assert _outcomes(machine) == ["ok"]
+
+
 # FS-007.6.20
 def test_a_small_model_under_its_empty_context_range_is_kept(machine, monkeypatch):
     _use(monkeypatch, Stub("vllm", ["all-gpu"], "http://a/v1"))
@@ -654,7 +670,7 @@ def _topology(monkeypatch, t):
 def _ran(backend, policy, tps):
     telemetry.record({"hardware": "", "model": "org/Small-7B", "backend": backend,
                       "policy": policy, "context": CTX, "decode_tps": tps,
-                      "outcome": "ok"})  # fmt: skip
+                      "outcome": "ok", "token_source": "usage"})  # fmt: skip
 
 
 def _row(machine):

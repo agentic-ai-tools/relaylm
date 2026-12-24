@@ -171,7 +171,7 @@ def _local_gguf(path: Path) -> tuple[dict[str, Any], int]:
     for part in (first, *filter(os.path.isfile, later)):
         try:
             with part.open("rb") as f:
-                found.append((_read_gguf(f), part.stat().st_size))
+                found.append((read_gguf(f), part.stat().st_size))
         except (OSError, EOFError, ValueError, OverflowError) as exc:
             raise AnalyzerError(f"{part} cannot be read as a GGUF: {exc}") from exc
     return _joined(found)
@@ -290,7 +290,7 @@ def _fetch_part(
             return None
         body, content_range = got
         try:
-            header = _read_gguf(io.BytesIO(body))
+            header = read_gguf(io.BytesIO(body))
         except EOFError:
             continue
         except ValueError:
@@ -518,7 +518,7 @@ def _gguf_value(f: IO[bytes], kind: int) -> Any:
     raise ValueError(f"unknown GGUF value type {kind}")
 
 
-def _read_gguf(f: IO[bytes]) -> dict[str, Any]:
+def read_gguf(f: IO[bytes]) -> dict[str, Any]:
     """Metadata and parameter counts from a GGUF header."""
     if _take(f, 4) != b"GGUF":
         raise ValueError("not a GGUF file")

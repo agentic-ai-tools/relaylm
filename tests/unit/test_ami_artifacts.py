@@ -6,6 +6,8 @@ import pytest
 from relaylm.ami.analyzer import AnalyzerError, analyze
 from relaylm.ami.artifacts import find_artifact, local_artifact, search_roots
 
+from .test_ami_analyzer import gguf_bytes
+
 
 def safetensors(path, declared=0, held=None):
     """A safetensors file declaring `declared` bytes of data and holding `held`."""
@@ -173,6 +175,57 @@ def test_missing_shard(tmp_path):
     assert "2 of 2 weight files missing" in find_artifact(str(none_yet), [])[1]
 
 
+def shard(number, total=3):
+    return f"model-{number:05d}-of-{total:05d}.safetensors"
+
+
+# FS-006.6.59
+@pytest.mark.parametrize(
+    ("names", "problem"),
+    [
+        ([shard(1), shard(2), shard(3)], None),
+        ([shard(0), shard(1), shard(2)], None),  # counts from 0
+        (["model-1-of-3.safetensors", shard(2), shard(3)], None),
+        ([shard(1), shard(3)], "1 of 3 weight files missing (model-*, first number 2)"),
+        ([shard(1), shard(2)], "1 of 3 weight files missing (model-*, first number 3)"),
+        ([shard(1), shard(2), shard(4)], "missing (model-*, first number 3)"),
+        ([shard(0), shard(1), shard(3)], "missing (model-*, first number 2)"),
+        (
+            [shard(1), shard(2), shard(3), shard(4)],
+            "outside the 3 declared",
+        ),
+        (
+            [shard(0), shard(1), shard(2), shard(3)],
+            "outside the 3 declared",
+        ),
+        ([shard(1), "model-1-of-3.safetensors", shard(2)], "1 of 3 weight files"),
+        ([shard(1, 2), shard(2, 3)], "weight files missing"),  # totals disagree
+        ([shard(1, 2), shard(2, 2), shard(3, 3)], "2 of 3 weight files missing"),
+        ([shard(1, 0)], "numbered outside the 0 declared"),
+        (["model-1-of-99999999999.safetensors"], "first number 2"),  # and no hang
+    ],
+)
+def test_shard_numbers(tmp_path, names, problem):
+    folder = model_dir(tmp_path / "m", *names)
+    found, why = find_artifact(str(folder), [])
+    if problem is None:
+        assert (found, why) == (folder, None)
+    else:
+        assert found is None and problem in why
+
+
+# FS-006.6.59
+def test_another_drive_supplies_missing_numbers_only(monkeypatch, tmp_path):
+    folder = model_dir(tmp_path / "m", shard(1), shard(2))
+    drive = tmp_path / "drive2"
+    drive.mkdir()
+    monkeypatch.setenv("COLI_MODEL_DIRS", str(drive))
+    safetensors(drive / shard(4))
+    assert "first number 3" in find_artifact(str(folder), [])[1]
+    safetensors(drive / shard(3))  # the stray one there is not this model's
+    assert local_artifact(str(folder), []) == folder
+
+
 # FS-006.6.34
 def test_index_that_says_nothing_or_cannot_be_read(tmp_path):
     folder = model_dir(tmp_path / "m", index=())
@@ -208,10 +261,6 @@ def test_split_gguf(tmp_path):
     for name in asked:
         found, why = find_artifact(name, [tmp_path])
         assert found is None and names[2] in why
-    # Colibrì's import links a table shipped apart as the last part.
-    (snap / "ngram").mkdir()
-    (snap / "ngram" / "m-ngram-BF16.gguf").write_text("GGUF")
-    assert local_artifact(asked[0], []) == snap / names[0]
     (snap / names[0]).unlink()
     assert names[0] in find_artifact("org/m-GGUF Q4_K_M", [tmp_path])[1]
 
@@ -331,17 +380,70 @@ def test_other_drives_only_supply_what_the_model_calls_for(monkeypatch, tmp_path
     assert local_artifact(str(single), []) == single
 
 
-# FS-006.6.44
-def test_only_a_whole_separate_table_stands_in_for_the_last_part(tmp_path):
-    for i in (1, 2):
-        (tmp_path / f"my-ngram-m-0000{i}-of-00003.gguf").write_text("GGUF")
-    first = tmp_path / "my-ngram-m-00001-of-00003.gguf"
-    assert "00003-of-00003" in find_artifact(str(first), [])[1]
-    table = tmp_path / "table-ngram.gguf"
-    table.write_text("")
-    assert "00003-of-00003" in find_artifact(str(first), [])[1]
-    table.write_text("GGUF")
+def split_header(no, count, tensors=912):
+    """A GGUF header with the split.* keys `llama-gguf-split` writes."""
+    meta = {"split.no": no, "split.count": count, "split.tensors.count": tensors}
+    return gguf_bytes("qwen4exp", meta, {})
+
+
+def table_layout(folder, table="ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", **header):
+    """Part 1 of 2 and an n-gram table, named as ISTA-DASLab publishes them."""
+    first = folder / "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+    (folder / "ngram").mkdir(parents=True, exist_ok=True)
+    first.write_bytes(split_header(0, 2))
+    (folder / table).write_bytes(split_header(**{"no": 1, "count": 2, **header}))
+    return first
+
+
+# FS-006.6.44: Colibrì's import links the table as the last part
+@pytest.mark.parametrize("where", ["ngram/", ""])
+def test_the_models_own_table_stands_in_for_the_last_part(tmp_path, where):
+    first = table_layout(tmp_path, f"{where}Qwen4-35B-A3B-ngram-Q8_0.gguf")
+    assert find_artifact(str(first), []) == (first, None)
+    # With two tables, Colibrì takes the BF16 one.
+    bf16 = tmp_path / where / "Qwen4-35B-A3B-ngram-BF16.gguf"
+    bf16.write_bytes(split_header(1, 2))
     assert local_artifact(str(first), []) == first
+    bf16.write_bytes(split_header(1, 2, tensors=5))
+    assert local_artifact(str(first), []) is None
+
+
+# FS-006.6.44
+@pytest.mark.parametrize(
+    ("table", "header"),
+    [
+        ("ngram/Qwen3-8B-ngram-Q8_0.gguf", {}),  # another model's
+        ("ngram/Qwen4-35-ngram-Q8_0.gguf", {}),  # its name only starts alike
+        ("ngram.gguf", {}),  # names no model
+        ("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", {"tensors": 700}),
+        ("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", {"no": 0}),
+        ("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", {"count": 3}),
+    ],
+)
+def test_an_unrelated_table_does_not_stand_in(tmp_path, table, header):
+    first = table_layout(tmp_path, table, **header)
+    found, why = find_artifact(str(first), [])
+    assert found is None and "00002-of-00002" in why
+
+
+# FS-006.6.44
+@pytest.mark.parametrize("raw", [b"", b"GGUF", b"<html>", split_header(1, 2)[:60]])
+def test_a_table_that_cannot_be_read_does_not_stand_in(tmp_path, raw):
+    first = table_layout(tmp_path)
+    (tmp_path / "ngram" / "Qwen4-35B-A3B-ngram-Q8_0.gguf").write_bytes(raw)
+    assert "00002-of-00002" in find_artifact(str(first), [])[1]
+
+
+# FS-006.6.44
+def test_a_table_replaces_the_last_part_only(tmp_path):
+    first = tmp_path / "m-ngram-x-00001-of-00003.gguf"
+    first.write_bytes(split_header(0, 3))
+    (tmp_path / "m-ngram-BF16.gguf").write_bytes(split_header(2, 3))
+    assert "00002-of-00003" in find_artifact(str(first), [])[1]
+    first.with_name("m-ngram-x-00002-of-00003.gguf").write_bytes(split_header(1, 3))
+    assert local_artifact(str(first), []) == first
+    (tmp_path / "m-ngram-BF16.gguf").unlink()  # its own parts are no table
+    assert "00003-of-00003" in find_artifact(str(first), [])[1]
 
 
 # FS-006.6.46

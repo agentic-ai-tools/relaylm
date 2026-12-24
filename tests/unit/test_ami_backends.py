@@ -453,10 +453,10 @@ def test_colibri_version_when_coli_fails(monkeypatch, tmp_path):
 UNKNOWN = {"ram_bw": None, "gpu_bw": None}  # no bandwidth, so no estimate
 
 
-def _ran(backend, policy, tps, model="m"):
+def _ran(backend, policy, tps, model="m", source="usage"):
     telemetry.record({"hardware": "", "model": model, "backend": backend,
                       "policy": policy, "context": CTX, "decode_tps": tps,
-                      "outcome": "ok", "token_source": "usage"})  # fmt: skip
+                      "outcome": "ok", "token_source": source})  # fmt: skip
 
 
 def _pick(t, *engines):
@@ -507,3 +507,57 @@ def test_a_run_of_another_policy_does_not_make_a_plan_executable(log):
     _ran("vllm", "all-gpu", 50.0)
     choice, why = _pick(topo(vram=0), ("vllm", ["all-gpu"]))  # only RAM fits it
     assert choice is None and why == {"vllm": "no"}
+
+
+GPU, RAM = ["all-gpu"], ["ram-resident"]
+
+
+# FS-005.6.32
+@pytest.mark.parametrize("order", [1, -1])
+def test_an_event_count_never_lifts_a_backend_over_a_better_model(log, order):
+    # Modeled: 76.8 tok/s on the GPU, 8.6 in RAM.
+    engines = [("vllm", GPU), ("colibri", RAM)][::order]
+    _ran("colibri", "ram-resident", 500.0, source="stream_events")
+    (b, _, est), _ = _pick(topo(), *engines)
+    assert b.name == "vllm" and est.basis == "modeled"
+    _ran("colibri", "ram-resident", 500.0)  # the same figure from counted tokens
+    (b, _, est), _ = _pick(topo(), *engines)
+    assert b.name == "colibri" and est.decode_tps == (500.0, 500.0)
+
+
+# FS-005.6.32
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_modeled_speed_is_not_better_for_being_modeled(log, order):
+    engines = [("vllm", GPU), ("colibri", RAM)][::order]
+    _ran("vllm", "all-gpu", 500.0, source="stream_events")
+    (b, _, est), _ = _pick(topo(), *engines)
+    assert b.name == "vllm"  # still 76.8 against 8.6
+    assert est.decode_tps == (500.0, 500.0) and est.low_confidence
+    _ran("vllm", "all-gpu", 5.0)  # a reliable run under the other's model
+    (b, _, est), _ = _pick(topo(), *engines)
+    assert b.name == "colibri" and est.basis == "modeled"
+
+
+# FS-005.6.33
+@pytest.mark.parametrize("order", [1, -1])
+def test_an_event_count_nothing_can_check(log, order):
+    t = topo(**UNKNOWN)
+    engines = [("vllm", RAM), ("colibri", RAM)][::order]
+    _ran("colibri", "ram-resident", 50.0, source=None)  # an old line has no source
+    (b, _, est), _ = _pick(t, *engines)
+    assert b.name == "colibri" and est.low_confidence  # better than no figure
+    _ran("vllm", "ram-resident", 4.0)
+    (b, _, est), _ = _pick(t, *engines)
+    assert b.name == "vllm" and not est.low_confidence
+
+
+# FS-005.6.34
+@pytest.mark.parametrize("source", ["usage", "stream_events", "no run"])
+def test_equal_speed_and_confidence_keep_the_engine_order(log, source):
+    names = ("vllm", "llamacpp", "colibri")
+    for name in names if source != "no run" else ():
+        _ran(name, "ram-resident", 5.0, source=source)
+    for order in (names, names[::-1]):
+        for _ in range(3):
+            (b, _, _), _ = _pick(topo(vram=0), *((n, RAM) for n in order))
+            assert b.name == order[0]
