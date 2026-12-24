@@ -6,17 +6,12 @@ from pathlib import Path
 from relaylm.ami import estimator, planner
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import InferenceBackend
-from relaylm.ami.backends.cloud import CloudBackend
 from relaylm.ami.backends.colibri import ColibriBackend
 from relaylm.ami.backends.vllm import ContainerBackend
 from relaylm.ami.profiler import MemoryTopology
 
 # The order breaks ties between equally fast backends.
-_NAMES = ("vllm", "llamacpp", "colibri", "cloud")
-
-
-def list_backends() -> list[str]:
-    return list(_NAMES)
+_NAMES = ("vllm", "llamacpp", "colibri")
 
 
 def get_backend(name: str, model_dir: Path | None = None) -> InferenceBackend:
@@ -25,8 +20,6 @@ def get_backend(name: str, model_dir: Path | None = None) -> InferenceBackend:
         return ContainerBackend(name)
     if name == "colibri":
         return ColibriBackend(model_dir=model_dir)
-    if name == "cloud":
-        return CloudBackend()
     raise ValueError(f"Unknown backend {name!r}; known: {', '.join(_NAMES)}")
 
 

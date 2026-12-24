@@ -419,9 +419,9 @@ def test_start_refuses_a_port_held_by_another_server(monkeypatch, tmp_path):
 
 
 def test_stop_ends_our_own_server_without_proc(fake, tmp_path, monkeypatch):
-    """macOS has no /proc to identify the process: our own child is still ours."""
+    """An ended child has no command line in /proc: it is still ours to reap."""
     fake.start(fake.configure(arch(str(_model_dir(tmp_path))), STREAM), poll=0.2)
-    monkeypatch.setattr(colibri, "_is_coli_serve", lambda pid: False)
+    monkeypatch.setattr(colibri, "is_ours", lambda pid: False)
     fake.stop()
     assert not fake.health()
     assert not (tmp_path / "config" / "colibri.pid").exists()

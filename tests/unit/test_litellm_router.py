@@ -400,6 +400,13 @@ class TestLengthRouting:
         assert litellm.local_input_limit(16384) == int((16384 - 4096) * 0.9)
         assert litellm.local_input_limit(32768) > litellm.local_input_limit(16384)
 
+    @pytest.mark.parametrize("context", [512, 2048, 4077, 4096, 6000])
+    def test_a_small_context_still_leaves_room_for_a_prompt(self, context: int) -> None:
+        # LiteLLM refuses every prompt over the limit: at 0 that is all of them.
+        limit = litellm.local_input_limit(context)
+        assert limit > context * 0.4
+        assert limit + litellm.output_reserve(context) <= context
+
     def test_auto_overflows_to_clouds_in_order(self) -> None:
         cfg = litellm.build_litellm_config(
             "m", self.CLOUDS, ["openai", "anthropic"], context_tokens=16384

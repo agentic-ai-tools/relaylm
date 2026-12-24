@@ -393,10 +393,11 @@ def _refresh_router(
     config["router"].update(windows)
     save_config(config)
     typer.echo(f"Router updated at {url}")
-    from relaylm.agents.detector import run_autoconfig
+    if config.get("agents"):  # `cloud setup` and team servers set up none
+        from relaylm.agents.detector import run_autoconfig
 
-    # relaylm-auto's window just changed; agents need the new limit.
-    typer.echo(run_autoconfig().summary)
+        # relaylm-auto's window just changed; agents need the new limit.
+        typer.echo(run_autoconfig().summary)
     return True
 
 
@@ -514,15 +515,25 @@ def setup(
         help="Auto-accept all prompts (non-interactive mode)",
     ),
     runtime: str | None = typer.Option(
-        None, "--runtime", help="Force container runtime: podman or docker"
+        None,
+        "--runtime",
+        help="Force container runtime: podman or docker (default: the last setup's)",
     ),
-    port: int = typer.Option(8000, "--port", help="Local model server port"),
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        help="Local model server port (default: the last setup's, else 8000)",
+    ),
     router: str = typer.Option(
         "litellm",
         "--router",
         help="Prompt router: litellm (default) or none (agents use the model server).",
     ),
-    router_port: int = typer.Option(4000, "--router-port", help="Prompt router port"),
+    router_port: int | None = typer.Option(
+        None,
+        "--router-port",
+        help="Prompt router port (default: the last setup's, else 4000)",
+    ),
     max_model_len: int | None = typer.Option(
         None,
         "--max-model-len",
@@ -550,15 +561,48 @@ def setup(
         help="With --team on Linux: install as systemd services instead of "
         "containers (run with sudo).",
     ),
-    bind: str = typer.Option(
-        "0.0.0.0",
+    bind: str | None = typer.Option(
+        None,
         "--bind",
-        help="With --team: address LiteLLM listens on. vLLM stays on localhost.",
+        help="With --team: address LiteLLM listens on (default: the last team "
+        "setup's, else 0.0.0.0). vLLM stays on localhost.",
     ),
-    # `relaylm cloud setup` turns this off: it must not touch agent setup (FR-001).
-    agents: bool = typer.Option(True, hidden=True),
 ) -> None:
     """Bootstrap the local AI routing environment."""
+    _run_setup(
+        models=models,
+        yes=yes,
+        runtime=runtime,
+        port=port,
+        router=router,
+        router_port=router_port,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+        gpu_memory_util=gpu_memory_util,
+        team=team,
+        native=native,
+        bind=bind,
+    )
+
+
+def _run_setup(
+    *,
+    models: str | None = None,
+    yes: bool = False,
+    runtime: str | None = None,
+    port: int | None = None,
+    router: str = "litellm",
+    router_port: int | None = None,
+    max_model_len: int | None = None,
+    max_num_seqs: int | None = None,
+    gpu_memory_util: float | None = None,
+    team: bool = False,
+    native: bool = False,
+    bind: str | None = None,
+    agents: bool = True,
+) -> None:
+    """`relaylm setup`. Ports, runtime and bind address not given are the last
+    setup's. `agents=False`: leave the coding agents' config alone (FR-001)."""
     from relaylm.config.backup import create_backup
     from relaylm.config.loader import load_config, save_config
     from relaylm.container.runtime import detect_runtime, image_id
@@ -602,8 +646,27 @@ def setup(
             err=True,
         )
         raise typer.Exit(code=2)
+    last = load_config()
+    last_router = last.get("router") or {}
+    if port is None:
+        port = last_router.get("vllm_port", 8000)
+    if router_port is None:
+        # With --router none, `port` is where agents reach the model server.
+        routed = last_router.get("type") == "litellm"
+        router_port = last_router.get("port", 4000) if routed else 4000
+    if bind is None:
+        # Outside team mode the saved host is this machine only.
+        bind = last_router.get("host") if last.get("mode") == "team" else None
+        bind = bind or "0.0.0.0"
     if router != "none":
-        _check_routing(load_config())
+        if port == router_port:
+            typer.echo(
+                f"Error: the model server and the router cannot both use port {port}: "
+                "pass another --port or --router-port.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        _check_routing(last)
     if native:
         from relaylm import native as native_mod
 
@@ -634,7 +697,9 @@ def setup(
     tp = tensor_parallel_size(hardware) if team else 1
     workers = num_workers(hardware.cpu_cores) if team else None
 
-    rt = None if native else runtime or detect_runtime()
+    rt = None
+    if not native:
+        rt = runtime or detect_runtime(prefer=last.get("container_runtime"))
     if rt is None and not native:
         wsl_hint = (
             " On WSL2: enable Docker Desktop's WSL integration for this distro, "
@@ -1093,17 +1158,20 @@ def setup(
 
     from relaylm.agents.detector import run_autoconfig
 
-    if router == "none":
-        from relaylm.agents import claude_code, jsonfile
+    if router == "none" and (entries := config.pop("agents", None)):
+        from relaylm.agents.detector import revert_agent_files
+        from relaylm.agents.jsonfile import BY_HAND
 
-        cc = config.get("agents", {}).get("claude-code", {})
-        cc_file, saved = cc.get("config_file"), cc.get("backup_file")
-        if cc_file and jsonfile.blocked(Path(cc_file)):
-            typer.echo(f"Could not edit {cc_file}: {jsonfile.BY_HAND}.", err=True)
-        elif cc_file and claude_code.remove(
-            Path(cc_file), Path(saved) if saved else None
-        ):
-            typer.echo(f"Claude Code: removed the RelayLM router from {cc_file}")
+        skipped_files = revert_agent_files(entries)
+        for name, entry in entries.items():
+            file = entry.get("config_file") if isinstance(entry, dict) else None
+            if name in skipped_files:
+                typer.echo(f"Could not edit {file}: {BY_HAND}.", err=True)
+            elif file:
+                typer.echo(f"Removed the RelayLM router from {file}")
+        if skipped_files:
+            config["agents"] = skipped_files  # tried again next time
+        save_config(config)
     if agents and not team:
         # After the router config is saved, so agent files get the new port.
         # A team server isn't where the coding agents run.
@@ -1882,6 +1950,11 @@ def _start_on_best_backend(
             subprocess.SubprocessError,
         ) as exc:
             typer.echo(f"{backend.name} did not start: {exc}", err=True)
+        except KeyboardInterrupt:
+            # Not registered yet, so `relaylm stop` could never find it.
+            typer.echo(f"\nStopping {backend.name}...", err=True)
+            backend.stop()
+            raise
         telemetry.record(
             {
                 "hardware": topo.key,
@@ -2131,21 +2204,7 @@ def cloud_setup(
             err=True,
         )
         raise typer.Exit(code=1)
-    setup(
-        models=None,
-        yes=yes,
-        runtime=None,
-        port=router.get("vllm_port", 8000),
-        router="litellm",
-        router_port=router.get("port", 4000),
-        max_model_len=None,
-        max_num_seqs=None,
-        gpu_memory_util=None,
-        team=False,
-        native=False,
-        bind="0.0.0.0",
-        agents=False,
-    )
+    _run_setup(yes=yes, agents=False)
     typer.echo(_NEXT)
 
 

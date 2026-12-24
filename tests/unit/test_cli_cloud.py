@@ -200,7 +200,7 @@ def _cloud_setup(
     with (
         patch("relaylm.cloud.run.router_ready", return_value=ready),
         patch("relaylm.cloud.run.server_accepts", return_value=accepts),
-        patch("relaylm.cli.app.setup", setup),
+        patch("relaylm.cli.app._run_setup", setup),
     ):
         result = runner.invoke(app, ["cloud", "setup", *args], input=f"{key}\n")
     return result, setup
@@ -224,16 +224,12 @@ def test_cloud_setup_never_reconfigures_a_stopped_team_server() -> None:
     assert "relaylm setup --team" in result.output
 
 
-def test_cloud_setup_keeps_the_configured_ports() -> None:
+def test_cloud_setup_leaves_agents_alone() -> None:
     save_config({"router": {"type": "litellm", "port": 4100, "vllm_port": 8100}})
     result, setup = _cloud_setup(["--yes"], ready=False)
     assert result.exit_code == 0, result.output
-    kwargs = setup.call_args.kwargs
-    assert (kwargs["port"], kwargs["router_port"], kwargs["agents"]) == (
-        8100,
-        4100,
-        False,
-    )
+    # No ports: setup reuses the saved ones by itself.
+    setup.assert_called_once_with(yes=True, agents=False)
 
 
 def test_cloud_setup_server_uses_a_shared_team_server() -> None:

@@ -204,20 +204,7 @@ def bind_host(config: Mapping[str, Any]) -> tuple[str, str | None]:
 
 
 def is_ours(pid: int) -> bool:
-    """Whether `pid` is still a `coli serve`; without /proc (macOS), whether it runs.
-    shortcut: macOS cannot tell a recycled pid; the model id check still runs."""
-    if Path("/proc").is_dir():
-        return _is_coli_serve(pid)
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
-
-
-def _is_coli_serve(pid: int) -> bool:
+    """Whether `pid` is still a `coli serve`, and not a recycled pid."""
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -267,8 +254,8 @@ class ColibriBackend:
         return Capabilities(POLICIES, True, self._tool_calls, 0)
 
     def can_run(self, arch: ModelArchitecture, plan: Plan) -> str | None:
-        if sys.platform == "win32":
-            return "Colibrì runs on Linux and WSL2, not native Windows"
+        if sys.platform != "linux":  # `stop` finds the server through /proc
+            return "Colibrì runs on Linux and WSL2 only"
         if self.coli is None:
             return "coli was not found (set ami.colibri.path or install Colibrì)"
         if plan.policy not in POLICIES:
@@ -559,8 +546,8 @@ class ColibriBackend:
 
     def _alive(self, pid: int) -> bool:
         if self._proc is not None and self._proc.pid == pid:
-            return self._proc.poll() is None  # our child: no /proc needed (macOS)
-        return _is_coli_serve(pid)
+            return self._proc.poll() is None  # our child: this also reaps it
+        return is_ours(pid)
 
     def _wait_gone(self, pid: int) -> bool:
         deadline = time.monotonic() + _STOP_WAIT_S

@@ -32,9 +32,12 @@ ConfirmFn = Callable[[str], bool]
 _EXITED_STATUSES = {"exited", "dead"}
 _STATUS_CHECK_EVERY = 3  # ticks
 
-VLLM_IMAGE = "vllm/vllm-openai:latest"
-LLAMACPP_IMAGE = "ghcr.io/ggml-org/llama.cpp:server"
-LLAMACPP_CUDA_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+# Pinned: a new engine release must not change a setup. Raise them after a test.
+VLLM_VERSION = "0.34.0"
+VLLM_IMAGE = f"vllm/vllm-openai:v{VLLM_VERSION}"
+_LLAMACPP_BUILD = "b13043"
+LLAMACPP_IMAGE = f"ghcr.io/ggml-org/llama.cpp:server-{_LLAMACPP_BUILD}"
+LLAMACPP_CUDA_IMAGE = f"ghcr.io/ggml-org/llama.cpp:server-cuda-{_LLAMACPP_BUILD}"
 # Newer llama.cpp builds ignore --reasoning-budget 0 for Qwen3 (it reasons in
 # plain text instead); this turns thinking off in the chat template. An env
 # var, not --reasoning off, because older cached images reject that flag.
@@ -314,11 +317,10 @@ class VLLMManager:
         # Built from inputs only, never from flags derived from free VRAM:
         # free VRAM drops while our own container runs, which would make a
         # healthy container look stale on every re-run.
-        user_args = [
-            f"{k}={v}"
-            for k, v in asdict(overrides or VLLMOverrides()).items()
-            if v is not None
-        ]
+        user = asdict(overrides or VLLMOverrides())
+        if self.backend == "llamacpp" and user["max_model_len"] == MIN_CONTEXT_TOKENS:
+            user["max_model_len"] = None  # what llama.cpp gets anyway
+        user_args = [f"{k}={v}" for k, v in user.items() if v is not None]
         return compute_config_signature(
             model_names=[s.name for s in specs],
             gpu=gpu,

@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from relaylm import netproxy
+from relaylm.container.vllm import VLLM_VERSION
 from relaylm.netproxy import proxy_env
 from relaylm.router.litellm import LOOPBACK, ROUTER_IMAGE, local_host
 
@@ -161,12 +162,9 @@ def _installed(venv: Path, package: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _ensure_venv(
-    venv: Path, package: str, requirement: str, version: str | None
-) -> bool:
-    """Install `requirement` into `venv` unless present (at `version`)."""
-    have = _installed(venv, package)
-    if have is not None and (version is None or have == version):
+def _ensure_venv(venv: Path, package: str, requirement: str, version: str) -> bool:
+    """Install `requirement` into `venv` unless present at `version`."""
+    if _installed(venv, package) == version:
         return False
     uv = shutil.which("uv")
     if uv:
@@ -249,7 +247,9 @@ def install(
     """
     try:
         _ensure_user()
-        new_vllm = _ensure_venv(OPT / "vllm", "vllm", "vllm", None)
+        new_vllm = _ensure_venv(
+            OPT / "vllm", "vllm", f"vllm=={VLLM_VERSION}", VLLM_VERSION
+        )
         new_litellm = _ensure_venv(
             OPT / "litellm",
             "litellm",

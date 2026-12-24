@@ -28,10 +28,9 @@ CTX = 16384
 
 
 # FS-006.6.1
-def test_registry_lists_four_backends_with_full_interface():
-    assert backends.list_backends() == ["vllm", "llamacpp", "colibri", "cloud"]
+def test_registry_has_three_backends_with_full_interface():
     members = ["capabilities", "can_run", "configure", "start", "health", "stop"]
-    for name in backends.list_backends():
+    for name in ("vllm", "llamacpp", "colibri"):
         b = backends.get_backend(name)
         assert b.name == name
         for member in [*members, "endpoint"]:
@@ -40,22 +39,16 @@ def test_registry_lists_four_backends_with_full_interface():
 
 
 # FS-006.6.1
-def test_unknown_backend_names_the_known_ones():
+@pytest.mark.parametrize("unknown", ["nope", "cloud"])
+def test_unknown_backend_names_the_known_ones(unknown):
     with pytest.raises(ValueError) as err:
-        backends.get_backend("nope")
-    for name in ("vllm", "llamacpp", "colibri", "cloud"):
-        assert name in str(err.value)
-
-
-# FS-006.6.1
-def test_cloud_runs_no_local_plan():
-    plan = Plan("all-gpu", CTX, (("resident", "gpu", 4.0),))
-    assert "cloud" in backends.get_backend("cloud").can_run(arch(), plan)
+        backends.get_backend(unknown)
+    assert "known: vllm, llamacpp, colibri" in str(err.value)
 
 
 @pytest.fixture
 def podman(monkeypatch):
-    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: "podman")
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda prefer=None: "podman")
 
 
 # FS-006.6.2
@@ -84,6 +77,39 @@ def test_llamacpp_adapter_matches_setup(podman, policy, gpu):
     assert launch.args == build_llamacpp_args([spec], gpu=gpu, overrides=overrides).args
     manager = VLLMManager(runtime="podman", backend="llamacpp", gpu=gpu)
     assert launch.signature == manager._signature([spec], gpu, overrides)
+
+
+# FS-006.6.2
+def test_llamacpp_adapter_matches_setup_with_a_cloud_provider(podman):
+    # Setup then names no context and llama.cpp gets 16k: the same server.
+    spec = find("Qwen/Qwen3-8B")
+    plan = Plan("all-gpu", CTX, (("resident", "gpu", 4.7),))
+    launch = backends.get_backend("llamacpp").configure(
+        arch(f"{spec.name} {spec.gguf_quant}", total=spec.params_b), plan
+    )
+    manager = VLLMManager(runtime="podman", backend="llamacpp", gpu=True)
+    assert launch.signature == manager._signature([spec], True, VLLMOverrides())
+    longer = VLLMOverrides(max_model_len=2 * CTX)
+    assert launch.signature != manager._signature([spec], True, longer)
+    # vLLM without a context sizes it from free VRAM: never the same server.
+    vllm = VLLMManager(runtime="podman", backend="vllm", gpu=True)
+    fixed = VLLMOverrides(max_model_len=CTX)
+    assert vllm._signature([spec], True, fixed) != vllm._signature(
+        [spec], True, VLLMOverrides()
+    )
+
+
+# FS-006.6.60
+def test_backends_use_the_runtime_setup_saved(monkeypatch):
+    monkeypatch.setattr(
+        "relaylm.config.loader.load_config", lambda: {"container_runtime": "docker"}
+    )
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda prefer=None: prefer)
+    vllm_backend._runtime.cache_clear()
+    try:
+        assert backends.get_backend("vllm").runtime == "docker"
+    finally:
+        vllm_backend._runtime.cache_clear()
 
 
 # FS-006.6.2
@@ -128,7 +154,7 @@ def test_container_adapters_refuse_what_setup_cannot_run(podman, monkeypatch):
     assert "gpu-layers" in llama.can_run(arch("Qwen/Qwen3-8B Q4_K_M"), plan)
     ok = Plan("all-gpu", CTX, (("resident", "gpu", 6.1),))
     assert "registry" in llama.can_run(arch("org/Unknown"), ok)
-    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: None)
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda prefer=None: None)
     monkeypatch.setattr(vllm_backend.shutil, "which", lambda n: None)
     vllm = backends.get_backend("vllm")
     assert "Podman or Docker" in vllm.can_run(arch("Qwen/Qwen3-8B-AWQ"), ok)
@@ -252,7 +278,7 @@ def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
     monkeypatch.setattr("relaylm.config.loader.load_config", lambda: slow_ok)
     monkeypatch.setattr(colibri, "find_coli", lambda config: None)
     monkeypatch.setattr(colibri.sys, "platform", "linux")
-    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: "podman")
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda prefer=None: "podman")
     touched = []
     for fn in ("run_container", "remove_container"):
         monkeypatch.setattr(
@@ -272,7 +298,7 @@ def test_fit_start_without_coli(machine, monkeypatch, tmp_path):
 
 # FS-006.6.18
 def test_installed_but_unavailable(monkeypatch):
-    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda: None)
+    monkeypatch.setattr(vllm_backend, "detect_runtime", lambda prefer=None: None)
     monkeypatch.setattr(vllm_backend.shutil, "which", lambda n: f"/usr/bin/{n}")
     small = arch("Qwen/Qwen3-8B-AWQ", total=8.0)
     plan = Plan("all-gpu", CTX, (("resident", "gpu", 5.0),))
@@ -308,7 +334,7 @@ def test_pick_refuses_a_context_over_the_backend_limit():
 def test_container_runtime_is_probed_once(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        vllm_backend, "detect_runtime", lambda: calls.append(1) or "podman"
+        vllm_backend, "detect_runtime", lambda prefer=None: calls.append(1) or "podman"
     )
     assert [backends.get_backend(n).runtime for n in ("vllm", "llamacpp")] == [
         "podman",

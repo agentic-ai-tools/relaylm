@@ -38,7 +38,10 @@ _READY_TIMEOUT_S = 900.0
 @functools.cache
 def _runtime() -> str | None:
     # `podman info` can take its 10 s timeout: once per process, for both backends.
-    return detect_runtime()
+    # The one setup saved: the router can only reach containers of its own runtime.
+    from relaylm.config.loader import load_config
+
+    return detect_runtime(prefer=load_config().get("container_runtime"))
 
 
 class ContainerBackend:

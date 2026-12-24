@@ -576,7 +576,7 @@ def test_a_full_disks_speed_is_read_from_a_model_on_it(machine, monkeypatch, spe
             return profiler.NO_SPEEDS  # no file that can tell
         if want is None:
             return profiler.TOO_SLOW
-        return want.seq_read_gbs, want.rand_read_iops, want.block_read_gbs
+        return want.seq_read_gbs, want.block_read_gbs
 
     monkeypatch.setattr(profiler, "storage_read_in_place", in_place)
     moe = _json(machine)[1]["moe-700b"]

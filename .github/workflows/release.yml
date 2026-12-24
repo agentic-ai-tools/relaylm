@@ -39,101 +39,16 @@ jobs:
           echo "::error::Version check failed: STATUS=${{ steps.check.outputs.STATUS }}, VERSION=${{ steps.check.outputs.VERSION }}"
           exit 1
 
-  lint:
-    name: "Gate: Lint"
+  gates:
+    name: Gates
     needs: [version-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Create virtual environment
-        run: uv venv --python ${{ env.PYTHON_VERSION }}
-      - name: Install dependencies
-        run: uv pip install ".[dev]"
-      - name: Run ruff linting
-        run: uv run ruff check src/ tests/
-
-  security:
-    name: "Gate: Security"
-    needs: [version-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      # uvx runs semgrep in its own isolated env. `uv run` would first sync
-      # the project venv to uv.lock and downgrade semgrep's dependencies.
-      - name: Run semgrep scan
-        run: uvx --python ${{ env.PYTHON_VERSION }} semgrep --error --config=.semgrep/semgrep.yml src/
-
-  deps:
-    name: "Gate: Dependencies"
-    needs: [version-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Create virtual environment
-        run: uv venv --python ${{ env.PYTHON_VERSION }}
-      - name: Install project
-        run: uv pip install ".[dev]"
-      - name: Audit dependencies
-        run: |
-          uv pip install pip-audit
-          uv run pip-audit
-
-  tests:
-    name: "Gate: Tests"
-    needs: [version-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Create virtual environment
-        run: uv venv --python ${{ env.PYTHON_VERSION }}
-      - name: Install dependencies
-        run: uv pip install ".[dev]"
-      - name: Run pytest
-        run: uv run pytest --cov=src/ --cov-report=term-missing
-
-  docs:
-    name: "Gate: Docs"
-    needs: [version-check]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: true
-      - name: Create virtual environment
-        run: uv venv --python ${{ env.PYTHON_VERSION }}
-      - name: Install dependencies
-        run: uv pip install ".[dev]"
-      - name: Install docs tools
-        run: |
-          uv pip install pymarkdownlnt codespell
-      - name: Run markdownlint
-        run: uv run pymarkdownlnt --config .pymarkdownlnt.yml scan README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
-      - name: Run spell check
-        run: uv run codespell --skip=".git,.venv,specs,__pycache__,docs/features/prompts" README.md docs/ CONTRIBUTING.md CODE_OF_CONDUCT.md
-      - name: Run docs sync check
-        run: uv run python scripts/check_docs_sync.py README.md docs/guide.md docs/config.md
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
 
   publish:
     name: Publish to PyPI
-    needs: [lint, security, deps, tests, docs]
+    needs: [gates]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: prod

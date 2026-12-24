@@ -81,6 +81,7 @@ The estimator (FS-005) models speed from bandwidths and cannot know a machine's 
 - **FS-007.3.35** A low-confidence speed never stops a start, neither as `too_slow` nor as under `ami.min_tokens_per_s`. The run is logged `ok`, and the output says the speed is estimated and below what was expected. It replaces the use of `stream_events` speeds in FS-007.3.13's `too_slow` check.
 - **FS-007.3.36** Existing records: the schema version stays 1 and old lines are read as they are; readers that do not know the outcome `unmeasured` skip it. An old `usage` line cannot be checked for a window under 0.1 s; it stops counting after 90 days or with `relaylm telemetry clear`.
 - **FS-007.3.37** A low-confidence speed in the log sets no bar for a later run: the `too_slow` check (FS-007.3.22) compares with `trusted_tps` (FS-005.3.34), and with nothing when that is unknown: the run is then judged by `ami.min_tokens_per_s`, as in FS-007.3.24. How such a speed ranks plans is FS-005.3.34.
+- **FS-007.3.38** Ctrl-C while `fit --start` starts or measures a server stops that server before the command ends. It is not registered yet (FS-010.3.5), so `relaylm stop` could not find it.
 
 ## 4. Design
 
@@ -134,6 +135,7 @@ The log holds hardware identifiers (CPU and GPU names) and speeds, and never pro
 - **FS-007.6.29** Verifies FS-007.3.34. After `fit --start` on a healthy server that sends its reply in one event without timings, the server keeps running, the outcome logged is `unmeasured` without a speed, and the router is built without one; a server whose reply is an `error` event is `failed_start` and is stopped.
 - **FS-007.6.30** Verifies FS-007.3.35. A `stream_events` speed under half the expected one, or under the minimum for a plan of unknown speed, keeps the server running, is logged `ok`, and the output says the speed is only estimated; the same speeds from `usage` stop it.
 - **FS-007.6.31** Verifies FS-007.3.37. With a logged `stream_events` speed of 100 tok/s for a plan modeled at 40, or not modeled, a start measured at 31 from `usage` keeps running and is logged `ok`; when not modeled, one measured at 0.1 is stopped as under the minimum.
+- **FS-007.6.32** Verifies FS-007.3.38. A `KeyboardInterrupt` raised by the backend's `start`, or by the benchmark, stops the backend, and the command exits non-zero.
 
 ## 7. Decomposition and dependencies
 
@@ -162,3 +164,4 @@ None.
 - 2026-12-22: FS-007.3.27 added: `fit` showed a speed counted from stream events as plain `measured`, though it is less exact than one from counted tokens.
 - 2026-12-22: FS-007.3.28 to FS-007.3.36 added after a review (FS-007.3.11, FS-007.3.12, FS-007.6.8 and FS-007.6.9 replaced): a one-event reply with server timings was refused, llama.cpp's untimed first token was counted, a burst or an uneven stream gave a wrong speed labelled as exact, an error event passed as a complete reply, and a speed counted from events corrected other models. User decisions: a healthy server that cannot be timed keeps running, and a speed counted from events never stops a start.
 - 2026-12-23: FS-007.3.37 added with FS-005.3.34: a speed counted from events could stop a later start that a token count showed to run as modeled.
+- 2026-12-24: FS-007.3.38 added after an audit: Ctrl-C left the model running where `relaylm stop` could not find it.

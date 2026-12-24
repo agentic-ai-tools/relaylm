@@ -486,7 +486,7 @@ def run_autoconfig(
     )
 
 
-def _revert_agent_files(agents: dict[str, Any]) -> dict[str, Any]:
+def revert_agent_files(agents: dict[str, Any]) -> dict[str, Any]:
     """Undo only what RelayLM wrote into each agent file: edits the developer
     made since are kept. Returns the entries whose file cannot be edited."""
     from relaylm.agents import claude_code, jsonfile, opencode
@@ -518,7 +518,7 @@ def revert_autoconfig() -> RevertResult:
             success=False,
             message="No autoconfig backup found. Run `relaylm autoconfig` first.",
         )
-    if skipped := _revert_agent_files(config.get("agents") or {}):
+    if skipped := revert_agent_files(config.get("agents") or {}):
         config["agents"] = skipped  # so the next revert tries these again
         save_config(config)
         files = ", ".join(e["config_file"] for e in skipped.values())

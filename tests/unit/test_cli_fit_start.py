@@ -242,6 +242,26 @@ def test_unwritable_log_still_starts(machine, monkeypatch, capsys):
     assert result.output.count("telemetry not saved") == 1
 
 
+# FS-007.6.32
+@pytest.mark.parametrize("during", ["start", "measuring"])
+def test_ctrl_c_stops_the_server_it_started(machine, monkeypatch, during):
+    # `stop` finds only registered servers, and this one never gets that far.
+    stub = Stub("vllm", ["all-gpu"], "http://a/v1")
+    _use(monkeypatch, stub)
+    monkeypatch.setattr(base, "answers", lambda url: True)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    if during == "start":
+        stub.start = interrupt
+    else:
+        monkeypatch.setattr(bench, "run", interrupt)
+    result = _fit_start(machine)
+    assert result.exit_code != 0
+    assert stub.stopped
+
+
 BIG = "org/Big-700B"
 
 
@@ -553,7 +573,7 @@ def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
         artifacts, "local_artifact", lambda n, roots: files if "AWQ" in n else None
     )
     monkeypatch.setattr(profiler, "device", lambda p: 2 if "other" in str(p) else 1)
-    monkeypatch.setattr(profiler, "_links", lambda: [])
+    monkeypatch.setattr(profiler, "_names", lambda: [])
     telemetry.record(
         {
             "hardware": profiler.hardware_key(files),

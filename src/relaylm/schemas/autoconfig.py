@@ -1,10 +1,10 @@
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
 
-
-class CodingAgent(BaseModel):
+@dataclass
+class CodingAgent:
     name: str
     display_name: str
     detected: bool
@@ -13,31 +13,36 @@ class CodingAgent(BaseModel):
     detected_via: str | None = None
 
 
-class ConfigChange(BaseModel):
+@dataclass
+class ConfigChange:
     path: str
     operation: str
     value: Any
 
 
-class ConfigBackup(BaseModel):
+@dataclass
+class ConfigBackup:
     file_path: Path | None = None
     timestamp: str | None = None
     reason: str = "autoconfig-pre-write"
 
 
-class AutoconfigResult(BaseModel):
+@dataclass
+class AutoconfigResult:
     agents: list[CodingAgent]
-    changes: list[ConfigChange] = []
+    changes: list[ConfigChange] = field(default_factory=list)
     backup: ConfigBackup | None = None
     summary: str = ""
 
 
-class RevertResult(BaseModel):
+@dataclass
+class RevertResult:
     success: bool
     message: str = ""
 
 
-class AgentConfigResult(BaseModel):
+@dataclass
+class AgentConfigResult:
     agent: str
     status: str  # "written", "unchanged" or "manual" (file has comments)
     path: Path

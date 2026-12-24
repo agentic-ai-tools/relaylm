@@ -62,6 +62,7 @@ def _run(
     cloud: bool = False,
     cmd: tuple[str, ...] = ("setup", "--yes"),
     limits: tuple[float | None, int | None] = (None, None),
+    detect_runtime: Callable[..., str | None] = lambda prefer=None: "docker",
 ) -> tuple[Result, MagicMock]:
     check = access if callable(access) else (lambda *_: access)
     router = router or _router()
@@ -70,7 +71,7 @@ def _run(
         patch("relaylm.container.runtime.ensure_network"),
         patch("relaylm.models.access.check_access", side_effect=check),
         patch("relaylm.hardware.detector.detect", return_value=hw),
-        patch("relaylm.container.runtime.detect_runtime", return_value="docker"),
+        patch("relaylm.container.runtime.detect_runtime", detect_runtime),
         patch("relaylm.container.runtime.runtime_limits", return_value=limits),
         patch("relaylm.container.vllm.VLLMManager", return_value=manager) as cls,
         patch("relaylm.container.vllm.running_context", return_value=16384),
@@ -886,3 +887,136 @@ def test_setup_rejects_bad_complex_keywords_before_containers(
     assert result.exit_code != 0
     assert "routing.complex_keywords" in result.output
     manager.reconcile.assert_not_called()
+
+
+@pytest.fixture
+def fresh_config() -> Iterator[None]:
+    """Shared temp home: start empty and leave nothing behind."""
+    before = load_config()
+    save_config({})
+    yield
+    save_config(before)
+
+
+def _setup_with_runtimes(
+    args: list[str], working: tuple[str, ...]
+) -> tuple[Result, MagicMock]:
+    """`_run`, but detecting the runtime for real among the `working` ones."""
+    from relaylm.container import runtime
+
+    with patch.object(runtime, "_works", lambda name: name in working):
+        return _run(args, _manager(), detect_runtime=runtime.detect_runtime)
+
+
+def test_rerun_keeps_the_saved_ports_and_runtime(fresh_config: None) -> None:
+    first = ["--port", "9000", "--router-port", "4100", "--runtime", "docker"]
+    _run(first, _manager())
+    result, ctor = _setup_with_runtimes([], ("podman", "docker"))
+    assert result.exit_code == 0, result.output
+    assert ctor.call_args.kwargs["port"] == 9000
+    assert ctor.call_args.kwargs["runtime"] == "docker"
+    saved = load_config()
+    assert (saved["router"]["vllm_port"], saved["router"]["port"]) == (9000, 4100)
+    assert saved["container_runtime"] == "docker"
+    # An option given now still wins.
+    result, ctor = _setup_with_runtimes(["--port", "9100"], ("podman", "docker"))
+    assert ctor.call_args.kwargs["port"] == 9100
+
+
+def test_rerun_falls_back_when_the_saved_runtime_is_gone(fresh_config: None) -> None:
+    _run(["--runtime", "docker"], _manager())
+    result, ctor = _setup_with_runtimes([], ("podman",))
+    assert result.exit_code == 0, result.output
+    assert ctor.call_args.kwargs["runtime"] == "podman"
+
+
+def test_team_rerun_keeps_the_saved_bind_address(fresh_config: None) -> None:
+    _run(["--team", "--bind", "10.0.0.5"], _manager(), hw=TEAM_HW)
+    result, _ = _run(["--team"], _manager(), hw=TEAM_HW)
+    assert result.exit_code == 0, result.output
+    assert load_config()["router"]["host"] == "10.0.0.5"
+
+
+def test_a_single_user_address_is_no_team_bind_address(fresh_config: None) -> None:
+    _run([], _manager())
+    result, _ = _run(["--team"], _manager(), hw=TEAM_HW)
+    assert result.exit_code == 0, result.output
+    assert load_config()["router"]["host"] == "0.0.0.0"
+
+
+@pytest.mark.parametrize("cmd", [("setup", "--yes"), ("cloud", "setup", "--yes")])
+def test_the_router_gets_its_own_port_after_router_none(
+    fresh_config: None, cmd: tuple[str, ...]
+) -> None:
+    _run(["--router", "none"], _manager())
+    assert load_config()["router"]["port"] == 8000  # where agents connect
+    result, _ = _run([], _manager(), cmd=cmd)
+    assert result.exit_code == 0, result.output
+    router = load_config()["router"]
+    assert (router["vllm_port"], router["port"]) == (8000, 4000)
+
+
+def test_setup_refuses_one_port_for_two_servers(fresh_config: None) -> None:
+    manager = _manager()
+    result, _ = _run(["--port", "4000"], manager)
+    assert result.exit_code == 2
+    assert "--router-port" in result.output
+    manager.reconcile.assert_not_called()
+
+
+def test_router_none_undoes_opencode_too(fresh_config: None, tmp_path: Path) -> None:
+    import json
+
+    from relaylm.agents import opencode
+
+    path = tmp_path / "opencode.json"
+    path.write_text('{"theme": "dark"}')
+    with patch.object(opencode, "config_path", return_value=path):
+        opencode.apply("http://127.0.0.1:4000/v1", "sk-x")
+    assert "relaylm" in path.read_text()
+    save_config(
+        {
+            "agents": {"opencode": {"config_file": str(path)}},
+            "router": {"type": "litellm", "port": 4000},
+        }
+    )
+    result, _ = _run(["--router", "none"], _manager())
+    assert result.exit_code == 0, result.output
+    left = json.loads(path.read_text())
+    assert left["theme"] == "dark"
+    assert "model" not in left and "relaylm" not in path.read_text()
+    assert "agents" not in load_config()
+
+
+def test_router_none_names_an_agent_file_it_cannot_edit(
+    fresh_config: None, tmp_path: Path
+) -> None:
+    path = tmp_path / "opencode.jsonc"
+    path.write_text('{\n  // mine\n  "model": "relaylm/local"\n}')
+    entry = {"config_file": str(path)}
+    save_config({"agents": {"opencode": entry}})
+    result, _ = _run(["--router", "none"], _manager())
+    assert result.exit_code == 0, result.output
+    assert str(path) in result.stderr.replace("\n", "")
+    assert load_config()["agents"]["opencode"] == entry  # tried again next time
+
+
+@pytest.mark.parametrize("agents", [{}, {"opencode": {"detected": True}}])
+def test_a_router_rebuild_touches_only_agents_set_up_before(
+    fresh_config: None, agents: dict[str, Any]
+) -> None:
+    # FS-010.6.11, FR-001: `cloud setup` must leave agent config alone, and so must the
+    # rebuilds that `providers add`, `stop` and `fit --start` do later.
+    from relaylm.cli import app as cli
+
+    config = {"router": {"type": "litellm", "port": 4000}, "agents": agents}
+    save_config(config)
+    autoconfig = MagicMock(return_value=MagicMock(summary="agents"))
+    with (
+        patch("relaylm.router.litellm.LiteLLMManager", return_value=_router()),
+        patch("relaylm.hardware.detector.detect", return_value=HW),
+        patch.object(cli, "_start_router", return_value=("http://x/v1", {})),
+        patch("relaylm.agents.detector.run_autoconfig", autoconfig),
+    ):
+        assert cli._refresh_router(config, None)
+    assert autoconfig.called == bool(agents)
