@@ -5,18 +5,7 @@ import pytest
 from relaylm.agents import detector
 from relaylm.agents.detector import _detect_opencode, _opencode_config_candidates
 
-
-@pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.delenv("APPDATA", raising=False)
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.setattr(detector.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(detector.shutil, "which", lambda _: None)
-    monkeypatch.setattr(detector, "is_wsl2", lambda: False)
-    monkeypatch.setattr(detector, "_executable_version", lambda _: None)
-    monkeypatch.setattr(detector, "_windows_native_version", lambda _: None)
+pytestmark = pytest.mark.usefixtures("isolated_home")
 
 
 def _names(base: Path) -> list[Path]:

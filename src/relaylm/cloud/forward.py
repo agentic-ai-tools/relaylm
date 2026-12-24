@@ -8,13 +8,13 @@ sent them. A failure is never answered by the local model (FR-009a).
 """
 
 import http.client
-import json
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
 from relaylm.cloud.env import PLACEHOLDER
+from relaylm.cloud.errors import BedrockError
 
 # Re-created on the way out: signing, length and host belong to the new request.
 _DROP = {"authorization", "x-api-key", "host", "content-length", "connection"}
@@ -142,5 +142,5 @@ class Forwarder:
 
 
 def _error(status: int, code: str, message: str) -> tuple[int, bytes, dict[str, str]]:
-    headers = {"Content-Type": "application/json", "x-amzn-ErrorType": code}
-    return status, json.dumps({"message": message}).encode(), headers
+    err = BedrockError(status, code, message)
+    return status, err.body(), err.headers()

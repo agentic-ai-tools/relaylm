@@ -10,6 +10,7 @@ from typing import Any
 
 from relaylm.config import backup
 from relaylm.config.loader import load_config
+from relaylm.schemas.autoconfig import AgentConfigResult
 
 
 def has_comments(text: str) -> bool:
@@ -82,6 +83,16 @@ def write(path: Path, data: dict[str, Any], name: str) -> Path | None:
     return saved
 
 
+def update(
+    path: Path, old: dict[str, Any], new: dict[str, Any], name: str
+) -> AgentConfigResult:
+    """Write ``new`` unless the file, holding ``old``, already says so."""
+    if new == old:
+        return AgentConfigResult(agent=name, status="unchanged", path=path)
+    saved = write(path, new, name)
+    return AgentConfigResult(agent=name, status="written", path=path, backup=saved)
+
+
 def _prune(name: str) -> None:
     """Keep the newest backups of ``name``, and the one revert restores from."""
     entry = (load_config().get("agents") or {}).get(name)
@@ -95,7 +106,8 @@ def _prune(name: str) -> None:
 def wsl_windows_home(bin_name: str, config_dir: str) -> Path | None:
     """Under WSL2, the Windows home when only the Windows install of
     ``bin_name`` is present; else None. ``config_dir`` is relative to home."""
-    from relaylm.agents.detector import _wsl2_windows_home  # detector imports us
+    # detector imports us
+    from relaylm.agents.detector import _wsl2_windows_home, npm_shims
 
     found = shutil.which(bin_name)
     if (Path.home() / config_dir).exists() or (found and not found.startswith("/mnt/")):
@@ -103,11 +115,9 @@ def wsl_windows_home(bin_name: str, config_dir: str) -> Path | None:
     win_home = _wsl2_windows_home()
     if win_home is None:
         return None
-    npm = win_home / "AppData" / "Roaming" / "npm"
     windows_install = (
         found
         or (win_home / config_dir).exists()
-        or (npm / f"{bin_name}.cmd").exists()
-        or (npm / bin_name).exists()
+        or any(shim.exists() for shim in npm_shims(win_home, bin_name))
     )
     return win_home if windows_install else None

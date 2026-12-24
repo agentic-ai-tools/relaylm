@@ -52,24 +52,24 @@ class TestConstructor:
 class TestEnsureImage:
     def test_skips_pull_when_image_cached(self, manager: vllm.VLLMManager) -> None:
         with (
-            patch.object(vllm, "image_exists", return_value=True),
-            patch.object(vllm, "pull_image") as pull,
+            patch("relaylm.container.runtime.image_exists", return_value=True),
+            patch("relaylm.container.runtime.pull_image") as pull,
         ):
             assert manager.ensure_image() is True
             pull.assert_not_called()
 
     def test_pulls_when_image_missing(self, manager: vllm.VLLMManager) -> None:
         with (
-            patch.object(vllm, "image_exists", return_value=False),
-            patch.object(vllm, "pull_image", return_value=0) as pull,
+            patch("relaylm.container.runtime.image_exists", return_value=False),
+            patch("relaylm.container.runtime.pull_image", return_value=0) as pull,
         ):
             assert manager.ensure_image() is False
             pull.assert_called_once()
 
     def test_raises_on_pull_failure(self, manager: vllm.VLLMManager) -> None:
         with (
-            patch.object(vllm, "image_exists", return_value=False),
-            patch.object(vllm, "pull_image", return_value=1),
+            patch("relaylm.container.runtime.image_exists", return_value=False),
+            patch("relaylm.container.runtime.pull_image", return_value=1),
         ):
             with pytest.raises(RuntimeError, match="exit code 1"):
                 manager.ensure_image()
@@ -77,8 +77,8 @@ class TestEnsureImage:
     def test_passes_progress_callback(self, manager: vllm.VLLMManager) -> None:
         cb = MagicMock()
         with (
-            patch.object(vllm, "image_exists", return_value=False),
-            patch.object(vllm, "pull_image", return_value=0) as pull,
+            patch("relaylm.container.runtime.image_exists", return_value=False),
+            patch("relaylm.container.runtime.pull_image", return_value=0) as pull,
         ):
             manager.ensure_image(on_progress=cb)
         assert pull.call_args.kwargs["progress"] is cb

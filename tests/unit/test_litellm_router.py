@@ -141,7 +141,7 @@ class TestReconcile:
             ) as ls,
             patch.object(litellm, "remove_container") as rm,
             patch.object(litellm, "ensure_network") as net,
-            patch.object(litellm, "image_exists", return_value=True),
+            patch("relaylm.container.runtime.image_exists", return_value=True),
             patch.object(litellm, "run_container", return_value=done) as run,
         ):
             assert mgr.reconcile(self.CFG, {"OPENAI_API_KEY": "k"}) == ("new", False)
@@ -162,7 +162,7 @@ class TestReconcile:
         with (
             patch.object(litellm, "list_managed_containers", return_value=[]),
             patch.object(litellm, "ensure_network"),
-            patch.object(litellm, "image_exists", return_value=True),
+            patch("relaylm.container.runtime.image_exists", return_value=True),
             patch.object(litellm, "run_container", return_value=done),
         ):
             with pytest.raises(RuntimeError, match="port in use"):
@@ -515,7 +515,7 @@ class TestTeam:
         with (
             patch.object(litellm, "list_managed_containers", return_value=[]),
             patch.object(litellm, "ensure_network"),
-            patch.object(litellm, "image_exists", return_value=True),
+            patch("relaylm.container.runtime.image_exists", return_value=True),
             patch.object(litellm, "run_container", return_value=ok) as run,
         ):
             mgr.reconcile({"model_list": []}, {})
@@ -586,8 +586,8 @@ def test_a_failed_download_keeps_the_old_router(mgr: litellm.LiteLLMManager) -> 
     rows = [("cur", "running", "stale")]
     with (
         patch.object(litellm, "list_managed_containers", return_value=rows),
-        patch.object(litellm, "image_exists", return_value=False),
-        patch.object(litellm, "pull_image", return_value=1),
+        patch("relaylm.container.runtime.image_exists", return_value=False),
+        patch("relaylm.container.runtime.pull_image", return_value=1),
         patch.object(litellm, "remove_container") as rm,
         pytest.raises(RuntimeError, match="Failed to pull"),
     ):

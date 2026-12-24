@@ -162,7 +162,7 @@ def cloud_env(
     return env
 
 
-_ENDPOINTS = (
+ENDPOINTS = (
     "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
     "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
     "OPENAI_BASE_URL",
@@ -186,7 +186,7 @@ def relaylm_vars(base: Mapping[str, str]) -> list[str]:
         for name, value in base.items()
         if name == MARKER
         or (name in _PLACEHOLDER_VARS and value.startswith(KEY_PREFIX))
-        or (name in _ENDPOINTS and value.startswith(_LOOPBACK_URL))
+        or (name in ENDPOINTS and value.startswith(_LOOPBACK_URL))
     ]
 
 

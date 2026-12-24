@@ -18,18 +18,17 @@ from relaylm import netproxy
 from relaylm.ami.endpoints import InferenceEndpoint
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.container.runtime import (
+    CONFIG_LABEL,
+    MANAGED_LABEL,
     container_status,
+    ensure_image,
     ensure_network,
-    image_exists,
     list_managed_containers,
-    pull_image,
     remove_container,
     run_container,
 )
 from relaylm.container.vllm import (
-    CONFIG_LABEL,
     CONTAINER_PORT,
-    MANAGED_LABEL,
     NETWORK,
     VLLM_ALIAS,
 )
@@ -382,14 +381,7 @@ class LiteLLMManager:
     def ensure_image(self) -> None:
         """Pull the router image if it is missing. Call it before removing a
         running router, so a failed download leaves that one running."""
-        if image_exists(self.runtime, self.image):
-            return
-        rc = pull_image(self.runtime, self.image)
-        if rc != 0:
-            raise RuntimeError(
-                f"Failed to pull {self.image} (exit code {rc}). "
-                f"Try `{self.runtime} pull {self.image}` manually for details."
-            )
+        ensure_image(self.runtime, self.image)
 
     def remove(self) -> None:
         for cid, _, _ in self._existing():

@@ -32,6 +32,12 @@ if TYPE_CHECKING:
     ]
 
 
+def _error_exit(exc: Exception, code: int = 1) -> typer.Exit:
+    """Print the error; the caller raises what this returns."""
+    typer.echo(f"Error: {exc}", err=True)
+    return typer.Exit(code=code)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         from relaylm._buildinfo import version_string
@@ -176,8 +182,7 @@ def _check_routing(config: dict[str, Any]) -> None:
         resolve_local_tiers(config, 0.0, False)  # validates only
         complex_keywords(config)
     except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
 
 
 def _router_endpoints(
@@ -333,7 +338,7 @@ def _logged_speed(
 
     spec = find(model)
     # fit names a llama.cpp model "<name> <quant>"; vLLM by its name.
-    names = [model, f"{spec.name} {spec.gguf_quant}"] if spec and spec.gguf else [model]
+    names = [model, spec.gguf_name] if spec and spec.gguf else [model]
     folder = _ami_folder(None, check=False)
     policy = "all-gpu" if gpu else "ram-resident"
     # fit --start logs a speed under the key of the disk the model is on.
@@ -358,13 +363,13 @@ def _refresh_router(
     """
     from relaylm.config.loader import load_config, save_config
     from relaylm.hardware.detector import detect
-    from relaylm.router.litellm import LiteLLMManager
+    from relaylm.router.litellm import ROUTER_PORT, LiteLLMManager
 
     _check_routing(config)
     typer.echo("Updating prompt router...")
     router_cfg = config["router"]
     rt = config.get("container_runtime", "docker")
-    router_port = router_cfg.get("port", 4000)
+    router_port = router_cfg.get("port", ROUTER_PORT)
     host = router_cfg.get("host", "127.0.0.1")
     workers = router_cfg.get("workers")
     # Keys are not in the reuse signature, so a rotated key needs a new
@@ -494,8 +499,7 @@ def _install_native(
             workers=num_workers(hardware.cpu_cores),
         )
     except (RuntimeError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     endpoint = f"http://{local_host(bind)}:{router_port}/v1"
     return endpoint, {
         **_windows(endpoint, litellm_config, env, native_args.max_model_len)
@@ -669,8 +673,7 @@ def _auto_model(
         try:
             existing = manager.find_existing()
         except RuntimeError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
+            raise _error_exit(exc) from exc
         running = any(c.status == "running" for c in existing)
     saved_specs = resolve_specs(saved[:1])
     # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
@@ -818,8 +821,7 @@ def _serve_model(
     except RuntimeError as exc:
         if tty:
             typer.echo("")
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     if tty and pull_announced:
         typer.echo("")
 
@@ -973,6 +975,7 @@ def _run_setup(
     )
     from relaylm.platform import is_wsl2, wsl_distro_name
     from relaylm.router.litellm import (
+        ROUTER_PORT,
         ROUTERS,
         has_cloud_provider,
         num_workers,
@@ -1000,7 +1003,7 @@ def _run_setup(
     if router_port is None:
         # With --router none, `port` is where agents reach the model server.
         routed = last_router.get("type") == "litellm"
-        router_port = last_router.get("port", 4000) if routed else 4000
+        router_port = last_router.get("port", ROUTER_PORT) if routed else ROUTER_PORT
     if bind is None:
         # Outside team mode the saved host is this machine only.
         bind = last_router.get("host") if last.get("mode") == "team" else None
@@ -1020,8 +1023,7 @@ def _run_setup(
         try:
             native_mod.preflight()
         except RuntimeError as exc:
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
+            raise _error_exit(exc) from exc
 
     on_wsl2 = is_wsl2()
     if on_wsl2:
@@ -1217,8 +1219,7 @@ def _run_setup(
             try:
                 LiteLLMManager(rt, port=router_port).remove()
             except RuntimeError as exc:
-                typer.echo(f"Error: {exc}", err=True)
-                raise typer.Exit(code=1) from exc
+                raise _error_exit(exc) from exc
         else:
             typer.echo("Starting prompt router (LiteLLM)...")
             from relaylm.container.vllm import running_context
@@ -1328,8 +1329,7 @@ def add(
     try:
         ProviderManager().add_provider(name, resolved_key, base_url, model)
     except RuntimeError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     typer.echo(f"Provider '{name}' configured.")
     if key is not None and os.isatty(0):  # typed by a person, not a script
         typer.secho(
@@ -1359,8 +1359,7 @@ def remove_cmd(
     try:
         ProviderManager().remove_provider(name)
     except RuntimeError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     typer.echo(f"Provider '{name}' removed.")
     _apply_providers()
 
@@ -1464,7 +1463,7 @@ def _same_name(name: str) -> str:
     # llama.cpp serves a registry model's GGUF under its plain name too.
     for spec in REGISTRY:
         if spec.gguf and spec.name.casefold() == name.casefold():
-            name = f"{spec.name} {spec.gguf_quant}"
+            name = spec.gguf_name
     return name.casefold()
 
 
@@ -1866,8 +1865,7 @@ def stop(
         try:
             backends.get_backend(backend)
         except ValueError as exc:  # a typo must not read as "nothing is running"
-            typer.echo(f"Error: {exc}", err=True)
-            raise typer.Exit(code=2) from exc
+            raise _error_exit(exc, code=2) from exc
     config = load_config()
     targets = [r for r in endpoints.load() if backend in (None, r.backend)]
     if not targets:
@@ -2346,8 +2344,7 @@ def _use_team_server(config: dict[str, Any], url: str) -> None:
     try:
         store_key(run.TEAM_KEY_SERVICE, key)
     except RuntimeError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     save_config({**config, "cloud": {"server": url}})
     typer.echo(
         f"Using the shared RelayLM server at {url}: your app's calls reach it "
@@ -2382,8 +2379,7 @@ def cloud_run(
     try:
         code = run(cmd, load_config(), target=target.value, openai=openai, log=log)
     except RuntimeError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     except FileNotFoundError as exc:
         typer.echo(f"Error: command not found: {cmd[0]}", err=True)
         raise typer.Exit(code=127) from exc
@@ -2418,8 +2414,7 @@ def cloud_serve(
         log = _call_log(target.value, capture)
         proxy = make_proxy(load_config(), target.value, port, log)
     except RuntimeError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     except OSError as exc:
         typer.echo(
             f"Error: port {port} is in use ({exc}). Pick another with --port.",
@@ -2517,8 +2512,7 @@ def cloud_instructions(
     try:
         write(write_to)
     except (OSError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     typer.echo(f"Wrote RelayLM cloud instructions to {write_to}.", err=True)
 
 
@@ -2549,8 +2543,7 @@ def cloud_log(
     try:
         table = load_prices(prices) if prices else None
     except (OSError, ValueError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _error_exit(exc) from exc
     typer.echo(render(records, table, calls), nl=False)
 
 

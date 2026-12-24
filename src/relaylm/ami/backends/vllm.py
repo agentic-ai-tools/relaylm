@@ -69,7 +69,7 @@ class ContainerBackend:
     def _spec(self, arch: ModelArchitecture) -> ModelSpec | None:
         for spec in REGISTRY:
             if self.llamacpp and spec.gguf:
-                if arch.name in (spec.name, f"{spec.name} {spec.gguf_quant}"):
+                if arch.name in (spec.name, spec.gguf_name):
                     return spec
             elif not self.llamacpp and arch.name == spec.name:
                 return spec
@@ -98,7 +98,7 @@ class ContainerBackend:
             return None
         cache = Path.home() / ".cache" / "huggingface"
         if self.llamacpp and spec.gguf:
-            name, need = f"{spec.name} {spec.gguf_quant}", spec.gguf_gb
+            name, need = spec.gguf_name, spec.gguf_gb
         else:
             name, need = spec.name, spec.weights_gb
         if artifacts.local_artifact(name, [cache / "hub", cache / "llama.cpp"]):

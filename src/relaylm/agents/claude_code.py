@@ -54,10 +54,7 @@ def apply(url: str, key: str) -> AgentConfigResult:
             snippet=json.dumps({"env": env}, indent=2),
         )
     new = {**data, "env": {**data.get("env", {}), **env}}
-    if new == data:
-        return AgentConfigResult(agent=NAME, status="unchanged", path=path)
-    saved = jsonfile.write(path, new, NAME)
-    return AgentConfigResult(agent=NAME, status="written", path=path, backup=saved)
+    return jsonfile.update(path, data, new, NAME)
 
 
 def remove(path: Path | None = None, backup: Path | None = None) -> bool:

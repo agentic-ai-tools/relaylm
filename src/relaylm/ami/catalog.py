@@ -76,7 +76,7 @@ def _registry(spec: ModelSpec) -> ModelArchitecture:
     # The GGUF build is what setup runs through llama.cpp without a big GPU.
     return replace(
         arch,
-        name=f"{spec.name} {spec.gguf_quant}",
+        name=spec.gguf_name,
         quant=(spec.gguf_quant, spec.gguf_gb * 8 / spec.params_b),
         weights_gb=spec.gguf_gb,
     )
