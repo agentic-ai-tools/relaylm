@@ -1,7 +1,6 @@
 """The interface AMI plans for: every engine starts, answers and stops alike."""
 
 import json
-import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -9,6 +8,7 @@ from typing import Any, Protocol
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.endpoints import InferenceEndpoint
 from relaylm.ami.planner import Plan
+from relaylm.httpcheck import http_ok
 
 
 @dataclass(frozen=True)
@@ -45,11 +45,7 @@ class InferenceBackend(Protocol):
 
 def answers(endpoint: str) -> bool:
     """True when the OpenAI URL lists its models."""
-    try:
-        with urllib.request.urlopen(f"{endpoint}/models", timeout=5) as resp:
-            return bool(200 <= resp.status < 300)
-    except (OSError, ValueError):
-        return False
+    return http_ok(f"{endpoint}/models")
 
 
 def _json(url: str, body: dict[str, Any] | None = None, timeout: float = 30) -> Any:

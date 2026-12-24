@@ -109,7 +109,7 @@ def test_new_cloud_key_restarts_only_litellm(tmp_path: Path) -> None:
 def test_wait_stops_when_unit_restarts() -> None:
     restarts = iter([0, 1])
     with (
-        patch.object(native.urllib.request, "urlopen", side_effect=OSError),
+        patch("urllib.request.urlopen", side_effect=OSError),
         patch.object(native, "_restarts", side_effect=lambda _u: next(restarts)),
         patch.object(native.subprocess, "run", return_value=MagicMock(returncode=1)),
         patch.object(native.time, "sleep") as sleep,

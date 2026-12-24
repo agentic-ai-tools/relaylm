@@ -2,8 +2,6 @@ import hashlib
 import json
 import os
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -24,6 +22,7 @@ from relaylm.container.runtime import (
     stop_container,
     tail_logs,
 )
+from relaylm.httpcheck import http_ok
 from relaylm.models.access import gated_help
 from relaylm.models.registry import ModelSpec, tool_parser
 from relaylm.models.selector import MIN_CONTEXT_TOKENS, Backend
@@ -542,12 +541,8 @@ class VLLMManager:
         deadline = start + timeout
         tick = 0
         while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(url, timeout=5) as resp:
-                    if 200 <= resp.status < 300:
-                        return True
-            except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
-                pass
+            if http_ok(url):
+                return True
 
             elapsed = time.monotonic() - start
             last_log: str | None = None

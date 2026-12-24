@@ -10,8 +10,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +17,7 @@ import yaml
 
 from relaylm import netproxy
 from relaylm.container.vllm import VLLM_VERSION
+from relaylm.httpcheck import http_ok
 from relaylm.netproxy import proxy_env
 from relaylm.router.litellm import LOOPBACK, ROUTER_IMAGE, local_host
 
@@ -215,12 +214,8 @@ def _wait(url: str, unit: str, timeout: float) -> bool:
     # RestartSec stays under the start limit), so a new restart means a crash.
     restarts = _restarts(unit)
     while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                if 200 <= resp.status < 300:
-                    return True
-        except (urllib.error.URLError, ConnectionError, OSError, TimeoutError):
-            pass
+        if http_ok(url):
+            return True
         if subprocess.run(["systemctl", "is-failed", "--quiet", unit]).returncode == 0:
             return False
         if _restarts(unit) > restarts:
