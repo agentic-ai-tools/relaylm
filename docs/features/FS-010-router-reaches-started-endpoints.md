@@ -90,7 +90,7 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
   - `cloud_models` lists only cloud provider entries.
   - With an endpoint list of one record from setup, the generated config equals the one generated before this spec, apart from the fallbacks of FS-010.3.9.
 - **FS-010.3.9** When `local-auto` exists (a known context and a cloud provider), `router_settings.fallbacks` sends it to the cloud providers on any error, as well as on a too-long context, so `relaylm-auto` survives a dead local server. `local` has no fallback and never leaves the machine.
-- **FS-010.3.10** `relaylm stop [BACKEND]` handles the registered endpoints of `BACKEND`, or all of them with no argument:
+- **FS-010.3.10** `relaylm stop [BACKEND]` handles the registered endpoints of `BACKEND`, or all of them with no argument; an unknown `BACKEND` is an error (exit 2):
   - A Colibrì endpoint is stopped through `ColibriBackend.stop` (only the pid in `colibri.pid` whose command line is `coli serve`).
   - An endpoint with a `container_id` has that container stopped and removed.
   - Setup's endpoint (no `container_id`) is left running, and the output says so.
@@ -137,7 +137,7 @@ The router reads only `InferenceEndpoint` values, never a backend.
 - **FS-010.6.2** Verifies FS-010.3.5. When Colibrì fails to start or is too slow, nothing is registered and the router is not rebuilt. With no router, with a router that cannot reach the server, and with a bad `routing.*` setting, the running server is registered.
 - **FS-010.6.3** Verifies FS-010.3.7, FS-010.3.9. A registered endpoint that no longer answers is removed at the next build and named in the output. `local-auto` has a cloud fallback; `local` has none.
 - **FS-010.6.4** Verifies FS-010.3.8. A vLLM endpoint on 8000 and a Colibrì endpoint on 8001 serving different models both appear. `local` points at the most recently started one, and the other is reachable by its model name. `cloud_models` lists only the cloud provider.
-- **FS-010.6.5** Verifies FS-010.3.10. `relaylm stop colibri` stops Colibrì, unregisters it and rebuilds the router without it. Setup's endpoint is left running and stays registered. A container that cannot be removed stays registered and the command exits 1.
+- **FS-010.6.5** Verifies FS-010.3.10. `relaylm stop colibri` stops Colibrì, unregisters it and rebuilds the router without it. Setup's endpoint is left running and stays registered. A container that cannot be removed stays registered and the command exits 1. An unknown backend name exits 2.
 - **FS-010.6.6** Verifies FS-010.3.7. With a record whose pid is still `coli serve` and that answers with its model id, a later build keeps it and starts no process. When the pid belongs to another program, the record is dropped.
 - **FS-010.6.7** Verifies FS-010.3.4. With a container router and a gateway this host can bind, `colibri_args` binds the gateway and `router_url` uses it. With no gateway, it binds `127.0.0.1` and `fit --start` says the router cannot reach it.
 - **FS-010.6.8** Verifies FS-010.3.2, FS-010.3.8. Registering the same `host_url` twice keeps one record. A malformed file reads as empty. With only setup's endpoint, the config equals the FS-001.6.8 fixture.
@@ -169,3 +169,4 @@ None. FS-008.3.6's "only the router's own model" rule is replaced in behaviour b
 - 2026-12-21: added FS-010.3.11 and FS-010.6.10. `stop`, or a rebuild that dropped a dead endpoint, had routed setup's model with the gone server's measured speed.
 - 2026-12-23: every kept server is registered, `router_url` can be `None`, and records hold their `runtime` (FS-010.3.1, 3.3 to 3.5, 3.7, 3.10). `stop` had missed servers the router did not use, and had reported a failed stop as done.
 - 2026-12-24: FS-010.3.12 added after an audit: after `cloud setup`, `providers add` changed OpenCode's default model.
+- 2026-12-24: `stop` refuses an unknown backend name (FS-010.3.10); a typo had read as "nothing is running".

@@ -305,3 +305,29 @@ def test_revert_keeps_the_entry_of_a_file_it_cannot_write(tmp_path: Path) -> Non
         skipped = detector.revert_agent_files(entries)
     assert skipped == {"opencode": entries["opencode"]}
     remove.assert_called_once()
+
+
+def test_a_moved_router_is_followed_by_claude_code(env) -> None:
+    """`setup --router-port 4001` left Claude Code, opted in before, on 4000."""
+    settings = env / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text("{}")
+
+    def base_url() -> str | None:
+        return json.loads(settings.read_text()).get("env", {}).get("ANTHROPIC_BASE_URL")
+
+    def move_to(port: int) -> None:
+        config = load_config()
+        config["router"] = {"type": "litellm", "host": "127.0.0.1", "port": port}
+        save_config(config)
+
+    move_to(4000)
+    detector.run_autoconfig()
+    assert base_url() is None  # opt-in
+    detector.run_autoconfig(claude_code=True)
+    move_to(4001)
+    detector.run_autoconfig()
+    assert base_url() == "http://127.0.0.1:4001"
+    settings.write_text("{}")  # undone by hand: stays undone
+    detector.run_autoconfig()
+    assert base_url() is None

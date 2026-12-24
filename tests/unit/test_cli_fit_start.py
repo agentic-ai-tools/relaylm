@@ -989,3 +989,10 @@ def test_a_failed_router_download_keeps_the_running_router(routed):
     router.ensure_image.side_effect = RuntimeError("offline")
     assert not cli._refresh_router(config, None)
     router.remove.assert_not_called()
+
+
+# FS-010.6.5
+def test_stop_refuses_a_backend_it_does_not_know():
+    result = runner.invoke(app, ["stop", "vlm"])
+    assert result.exit_code == 2
+    assert "Unknown backend 'vlm'; known: vllm, llamacpp, colibri" in result.output

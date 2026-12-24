@@ -1862,6 +1862,12 @@ def stop(
     from relaylm.config.loader import load_config
     from relaylm.container.runtime import remove_container, stop_container
 
+    if backend is not None:
+        try:
+            backends.get_backend(backend)
+        except ValueError as exc:  # a typo must not read as "nothing is running"
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
     config = load_config()
     targets = [r for r in endpoints.load() if backend in (None, r.backend)]
     if not targets:

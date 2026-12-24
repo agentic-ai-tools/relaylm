@@ -307,6 +307,10 @@ def _configure_agent_files(
     host = local_host(router.get("host", "127.0.0.1"))
     url = f"http://{host}:{router.get('port', 4000)}/v1"
     want_opencode = any(a.name == "opencode" for a in detected)
+    # Opted in before: follow a router that moved, or Claude Code stops working.
+    entry = (config.get("agents") or {}).get("claude-code") or {}
+    if entry.get("config_file") == str(claude_code.settings_path()):
+        claude_code_flag = claude_code_flag or claude_code.routed()
     if dry_run:
         files = [str(opencode.config_path())] if want_opencode else []
         if claude_code_flag:

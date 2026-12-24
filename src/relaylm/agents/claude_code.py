@@ -33,6 +33,12 @@ def env_block(url: str, key: str) -> dict[str, str]:
     }
 
 
+def routed() -> bool:
+    """Whether the settings still hold what `apply` wrote."""
+    env = (jsonfile.read(settings_path()) or {}).get("env") or {}
+    return "ANTHROPIC_BASE_URL" in env and env.get("ANTHROPIC_MODEL") == AUTO_MODEL
+
+
 def apply(url: str, key: str) -> AgentConfigResult:
     path = settings_path()
     data = jsonfile.read(path)
