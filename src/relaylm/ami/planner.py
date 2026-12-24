@@ -25,7 +25,6 @@ class Plan:
     placements: tuple[tuple[str, str, float], ...]
     # RAM holding recently used experts, for stream-experts.
     cache_gb: float = 0.0
-    gpu_layers: int = 0
 
     def tier_gb(self, tier: str) -> float:
         used = sum(gb for _, t, gb in self.placements if t == tier)
@@ -92,7 +91,6 @@ def _gpu_layers(
             ("experts", "ram", s.experts * (1 - frac)),
             ("kv", "gpu", s.kv),
         ),
-        gpu_layers=n,
     )
 
 

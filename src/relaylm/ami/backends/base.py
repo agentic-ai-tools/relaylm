@@ -14,7 +14,6 @@ from relaylm.httpcheck import http_ok
 @dataclass(frozen=True)
 class Capabilities:
     policies: tuple[str, ...]
-    out_of_core_moe: bool
     tool_calls: bool
     max_context: int  # 0: whatever the model allows
 

@@ -4,8 +4,6 @@ from relaylm.schemas.autoconfig import (
     AgentConfigResult,
     AutoconfigResult,
     CodingAgent,
-    ConfigBackup,
-    ConfigChange,
     RevertResult,
 )
 
@@ -21,27 +19,6 @@ class TestAutoconfigResult:
         ]
         result = AutoconfigResult(agents=agents)
         assert len(result.agents) == 1
-
-    def test_with_backup(self):
-        result = AutoconfigResult(
-            agents=[],
-            backup=ConfigBackup(
-                file_path="/tmp/backup.yml",
-                timestamp="20260515T120000",
-                reason="autoconfig-pre-write",
-            ),
-        )
-        assert result.backup is not None
-        assert result.backup.reason == "autoconfig-pre-write"
-
-
-class TestConfigChange:
-    def test_fields(self):
-        change = ConfigChange(
-            path="agents.opencode", operation="added", value={"key": "val"}
-        )
-        assert change.path == "agents.opencode"
-        assert change.operation == "added"
 
 
 class TestCodingAgent:

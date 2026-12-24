@@ -251,7 +251,7 @@ class ColibriBackend:
         return CONFIG_DIR / "colibri.log"
 
     def capabilities(self) -> Capabilities:
-        return Capabilities(POLICIES, True, self._tool_calls, 0)
+        return Capabilities(POLICIES, self._tool_calls, 0)
 
     def can_run(self, arch: ModelArchitecture, plan: Plan) -> str | None:
         if sys.platform != "linux":  # `stop` finds the server through /proc

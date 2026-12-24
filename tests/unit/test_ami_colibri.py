@@ -134,7 +134,7 @@ def test_can_run_reasons(monkeypatch, tmp_path):
     monkeypatch.setattr(colibri, "find_coli", lambda config: coli)
     b = colibri.ColibriBackend(config={})
     assert b.can_run(model, STREAM) is None
-    layers = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),), gpu_layers=4)
+    layers = Plan("gpu-layers", CTX, (("resident", "gpu", 2.0),))
     assert "gpu-layers" in b.can_run(model, layers)
 
 

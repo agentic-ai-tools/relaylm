@@ -80,8 +80,9 @@ def test_dense_model_gets_a_gpu_plan():
     big = arch("dense-14b", total=14.0, bits=8.0)  # 14 GB: half fits in VRAM
     plans = plan_policies(big, topo(), CTX)
     assert plans["all-gpu"] is None
-    assert plans["gpu-layers"] is not None
-    assert 0 < plans["gpu-layers"].gpu_layers < big.num_layers
+    split = plans["gpu-layers"]
+    assert split is not None
+    assert split.tier_gb("gpu") > 0 and split.tier_gb("ram") > 0
 
 
 # FS-005.6.1

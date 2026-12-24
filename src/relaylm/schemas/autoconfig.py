@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,22 +16,12 @@ class CodingAgent:
 @dataclass
 class ConfigChange:
     path: str
-    operation: str
     value: Any
-
-
-@dataclass
-class ConfigBackup:
-    file_path: Path | None = None
-    timestamp: str | None = None
-    reason: str = "autoconfig-pre-write"
 
 
 @dataclass
 class AutoconfigResult:
     agents: list[CodingAgent]
-    changes: list[ConfigChange] = field(default_factory=list)
-    backup: ConfigBackup | None = None
     summary: str = ""
     failed: bool = False  # an agent file could not be written
 

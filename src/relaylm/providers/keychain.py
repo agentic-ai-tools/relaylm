@@ -6,11 +6,8 @@ from pathlib import Path
 
 try:
     import keyring as _keyring_module
-
-    _has_keyring = True
 except ImportError:
     _keyring_module = None  # type: ignore[assignment]
-    _has_keyring = False
 
 KEYCHAIN_FALLBACK_DIR = Path.home() / ".config" / "relaylm" / "secrets"
 

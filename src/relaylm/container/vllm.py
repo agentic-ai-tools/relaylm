@@ -307,7 +307,6 @@ class VLLMManager:
             self.image: str = VLLM_IMAGE
         else:
             self.image = LLAMACPP_CUDA_IMAGE if gpu else LLAMACPP_IMAGE
-        self.container_id: str | None = None
 
     def _backend_args(self, specs: list[ModelSpec], gpu: bool) -> list[str]:
         if self.backend == "llamacpp":
@@ -423,7 +422,6 @@ class VLLMManager:
                 f"Failed to start {self.label} container: {result.stderr.strip()}"
             )
         container_id = (result.stdout or "").strip()
-        self.container_id = container_id
         return container_id, resolved
 
     def find_existing(self) -> list[ManagedContainer]:
@@ -487,7 +485,6 @@ class VLLMManager:
             for c in existing:
                 if c.id != match.id:
                     self.shutdown(c.id)
-            self.container_id = match.id
             return (match.id, True, None)
 
         running_mismatch = [
