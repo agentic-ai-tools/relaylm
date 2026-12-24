@@ -314,7 +314,7 @@ def _size_note(arch: "ModelArchitecture") -> list[str]:
 def _rests_on(arch: "ModelArchitecture", est: "Estimate") -> list[str]:
     """What a speed rests on, for the fit row (FS-005.3.21, FS-007.3.27)."""
     if est.basis == "measured":
-        return ["counted from stream events"] if "stream_events" in est.assumed else []
+        return ["counted from stream events"] if est.low_confidence else []
     return [_RESTS_ON[a] for a in est.assumed if a in _RESTS_ON] + _size_note(arch)
 
 
@@ -1542,7 +1542,8 @@ def fit(
     if fit_winner and fit_winner[1] and fit_winner is not winner:
         if slow := runnable.get(fit_winner[0].name):
             speed = (
-                f"{slow[2].decode_tps[0]:.1f} tok/s, under the minimum"
+                f"{slow[2].trusted_tps or slow[2].decode_tps[0]:.1f} tok/s, "
+                "under the minimum"
                 if slow[2]
                 else "at an unknown speed"
             )
@@ -1851,7 +1852,8 @@ def _start_on_best_backend(
         backend, plan, est = pick
         tried.add((backend.name, plan.policy))
         # Lenient: engine overhead, not bandwidth, limits a small model on a GPU.
-        expected = (est.full_context_tps or est.decode_tps[0]) if est else 0.0
+        # Nor does a speed counted from events set a bar (FS-007.3.37).
+        expected = (est.full_context_tps or est.trusted_tps or 0.0) if est else 0.0
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
         warning = getattr(backend, "version_warning", None)
         if warning and (note := warning()):
@@ -1906,7 +1908,7 @@ def _start_on_best_backend(
         )
         speed = f" at {tps:.1f} tok/s{_estimated(result)}" if result else ""
         # Still logged as ok: it is a measurement, and `fit` shows it from now on.
-        under = est is None and tps is not None and tps < min_tps
+        under = not expected and tps is not None and tps < min_tps
         if outcome == "unmeasured" or (outcome == "ok" and (rough or not under)):
             if tps is not None and (under or tps < expected / 2):
                 typer.echo(
@@ -1917,7 +1919,7 @@ def _start_on_best_backend(
             if refusal := agent_refusal(backend):
                 typer.echo(f"Warning: {refusal}; coding agents cannot use it.")
             logged = est if est and est.basis == "measured" else None
-            if rough and logged and "stream_events" not in logged.assumed:
+            if rough and logged and not logged.low_confidence:
                 tps, rough = logged.decode_tps[0], False  # more reliable
             _route_started(backend, tps, estimated=rough)
             return

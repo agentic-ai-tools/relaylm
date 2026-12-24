@@ -49,6 +49,7 @@ This follows the project principle that setup is one command and sizes itself: u
 - Writing an inference engine. AMI selects, configures and monitors engines.
 - Replacing LiteLLM with another router. FS-008 only removes the coupling between router policy and LiteLLM's config format.
 - Putting the KV cache on NVMe, speculative decoding, and multi-node inference.
+- Planning a model across several GPUs: AMI plans for GPU 0 only (FS-005.3.35).
 - Installing Colibrì from source for the user, and downloading Colibrì model files (see FS-006).
 - Changes to Colibrì itself: spec in `colibri`.
 - Native Windows (not WSL2) support for out-of-core streaming. This family targets Linux and WSL2; native Windows gets its own spec.

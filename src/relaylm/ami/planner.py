@@ -150,12 +150,15 @@ def plan_policies(
     return {name: _POLICY_FUNCS[name](arch, s, topo, context) for name in POLICIES}
 
 
-def rank(plan: Plan, est: Estimate | None) -> tuple[bool, float]:
-    """Orders plans: any known speed above an unknown one (FS-005.3.27), then
-    the low speed, or the policy order when it is unknown."""
+def rank(plan: Plan, est: Estimate | None) -> tuple[int, float]:
+    """Orders plans (FS-005.3.34): by a speed that can be trusted, then by one
+    counted from stream events that nothing can check, then, for an unknown
+    speed (FS-005.3.27), by the policy order."""
     if est is None:
-        return False, -POLICIES.index(plan.policy)
-    return True, est.decode_tps[0]
+        return 0, -POLICIES.index(plan.policy)
+    if est.trusted_tps is None:
+        return 1, est.decode_tps[0]
+    return 2, est.trusted_tps
 
 
 def plan_best(
@@ -188,7 +191,7 @@ def is_useful(row: Row, min_tps: float) -> bool:
     arch, plan, est = row
     if plan is None or est is None or not _enough_context(arch, plan):
         return False
-    return est.decode_tps[0] >= min_tps
+    return (est.trusted_tps or est.decode_tps[0]) >= min_tps
 
 
 def largest_useful(rows: Sequence[Row], min_tps: float) -> Row | None:
@@ -196,7 +199,7 @@ def largest_useful(rows: Sequence[Row], min_tps: float) -> Row | None:
     useful = [r for r in rows if is_useful(r, min_tps)]
     if not useful:
         return None
-    return max(useful, key=lambda r: (r[0].total_params_b, r[2].decode_tps[0]))  # type: ignore[union-attr]
+    return max(useful, key=lambda r: (r[0].total_params_b, rank(r[1], r[2])))  # type: ignore[arg-type]
 
 
 def largest_speed_unknown(rows: Sequence[Row]) -> Row | None:

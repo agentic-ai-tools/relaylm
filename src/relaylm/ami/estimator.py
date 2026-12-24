@@ -68,6 +68,24 @@ class Estimate:
     modeled_tps: tuple[float, float] | None = None
     # `low` once the context is full; None for a measured speed.
     full_context_tps: float | None = None
+    # `low` had this speed not been counted from stream events; None for a
+    # reliable speed, or when a bandwidth it needs is unknown.
+    unmeasured_tps: float | None = None
+
+    @property
+    def low_confidence(self) -> bool:
+        """Measured, but counted from stream events, not tokens (FS-007.3.31)."""
+        return "stream_events" in self.assumed
+
+    @property
+    def trusted_tps(self) -> float | None:
+        """The speed to rank and judge by (FS-005.3.34): `low`, which a speed
+        counted from events can only bring down; None when nothing checks it."""
+        if not self.low_confidence:
+            return self.decode_tps[0]
+        if self.unmeasured_tps is None:
+            return None
+        return min(self.decode_tps[0], self.unmeasured_tps)
 
 
 def _bandwidth(topo: MemoryTopology, tier: str) -> Measure:
@@ -128,10 +146,15 @@ def estimate(
     seq = topology.storage.seq_read_gbs.value
     load_s = loaded / seq if seq else None
     measured = history.lookup(arch, plan, topology) if history is not None else None
-    # A measured speed needs no calibration; the model is still kept for telemetry.
-    modeled = _model(plan, arch, topology, None if measured else history)
-    if history is not None and measured:
-        events = history.counted_events(arch, plan, topology)
+    events = (
+        history is not None
+        and bool(measured)
+        and history.counted_events(arch, plan, topology)
+    )
+    # A reliable speed needs no calibration; the model is still kept for telemetry.
+    reliable = measured and not events
+    modeled = _model(plan, arch, topology, None if reliable else history)
+    if measured:
         return Estimate(
             (measured, measured),
             load_s,
@@ -140,6 +163,7 @@ def estimate(
             + (("stream_events",) if events else ()),
             modeled.io_s if modeled else 0.0,
             modeled.modeled_tps if modeled else None,
+            unmeasured_tps=modeled.decode_tps[0] if events and modeled else None,
         )
     return replace(modeled, load_s=load_s) if modeled else None
 

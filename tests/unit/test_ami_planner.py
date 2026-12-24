@@ -15,6 +15,7 @@ from relaylm.ami.planner import (
     largest_useful,
     plan_best,
     plan_policies,
+    rank,
 )
 from relaylm.ami.profiler import GpuInfo, Measure, MemoryTopology, StorageInfo
 from relaylm.models.selector import MIN_CONTEXT_TOKENS, SAFETY_MARGIN
@@ -419,6 +420,60 @@ def test_tie_on_size_goes_to_faster():
     a, b = arch("a", total=30.0), arch("b", total=30.0)
     rows = [(a, plan_for(a), est(3)), (b, plan_for(b), est(9))]
     assert largest_useful(rows, 2.0)[0].name == "b"
+
+
+def events(tps: float, unmeasured: float | None) -> Estimate:
+    """A speed counted from stream events, beside what it would be without."""
+    tags = ("stream_events",)
+    return Estimate((tps, tps), 10.0, "measured", tags, unmeasured_tps=unmeasured)
+
+
+# FS-005.6.32
+def test_a_speed_counted_from_events_only_lowers_a_rank():
+    p = plan_for(DENSE_7B)
+    assert rank(p, events(100.0, 40.0)) == rank(p, est(40))
+    assert rank(p, events(20.0, 40.0)) == rank(p, est(20))
+    assert rank(p, est(1)) > rank(p, events(100.0, None)) > rank(p, None)
+    a, b = arch("a", total=30.0), arch("b", total=30.0)
+    rows = [(a, p, events(100.0, 3.0)), (b, p, est(9))]
+    assert largest_useful(rows, 2.0)[0].name == "b"
+
+
+# FS-005.6.32
+def test_an_inflated_event_count_does_not_make_a_model_useful():
+    p = plan_for(DENSE_7B)
+    big, small = arch("big", total=70.0), arch("small", total=7.0)
+    rows = [(big, p, events(30.0, 0.5)), (small, p, est(40))]
+    assert largest_useful(rows, 2.0)[0].name == "small"
+    rows[0] = (big, p, events(30.0, None))  # nothing to check it with
+    assert largest_useful(rows, 2.0)[0].name == "big"
+
+
+# FS-005.6.32
+def test_an_event_count_is_checked_against_the_calibrated_model():
+    class Events(Ran):
+        def counted_events(self, arch, plan, topology):
+            return True
+
+        def calibration(self, plan, topology):
+            return Calibration(ratio=0.5)
+
+    t = topo()
+    plan = plan_policies(DENSE_7B, t, CTX)["all-gpu"]
+    raw = estimate(plan, DENSE_7B, t)
+    got = estimate(plan, DENSE_7B, t, Events())
+    assert got.decode_tps == (3.0, 3.0) and got.low_confidence
+    assert got.unmeasured_tps == pytest.approx(raw.decode_tps[0] / 2)
+    assert got.modeled_tps == raw.decode_tps and got.full_context_tps is None
+    assert estimate(plan, DENSE_7B, t, Ran()).unmeasured_tps is None
+
+
+# FS-005.6.35
+def test_only_the_first_gpu_is_planned():
+    one = topo(vram=8.0)
+    two = replace(one, gpus=[*one.gpus, *topo(vram=24.0).gpus])
+    for model in (DENSE_7B, MOE_700B, arch("dense-30b", total=30.0)):
+        assert plan_policies(model, two, CTX) == plan_policies(model, one, CTX)
 
 
 # FS-005.6.11

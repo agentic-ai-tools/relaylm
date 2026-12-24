@@ -388,7 +388,8 @@ def ran(machine, monkeypatch):
     def record(model, backend, policy, tps):
         telemetry.record({"hardware": "", "model": model, "backend": backend,
                           "policy": policy, "context": MIN_CONTEXT_TOKENS,
-                          "decode_tps": tps, "outcome": "ok"})  # fmt: skip
+                          "decode_tps": tps, "outcome": "ok",
+                          "token_source": "usage"})  # fmt: skip
 
     return record
 

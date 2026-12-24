@@ -443,6 +443,11 @@ much GPU, RAM and disk it uses. "Useful" means at least 16k tokens of context
 and at least `ami.min_tokens_per_s` (default 2) tokens per second at the start
 of a conversation.
 
+`fit` plans for one GPU, the first that `nvidia-smi` lists. On a machine with
+several, it ignores the others and does not add up their memory, so a model that
+needs more than one GPU shows as not fitting or as partly in RAM. To split a
+model across GPUs with vLLM, use [Team Mode](#team-mode).
+
 A model the hardware could hold but no backend here can run says
 `fits, but no backend can run it`, with one line per backend saying why: not
 installed, installed but not running, the model is not one it runs, or it does
@@ -667,6 +672,9 @@ part of one. A server that reports neither is measured by counting chunks, and
 the speed is shown as `(estimated from N stream events)`. Such a speed never
 makes `fit --start` stop a server, does not correct the estimates of other
 models, and does not replace a more exact speed already logged for the model.
+It can move a model or backend down when `fit` ranks them, but not up: `fit`
+shows the speed but ranks it no higher than its own estimate, and uses the
+lower of the two to decide whether the model is fast enough.
 
 A reply that arrives all at once can only be timed by the server's own timings.
 Without them `relaylm bench` fails, and `fit --start` says the speed could not
