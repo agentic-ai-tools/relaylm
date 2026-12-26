@@ -171,16 +171,16 @@ Two results shaped the design. MXC's own proxy setting also blocks the container
   - use what `--read PATH` and `--write PATH` add.
 
   Nothing else in the user's profile is readable. A project folder or an added path is refused when it is a drive root, or holds the user's profile or RelayLM's config directory. A `PATH` folder like that is left out.
-- **FS-011.3.41** In a Git project, `.git/hooks` and `.git/config` are read-only, and RelayLM holds the Git folder open so that it cannot be renamed or replaced. A missing `hooks` folder is created first. For a worktree this covers the shared Git folder. When the project had no Git folder and has one afterwards, RelayLM says so and advises checking its hooks before using it.
+- **FS-011.3.41** In a Git project, `.git/hooks` and `.git/config` are read-only, and RelayLM holds the Git folder open so that it cannot be renamed or replaced. So are the other files that make Git run programs or look elsewhere for its settings (`commondir`, `config.worktree`, `modules`, `worktrees`), also while they do not exist. For a worktree this covers the shared Git folder. When the project had no Git folder and has one afterwards, RelayLM says so and advises checking its hooks before using it.
 - **FS-011.3.42** Network. The container has no network access of its own, neither to the internet and the LAN nor to the host's loopback. Its own loopback works. The only way out is RelayLM's gate, which allows two things:
   - model calls to RelayLM's router, or to the endpoint of `cloud run`;
   - HTTPS to port 443 of the hosts in the allow list.
 - **FS-011.3.43** The allow list is `sandbox.yml` in the config directory, which the program can neither read nor change. An entry is a host name, or `*.` and a domain. RelayLM creates the file on first use with every host RelayLM needs to work, each with a comment that says what for: the model downloads, the engine and package downloads, the container registries, and the API hosts of the supported cloud providers and of the providers set up. An existing file is never changed. A file that cannot be read stops the start.
 - **FS-011.3.44** The gate refuses IP addresses, and names that resolve to a private, loopback or link-local address. It connects to the address that it checked. Each refused host is printed once when the program ends, with the file to add it to, and is written to `sandbox.log`.
-- **FS-011.3.45** Model calls through the gate reach the model API paths only (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/embeddings`, `/v1/models`, and those of the Bedrock emulation), never the router's administration. The gate adds the router's key. The program gets a placeholder.
+- **FS-011.3.45** Model calls through the gate reach the model API paths only (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/embeddings`, `/v1/models`, and those of the Bedrock emulation), never the router's administration. The gate adds the router's key. The program gets a placeholder. A call that asks for a URL to be fetched, such as an image link, is refused: the fetch would happen outside and go past the allow list.
 - **FS-011.3.46** The program starts with a small environment: Windows' own variables, `PATH`, the private home, the proxy variables, and the addresses and placeholder keys of `cloud_env` and of the OpenAI and Anthropic SDKs. `--env NAME` passes on one more. AWS credentials, API keys and `HF_TOKEN` are not passed unless named.
 - **FS-011.3.47** The program and all its children share a memory limit, half of the RAM that is available at the start unless `--memory` says otherwise, and a limit of 512 processes. They have no access to the clipboard and cannot send input to other windows. When RelayLM ends, however it ends, they end.
-- **FS-011.3.48** When the command is OpenCode or Claude Code, RelayLM writes the agent's router settings into the private home, with the code of `autoconfig`, and never copies the user's own agent settings or logins. For Claude Code it also turns the PowerShell tool on. `autoconfig` on Windows prints the sandbox command for each agent it configured.
+- **FS-011.3.48** When the command is OpenCode or Claude Code, RelayLM passes the agent's router settings as variables, with the code of `autoconfig`. It writes no file, since the program can change its home. It never copies the user's own agent settings or logins. For Claude Code it also turns the PowerShell tool on. `autoconfig` on Windows prints the sandbox command for each agent it configured.
 - **FS-011.3.49** When Git for Windows is older than 2.98.0, RelayLM prints one note: Git Bash and shell hooks do not work in the sandbox, and a commit in a project with such a hook fails.
 
 ### Everything else
@@ -206,7 +206,7 @@ Files changed:
 - `src/relaylm/platform.py`: the Windows calls, through `ctypes` and `winreg` from the standard library: RAM, CPU name, disk kind, process creation time, unbuffered file open. No new dependency.
 - `src/relaylm/process.py` (new): start a detached process, tell whether it is ours, stop its tree. Colibrì and process mode share it; the POSIX code of `colibri.py` moves here unchanged.
 - `src/relaylm/engines.py` (new): the pinned archives with their SHA-256, download, check and extraction, and the servers as processes. `ensure_venv` in `src/relaylm/native.py` learns the `Scripts\` layout and installs LiteLLM.
-- `src/relaylm/sandbox.py` (new): the policy, the gate, the allow list and the launch. `src/relaylm/sandbox_relay.py` (new): the part that runs inside, standard library only.
+- `src/relaylm/sandbox.py` (new): the policy, the allow list and the launch. `src/relaylm/sandbox_gate.py` (new): the gate. `src/relaylm/sandbox_relay.py` (new): the part that runs inside, standard library only.
 - `src/relaylm/cloud/run.py`: `--sandbox`, through the one place that starts the child.
 - `src/relaylm/hardware/detector.py`, `src/relaylm/ami/profiler.py`: use the calls above.
 - `src/relaylm/container/runtime.py`, `container/vllm.py`: the owner label, foreign containers, GPU start errors, UTF-8 decoding; `build_llamacpp_args` takes host and port.
@@ -279,7 +279,7 @@ Automated, on the Windows CI job unless noted:
 - **FS-011.6.25** Verifies FS-011.3.43, FS-011.3.44. The first run creates `sandbox.yml` with every host that RelayLM's source and pinned images name, checked against them by a test. A listed host connects. An unlisted one, an IP address, and a listed name that resolves to `127.0.0.1` or `192.168.0.1` are refused and named at the end. An edited file is left as it is.
 - **FS-011.6.26** Verifies FS-011.3.45, FS-011.3.46. A chat with model `local` answers through the gate. `/key/generate` is refused. The environment and the files the program can read hold neither the router's key nor an AWS credential set outside. A pipe connection without the token is closed.
 - **FS-011.6.27** Verifies FS-011.3.37. `relaylm cloud run --sandbox -- python call_bedrock.py` gets a Converse reply from a fake router, the child's exit code comes back, and `--target direct --sandbox` is refused.
-- **FS-011.6.28** Verifies FS-011.3.48, FS-011.3.49. The private home gets the agent's router settings and the user's own files are unchanged. The note appears for Git 2.56.1 and not for 2.98.0.
+- **FS-011.6.28** Verifies FS-011.3.48, FS-011.3.49. The agent gets its router settings and the user's own files are unchanged. The note appears for Git 2.56.1 and not for 2.98.0.
 
 The sandbox tests need a Windows build that has MXC. If the CI runner's build lacks it, FS-011.6.23 and the container parts of the others move to the manual list, and the CI job says so.
 
@@ -341,3 +341,4 @@ When this spec is implemented, those items get a note that points here.
 - 2026-12-25: added the sandbox (FS-011.3.37 to FS-011.3.49), at the user's request.
 - 2026-12-26: while building the first pull request: only running foreign containers matter, and one model server at a time per container runtime (FS-011.3.13).
 - 2026-12-26: while building process mode: `-dev CUDA0` in place of a check of the log (FS-011.3.18), and `stop` ends all servers (FS-011.3.22).
+- 2026-12-26: while building the sandbox: more of the Git folder is locked (FS-011.3.41), model calls may not name a URL (FS-011.3.45), and agents get variables instead of files (FS-011.3.48).

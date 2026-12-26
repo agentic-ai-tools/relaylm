@@ -173,7 +173,7 @@ def install(
     files = []
     for archive in archives:
         file = downloads / archive.url.rsplit("/", 1)[1]
-        _download(archive, file, tell)
+        download(archive, file, tell)
         before += archive.size
         files.append(file)
     partial = target.with_name(target.name + ".partial")
@@ -190,7 +190,9 @@ def install(
     shutil.rmtree(downloads, ignore_errors=True)
 
 
-def _download(archive: Archive, file: Path, tell: Callable[[int], None]) -> None:
+def download(
+    archive: Archive, file: Path, tell: Callable[[int], None] = lambda done: None
+) -> None:
     """Get `archive`, going on where a broken download stopped; RuntimeError
     unless the file is exactly the pinned one."""
     problem = ""
