@@ -29,6 +29,7 @@ from relaylm.container.vllm import (
     running_context,
     server_port,
 )
+from relaylm.engines import PROCESS
 from relaylm.hardware.detector import detect
 from relaylm.models.registry import REGISTRY, ModelSpec
 
@@ -41,7 +42,10 @@ def _runtime() -> str | None:
     # The one setup saved: the router can only reach containers of its own runtime.
     from relaylm.config.loader import load_config
 
-    return detect_runtime(prefer=load_config().get("container_runtime"))
+    config = load_config()
+    if config.get("install") == "process":
+        return PROCESS
+    return detect_runtime(prefer=config.get("container_runtime"))
 
 
 @functools.cache
@@ -87,6 +91,8 @@ class ContainerBackend:
             return f"{self.name} does not run the {plan.policy} policy"
         if self._spec(arch) is None:
             return f"{self.name} runs registry models only"
+        if self.runtime == PROCESS and not self.llamacpp:
+            return "vLLM needs Docker or Podman on Windows"
         if self.runtime is None:
             if installed := next(
                 (rt for rt in ("podman", "docker") if shutil.which(rt)), None
@@ -184,7 +190,9 @@ class ContainerBackend:
             spec.name,
             served_id(self.endpoint()) or spec.name,
             self.endpoint(),
-            f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",  # the router's network
+            self.endpoint()
+            if self._manager.runtime == PROCESS
+            else f"http://{VLLM_ALIAS}:{CONTAINER_PORT}/v1",  # the router's network
             running_context(self._manager.runtime),
             spec.params_b,
             time.time(),

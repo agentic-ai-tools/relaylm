@@ -16,6 +16,7 @@ RelayLM's FS-010 release covers:
 - The `endpoints.json` registry that chooses those servers.
 - `relaylm stop`.
 - Colibrì as a native Windows process, reached from the router container (FS-011).
+- Process mode on Windows: llama.cpp and LiteLLM as processes of the user, downloaded by RelayLM (FS-011).
 
 Out of scope:
 
@@ -71,6 +72,11 @@ flowchart LR
 | I-3 | Colibrì on Windows | Information disclosure | A container outside the `relaylm` network reaches Colibrì on `127.0.0.1` through `host.docker.internal` and uses the model, which has no key | 2 | 2 | 4 Low | Listens on loopback only, so other machines cannot; Colibrì refuses every `Host` name but its own and the one RelayLM passes with `--allowed-host`, which stops web pages (DNS rebinding) but not a container; accepted for containers, which the user starts | relaylm maintainers | `test_windows_router_url_is_asked_from_the_container` |
 | E-2 | relaylm stop on Windows | Elevation of privilege | `stop` ends an unrelated process, and all it started, whose pid was recycled from Colibrì | 1 | 3 | 3 Low | The pid counts only with the creation time recorded at the start | relaylm maintainers | `test_stop_ignores_a_pid_that_is_not_coli`, `test_a_recycled_pid_is_not_ours_on_windows` |
 | E-3 | Starting `coli` on Windows | Elevation of privilege | A model path with `&` or `%` runs a command through `cmd.exe` | 1 | 4 | 4 Low | RelayLM runs the `coli` script with its own Python and an argument list, never `coli.cmd` | relaylm maintainers | `test_odd_model_path_arrives_unchanged` |
+| T-2 | llama.cpp download | Tampering | A changed release archive or a broken connection makes RelayLM run another program as the user | 1 | 5 | 5 Low | HTTPS; each archive's SHA-256 is fixed in the source and checked before unpacking; paths that leave the folder are refused; a failed check installs nothing | relaylm maintainers | `test_a_bad_archive_installs_nothing` |
+| T-3 | LiteLLM from PyPI | Tampering | A malicious release of a LiteLLM dependency runs as the user, with the provider keys in its environment; no container holds it | 1 | 5 | 5 Low | LiteLLM's own version is pinned; its environment is separate from RelayLM's; its dependencies resolve at install time, accepted as with `--native` on Linux; container mode stays available | relaylm maintainers | |
+| I-4 | Process mode servers | Information disclosure | llama.cpp, which has no key, or the router is reachable from other machines | 1 | 3 | 3 Low | Both get `--host 127.0.0.1`, and variables of the user's shell that could change it do not reach them | relaylm maintainers | `test_llamacpp_listens_on_loopback_and_needs_its_gpu`, `test_a_server_gets_a_clean_environment` |
+| I-5 | Process mode environment | Information disclosure | Keys of the user's shell or of a project's `.env` reach a server and its logs | 2 | 3 | 6 Medium | Servers get a fixed list of variables, and run in the config directory, where LiteLLM finds no project `.env`; keys are never in arguments | relaylm maintainers | `test_a_server_gets_a_clean_environment` |
+| S-2 | Process mode ports | Spoofing | Another program already listens on the model or router port, and RelayLM takes it for its server | 2 | 3 | 6 Medium | The port must be free, or held by our recorded process, before a start | relaylm maintainers | `test_a_port_another_program_holds` |
 | R-1 | Router build | Repudiation | Nobody can tell which server answered a prompt after a dead endpoint was dropped | 2 | 1 | 2 Low | Accepted: each build prints the endpoints it dropped; the router logs the model name of each call | relaylm maintainers | |
 
 ## STRIDE-AI
@@ -96,4 +102,5 @@ flowchart LR
 ## Review
 
 - 2026-12-26: added Colibrì on native Windows (FS-011): I-3, E-2 and E-3.
+- 2026-12-26: added process mode on Windows (FS-011): T-2, T-3, I-4, I-5 and S-2.
 - 2026-12-20: first model, scoped to FS-010. Not yet reviewed by a second person; pull request to follow.

@@ -22,11 +22,17 @@ if sys.platform == "win32":
     _k32.GetProcessTimes.argtypes = [
         wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4
     ]  # fmt: skip
+    # Inherited by what we start: a missing DLL ends a server that has no window,
+    # and does not leave it waiting behind an error dialog.
+    _k32.SetErrorMode(0x1 | 0x2)  # FAILCRITICALERRORS, NOGPFAULTERRORBOX
     _QUERY_AND_WAIT = 0x1000 | 0x00100000  # QUERY_LIMITED_INFORMATION, SYNCHRONIZE
     _WAIT_TIMEOUT = 0x102
 
     def start(
-        args: Sequence[str], log: BinaryIO, env: Mapping[str, str]
+        args: Sequence[str],
+        log: BinaryIO,
+        env: Mapping[str, str],
+        cwd: Path | None = None,
     ) -> "subprocess.Popen[bytes]":
         """Start `args` with its output in `log`; it outlives this command and
         its terminal."""
@@ -41,6 +47,7 @@ if sys.platform == "win32":
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
                 env=dict(env),
+                cwd=cwd,
                 creationflags=flags | more,
             )
 
@@ -81,7 +88,10 @@ if sys.platform == "win32":
 else:
 
     def start(
-        args: Sequence[str], log: BinaryIO, env: Mapping[str, str]
+        args: Sequence[str],
+        log: BinaryIO,
+        env: Mapping[str, str],
+        cwd: Path | None = None,
     ) -> "subprocess.Popen[bytes]":
         """Start `args` with its output in `log`; it outlives this command and
         its terminal."""
@@ -92,6 +102,7 @@ else:
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             env=dict(env),
+            cwd=cwd,
             start_new_session=True,
         )
 
