@@ -1776,6 +1776,11 @@ def fit(
         return
 
     _print_fit(rows, failures, space, folder, min_tps, winner, unknown, fit_winner)
+    cap = topo.gpus[0].compute_cap if topo.gpus else None
+    for engine, _ in engines:
+        gpu_note = getattr(engine, "gpu_note", None)
+        if gpu_note and (note := gpu_note(cap)):
+            typer.echo(f"Note: {note}")
     if start:
         chosen = winner or unknown
         if unknown and not winner:
@@ -2026,7 +2031,7 @@ def _no_backend(name: str, reasons: dict[str, str]) -> None:
     typer.echo(f"No backend can run {name}:", err=True)
     typer.echo("\n".join(f"  {n}: {r}" for n, r in reasons.items()), err=True)
     if any("coli was not found" in r for r in reasons.values()):
-        typer.echo(f"Install Colibrì with: {colibri.INSTALL_COMMAND}", err=True)
+        typer.echo(colibri.install_help(), err=True)
 
 
 def _turn_costs(before: Any, after: Any) -> dict[str, float]:

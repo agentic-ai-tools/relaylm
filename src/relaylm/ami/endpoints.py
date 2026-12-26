@@ -9,7 +9,9 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
+from relaylm import process
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.httpcheck import UNANSWERED
 
@@ -27,6 +29,7 @@ class InferenceEndpoint:
     pid: int | None = None
     container_id: str | None = None  # only a container fit --start created
     runtime: str | None = None  # the program running that container
+    pid_started: int | None = None  # when `pid` was created; Windows only
 
 
 def _file() -> Path:
@@ -44,13 +47,20 @@ def load() -> list[InferenceEndpoint]:
         return []
 
 
+def _record(ep: InferenceEndpoint) -> dict[str, Any]:
+    record = asdict(ep)
+    if ep.pid_started is None:
+        del record["pid_started"]  # an older version would reject the registry
+    return record
+
+
 def _save(records: Iterable[InferenceEndpoint]) -> None:
     path = _file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump([asdict(r) for r in records], f, indent=2)
+            json.dump([_record(r) for r in records], f, indent=2)
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)
@@ -80,11 +90,20 @@ def live(
     records: Iterable[InferenceEndpoint], pid_ok: Callable[[int], bool]
 ) -> tuple[list[InferenceEndpoint], list[InferenceEndpoint]]:
     """(records still serving their model, the rest); a record with a pid also
-    needs that process to still be its server, so a recycled pid is never ours."""
+    needs that process to still be its server, so a recycled pid is never ours:
+    by its creation time where there is one, else as `pid_ok` says."""
+
+    def same(r: InferenceEndpoint) -> bool:
+        if r.pid is None:
+            return True
+        if r.pid_started is not None:
+            return process.started_at(r.pid) == r.pid_started
+        return pid_ok(r.pid)
+
     kept: list[InferenceEndpoint] = []
     dropped: list[InferenceEndpoint] = []
     for r in records:
-        up = served_id(r.host_url) == r.model_id and (r.pid is None or pid_ok(r.pid))
+        up = served_id(r.host_url) == r.model_id and same(r)
         (kept if up else dropped).append(r)
     return kept, dropped
 

@@ -18,6 +18,8 @@ PullProgress = Callable[[int, int, float], None]
 MANAGED_LABEL = "relaylm.managed"
 CONFIG_LABEL = "relaylm.config"
 OWNER_LABEL = "relaylm.owner"
+# This machine, as a container on Windows names it: Docker, then Podman.
+_HOST_NAMES = ("host.docker.internal", "host.containers.internal")
 
 
 def _call(
@@ -156,7 +158,7 @@ def run_container(
             cmd.extend(["--label", f"{k}={v}"])
     # Behind a proxy, model downloads and cloud calls go through it, and
     # the router still reaches the model container directly.
-    env = {**proxy_env(os.environ, ["relaylm-vllm"]), **(env or {})}
+    env = {**proxy_env(os.environ, ["relaylm-vllm", *_HOST_NAMES]), **(env or {})}
     if env:
         # Pass names only; values travel via the child's environment so
         # secrets like HF_TOKEN never show up in `ps` output.
@@ -454,6 +456,32 @@ def _run_idempotent(cmd: list[str]) -> None:
 
 def ensure_network(runtime: str, name: str) -> None:
     _run_idempotent([runtime, "network", "create", name])
+
+
+def host_name(runtime: str) -> str:
+    """This machine, as a container of `runtime` names it on Windows."""
+    return _HOST_NAMES[Path(runtime).stem == "podman"]
+
+
+def host_url(runtime: str, port: int) -> tuple[str | None, str | None]:
+    """The URL at which our router's container reaches a server on this
+    machine's loopback, asked from inside it; or why it cannot (Docker Desktop
+    and Podman's machine forward these names to the host)."""
+    url = f"http://{host_name(runtime)}:{port}/v1"
+    code = "import sys, urllib.request as r; r.urlopen(sys.argv[1], timeout=10)"
+    try:
+        routers = list_managed_containers(runtime, label=f"{MANAGED_LABEL}=router")
+        up = [cid for cid, state, _ in routers if state == "running"]
+        if not up:
+            return None, "the router is not running; run `relaylm setup` first"
+        cmd = [runtime, "exec", up[0], "python", "-c", code, f"{url}/models"]
+        asked = _call(cmd, 30)
+    except RuntimeError as exc:
+        return None, str(exc)
+    if asked.returncode != 0:
+        lines = asked.stderr.strip().splitlines()
+        return None, f"no answer at {url} from its container: {(lines or [''])[-1]}"
+    return url, None
 
 
 def network_gateway(runtime: str, name: str) -> str | None:
