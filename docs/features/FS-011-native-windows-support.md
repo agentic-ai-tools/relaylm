@@ -158,7 +158,7 @@ Two results shaped the design. MXC's own proxy setting also blocks the container
 - **FS-011.3.31** When the engine of a model's family is not built and the installed Colibrì is a release archive, which has no `Makefile`, `configure` refuses with a message naming the archive that has it. `coli build` runs only in a source checkout.
 - **FS-011.3.32** On Windows Colibrì always binds `127.0.0.1`. Its `router_url` is:
   - in process mode, its `host_url`;
-  - with a container router, `http://host.docker.internal:8001/v1` on Docker and `http://host.containers.internal:8001/v1` on Podman. RelayLM asks for `/v1/models` at that address from inside the router container first. If that fails, `router_url` is `None` and `fit --start` gives the reason, as in FS-010.3.4.
+  - with a container router, `http://host.docker.internal:8001/v1` on Docker and `http://host.containers.internal:8001/v1` on Podman. RelayLM asks for `/v1/models` at that address from inside the router container first. If that fails, `router_url` is `None` and `fit --start` gives the reason, as in FS-010.3.4. Colibrì refuses `Host` headers it does not know, so it is started with `--allowed-host` and that one name.
 
 ### Sandbox
 

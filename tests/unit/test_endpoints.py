@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -60,3 +61,20 @@ def test_live_keeps_answering_coli_and_drops_the_rest(monkeypatch):
     )
     assert kept == [alive]
     assert dropped == [dead, recycled, renamed]
+
+
+# FS-011.6.10
+def test_a_recycled_pid_is_not_ours_on_windows(monkeypatch):
+    monkeypatch.setattr(endpoints, "served_id", lambda url: "org/Big")
+    monkeypatch.setattr(endpoints.process, "started_at", lambda pid: 500)
+    ours = replace(ep(pid=11), pid_started=500)
+    recycled = replace(ep(port=8002, pid=11), pid_started=400)
+    kept, dropped = endpoints.live([ours, recycled], pid_ok=lambda pid: True)
+    assert (kept, dropped) == ([ours], [recycled])
+
+
+def test_an_older_version_can_read_the_registry(registry):
+    endpoints.register(ep())
+    assert "pid_started" not in registry.read_text()
+    endpoints.register(replace(ep(pid=11), pid_started=500))
+    assert endpoints.load()[0].pid_started == 500
