@@ -30,6 +30,13 @@ Thank you for your interest in contributing to RelayLM! This guide will help you
    relaylm --help
    ```
 
+### Developing on Windows
+
+The `uv`, `pytest`, `ruff` and `mypy` commands below work in PowerShell and in Git
+Bash. Install Git for Windows. Tests that need POSIX are skipped, and the sandbox's
+container tests run only on a Windows that has MXC, so say in the pull request
+whether they ran.
+
 ### Developing on Windows (WSL2)
 
 Use a WSL2 Ubuntu (or compatible) distro. Clone the repo into the Linux
@@ -70,7 +77,8 @@ the code you changed uses:
 
 [Colibrì](https://github.com/JustVugg/colibri) is the out-of-core engine
 behind `relaylm fit`'s disk-streaming plans. RelayLM never installs it, so
-install it yourself, on Linux or in WSL2 (not native Windows).
+install it yourself, on Linux or in WSL2. For native Windows, see the
+[guide](docs/guide.md#colibrì).
 
 Colibrì needs Python 3.10 or newer, because `coli` runs the first `python3`
 on `PATH` and many distros ship an older one, and a C compiler, because

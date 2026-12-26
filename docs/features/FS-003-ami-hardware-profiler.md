@@ -34,7 +34,7 @@ Original prompt: [FS-002 prompt](prompts/FS-002.md).
 - Non-NVIDIA GPUs (AMD, Intel, Apple). They appear as no GPU, as today in `detect()`. Deferred.
 - Measuring GPU memory bandwidth. It comes from a lookup, tagged `nominal`.
 - Any change to `detect()` or `HardwareProfile`.
-- Native Windows (not WSL2). Disk type and disk speed come back `unknown` there, so out-of-core streaming is off. Native Windows support gets its own spec.
+- Native Windows (not WSL2). Disk type and disk speed come back `unknown` there, so out-of-core streaming is off. Since then, [FS-011](FS-011-native-windows-support.md) added native Windows.
 
 ## 3. Requirements
 
