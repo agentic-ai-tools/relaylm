@@ -333,7 +333,7 @@ None. In behaviour, this spec replaces on Windows:
 - The `/proc` checks of FS-006.3.6 and FS-010.3.7.
 - The gateway address of FS-010.3.4.
 
-When this spec is implemented, those items get a note that points here.
+Those items have a note that points here.
 
 ## 10. Changelog
 
@@ -342,3 +342,4 @@ When this spec is implemented, those items get a note that points here.
 - 2026-12-26: while building the first pull request: only running foreign containers matter, and one model server at a time per container runtime (FS-011.3.13).
 - 2026-12-26: while building process mode: `-dev CUDA0` in place of a check of the log (FS-011.3.18), and `stop` ends all servers (FS-011.3.22).
 - 2026-12-26: while building the sandbox: more of the Git folder is locked (FS-011.3.41), model calls may not name a URL (FS-011.3.45), and agents get variables instead of files (FS-011.3.48).
+- 2026-12-26: documentation written. Open: the manual checks FS-011.6.16 to 6.20 and 6.29, of which vLLM needs a GPU of 24 GB or more.

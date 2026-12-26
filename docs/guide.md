@@ -25,7 +25,7 @@
 | RAM | 8 GB (16 GB recommended for larger models) |
 | CPU | 4 cores |
 | Disk | 10 GB free for model storage |
-| Container Runtime | Podman or Docker |
+| Container Runtime | Podman or Docker; optional on Windows |
 
 ### GPU Recommendations
 
@@ -56,7 +56,7 @@ nproc
 nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits
 ```
 
-On WSL2, use the same Linux commands inside the distro. `nvidia-smi` works
+On Windows, `relaylm setup` prints all of this. On WSL2, use the same Linux commands inside the distro. `nvidia-smi` works
 when the Windows-side NVIDIA CUDA on WSL driver is installed.
 
 ---
@@ -95,10 +95,35 @@ relaylm --help
 You should see the list of available commands, starting with `setup`, `fit`,
 `bench` and `stop`.
 
+### Windows
+
+RelayLM runs natively on Windows 11, with CUDA on NVIDIA GPUs. In PowerShell,
+[install uv](https://docs.astral.sh/uv/getting-started/installation/), then:
+
+```powershell
+uv tool install relaylm
+relaylm setup
+```
+
+For a GPU, install the current
+[NVIDIA driver](https://www.nvidia.com/drivers); no CUDA toolkit is needed.
+
+| You have | What runs |
+|---|---|
+| Docker Desktop or Podman, running | Containers, as on Linux. vLLM serves on GPUs with 24 GB of VRAM or more |
+| Neither | llama.cpp and LiteLLM as [Windows processes](#without-containers-windows) |
+
+`relaylm setup --team` needs Docker or Podman. If RelayLM also runs in WSL2 on the
+same Docker Desktop, setup asks before it replaces those containers. To keep both,
+give one of them [other ports](#custom-port).
+
+To run agents, tests or evals with less of the PC in reach, see the
+[Sandbox](#sandbox-windows).
+
 ### Windows (WSL2)
 
-Native Windows Python is not supported. Install and run RelayLM inside a WSL2
-Linux distro on Windows 10 22H2+ or Windows 11.
+RelayLM also runs inside a WSL2 Linux distro on Windows 10 22H2+ or Windows 11.
+Choose it when your projects live in the distro.
 
 1. **Enable WSL2 and install Ubuntu** (Windows PowerShell, as administrator):
 
@@ -530,7 +555,7 @@ missing, or its files do not fully describe it. `fit --json` has this as
 Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
-under `/mnt/c` in WSL2. Native Windows is not supported yet.
+under `/mnt/c` in WSL2.
 
 `relaylm fit --start` then starts the largest useful model on the backend and
 placement `fit` printed for it (on a tie between backends, vLLM, then
@@ -834,8 +859,7 @@ and access to gated models (e.g. some Llama and Mistral releases).
      echo 'export HF_TOKEN=hf_xxx...' >> ~/.bashrc
      ```
 
-   - **Windows PowerShell** (only relevant if you ever run RelayLM
-     natively on Windows — currently unsupported, see WSL2 above):
+   - **Windows PowerShell**:
 
      ```powershell
      $env:HF_TOKEN = "hf_xxx..."
@@ -843,11 +867,10 @@ and access to gated models (e.g. some Llama and Mistral releases).
      setx HF_TOKEN "hf_xxx..."
      ```
 
-   On WSL2, set the variable **inside the distro**, not in PowerShell —
-   `relaylm setup` runs inside WSL2, and PowerShell env vars do not
-   propagate unless `WSLENV` is configured.
+   For RelayLM in WSL2, set the variable **inside the distro**: PowerShell's
+   variables do not reach it unless `WSLENV` is configured.
 
-4. **Run `relaylm setup`** — the token is forwarded to the vLLM container
+4. **Run `relaylm setup`** — the token is forwarded to the model server
    automatically. If you omit `--yes`, you will be prompted interactively
    if the env var is not set.
 
@@ -1399,11 +1422,11 @@ your agents may run as well.
 **Symptom**: after a restart, your agent or `relaylm cloud run` can't reach
 the router (`Connection refused`, or "router is not answering").
 
-**Cause**: RelayLM's containers don't restart by themselves. They stay
+**Cause**: RelayLM's servers don't restart by themselves. They stay
 stopped after a reboot, a crash, or a container runtime restart.
 
 **Solution**: make sure the container runtime is running (on Windows, start
-Docker Desktop), then run setup again:
+Docker Desktop, if you use it), then run setup again:
 
 ```bash
 relaylm setup --yes          # developer machine
@@ -1411,7 +1434,7 @@ relaylm cloud setup --yes    # if you use only the local cloud stack
 relaylm setup --team --yes   # team server installed with containers
 ```
 
-Setup starts new containers with your saved settings (ports, container
+Setup starts new servers with your saved settings (ports, container
 runtime and, with `--team`, the listen address):
 
 - **Model files**: they are cached in `~/.cache/huggingface`, so nothing is

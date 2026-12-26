@@ -11,13 +11,13 @@
 
 **Local AI routing infrastructure — one command to bootstrap your environment.**
 
-RelayLM auto-detects your hardware (RAM, CPU, GPU), selects appropriate models from Hugging Face, starts an inference server via Podman or Docker (vLLM on GPUs with 24 GB of VRAM or more, llama.cpp otherwise, including laptops with no GPU at all), and configures cloud provider fallback and coding agents — all with a single command.
+RelayLM auto-detects your hardware (RAM, CPU, GPU), selects appropriate models from Hugging Face, starts an inference server via Podman or Docker, or as a Windows process (vLLM on GPUs with 24 GB of VRAM or more, llama.cpp otherwise, including laptops with no GPU at all), and configures cloud provider fallback and coding agents — all with a single command.
 
 ## Prerequisites
 
 - **Python 3.11** or later
-- **Podman** or **Docker** (container runtime)
-- **Windows users**: install inside a WSL2 distro — see [Running on Windows (WSL2)](docs/guide.md#windows-wsl2).
+- **Podman** or **Docker** (container runtime). Optional on Windows
+- **Windows users**: RelayLM runs natively, with CUDA — see [Windows](docs/guide.md#windows). WSL2 works too.
 - *(Optional)* Set `HF_TOKEN` for faster, rate-limit-free model downloads — see [Hugging Face Token](docs/guide.md#hugging-face-token-optional).
 
 ## Install
@@ -86,6 +86,7 @@ router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)
 - [Provider Configuration](docs/guide.md#provider-configuration) — Add Anthropic or OpenAI as cloud fallback
 - [Agent Setup](docs/guide.md#agent-configuration) — Auto-configure Claude Code and OpenCode
 - [Local Cloud Stack](docs/guide.md#local-cloud-stack) — Answer an app's Bedrock calls with the local model in development and tests
+- [Sandbox](docs/guide.md#sandbox-windows) — Run agents, tests and evals on Windows with little of the PC in reach
 - [Contributing](CONTRIBUTING.md) — Development workflow and how to contribute
 
 ## Commands
@@ -94,7 +95,8 @@ router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)
 |---------|-------------|
 | `relaylm setup` | Bootstrap the local AI routing environment |
 | `relaylm fit` | The largest useful model this machine can run, and how fast; `--start` starts it |
-| `relaylm stop [backend]` | Stop the servers `fit --start` started, and route without them |
+| `relaylm stop [backend]` | Stop the servers `fit --start` started, and route without them. Without containers, stop all |
+| `relaylm sandbox -- <cmd>` | Run a program with little of the PC in reach (Windows) |
 | `relaylm bench` | Measure time to first token and decode speed of a running server |
 | `relaylm telemetry clear` | Delete the log of measured speeds |
 | `relaylm info` | Print version, package location, git SHA and platform |
