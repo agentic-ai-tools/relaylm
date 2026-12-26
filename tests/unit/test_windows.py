@@ -160,8 +160,11 @@ def test_odd_characters_never_stop_the_output() -> None:
 
 
 # FS-011.6.6
-def test_signature_is_the_one_from_before() -> None:
+def test_signature_is_the_one_from_before(monkeypatch) -> None:
     from relaylm.container import vllm
+
+    # An earlier test may have left the bypass list the CLI sets.
+    monkeypatch.setattr(vllm.netproxy, "signature", lambda env: "")
     from relaylm.models.registry import find
 
     spec = find("Qwen/Qwen3-8B")
