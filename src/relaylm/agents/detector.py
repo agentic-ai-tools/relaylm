@@ -412,8 +412,16 @@ def run_autoconfig(
             else "\nNo backup needed (new config created)."
         )
         changes_label = "Changes made to relaylm config:"
+        contained = "".join(
+            f"  relaylm sandbox -- {command}\n"
+            for name, command in (("opencode", "opencode"), ("claude-code", "claude"))
+            if sys.platform == "win32"
+            and any(r.agent == name and r.status != "failed" for r in agent_results)
+        )
         footer = (
-            "\nTo test:\n"
+            (f"\nTo run it with little of this PC in reach:\n{contained}")
+            * bool(contained)
+            + "\nTo test:\n"
             "  relaylm providers list\n\n"
             "To revert:\n"
             "  relaylm autoconfig revert"

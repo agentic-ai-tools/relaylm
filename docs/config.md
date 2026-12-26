@@ -158,6 +158,8 @@ holds a key, prompt or reply.
 | `telemetry.jsonl` | `fit --start`, `bench` | Measured speeds; `relaylm telemetry clear` deletes it. See [Measured speed](guide.md#measured-speed) |
 | `colibri.log` | `fit --start` | Colibrì's server output |
 | `colibri/` | `fit` | Colibrì folders that `coli import` made from GGUF files |
+| `sandbox.yml` | `relaylm sandbox` (Windows) | Hosts that sandboxed programs may reach. Yours to edit |
+| `sandbox/`, `sandbox.log` | `relaylm sandbox` (Windows) | A private home for each project, and the refused hosts |
 | `backups/` | `setup`, `providers`, `autoconfig` | Copies of `config.yml` and agent config files from before RelayLM changed them |
 
 ## Example: Full Configuration with Multiple Providers
