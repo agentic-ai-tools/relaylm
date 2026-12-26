@@ -92,7 +92,9 @@ def _sso_login_live(settings: Mapping[str, str], home: Path) -> bool:
     key = settings.get("sso_session") or settings.get("sso_start_url", "")
     name = hashlib.sha1(key.encode()).hexdigest() + ".json"  # botocore's name
     try:
-        token = json.loads((home / ".aws" / "sso" / "cache" / name).read_text())
+        token = json.loads(
+            (home / ".aws" / "sso" / "cache" / name).read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return False
     if not isinstance(token, dict):

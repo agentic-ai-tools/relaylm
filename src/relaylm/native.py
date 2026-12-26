@@ -33,7 +33,9 @@ LITELLM_VERSION = ROUTER_IMAGE.rsplit(":v", 1)[1]
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=True, capture_output=True, text=True)
+    return subprocess.run(
+        cmd, check=True, capture_output=True, encoding="utf-8", errors="replace"
+    )
 
 
 def preflight() -> None:
@@ -53,7 +55,7 @@ def saved_env(name: str) -> str | None:
     for path in (ETC / "vllm.env", ETC / "env"):
         if not path.exists():
             continue
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             key, _, value = line.partition("=")
             if key == name:
                 return value
@@ -139,12 +141,12 @@ def env_file(env: dict[str, str]) -> str:
 
 def _write(path: Path, text: str, mode: int) -> bool:
     """Write if different; return True when the file changed."""
-    if path.exists() and path.read_text() == text:
+    if path.exists() and path.read_text(encoding="utf-8") == text:
         os.chmod(path, mode)
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
     os.chmod(path, mode)  # file may predate this run with looser bits
     return True
@@ -156,7 +158,11 @@ def _installed(venv: Path, package: str) -> str | None:
         return None
     code = f"import importlib.metadata as m; print(m.version({package!r}))"
     result = subprocess.run(
-        [str(python), "-c", code], check=False, capture_output=True, text=True
+        [str(python), "-c", code],
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return result.stdout.strip() if result.returncode == 0 else None
 
@@ -204,7 +210,9 @@ def _ensure_user() -> None:
 
 def _restarts(unit: str) -> int:
     cmd = ["systemctl", "show", "-p", "NRestarts", "--value", unit]
-    out = subprocess.run(cmd, check=False, capture_output=True, text=True).stdout
+    out = subprocess.run(
+        cmd, check=False, capture_output=True, encoding="utf-8", errors="replace"
+    ).stdout
     return int(out.strip()) if out.strip().isdigit() else 0
 
 

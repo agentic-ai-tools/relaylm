@@ -1,17 +1,23 @@
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from pathlib import Path
 
+from relaylm.config.loader import owner_id
 from relaylm.netproxy import proxy_env
 
 PullProgress = Callable[[int, int, float], None]
 
 MANAGED_LABEL = "relaylm.managed"
 CONFIG_LABEL = "relaylm.config"
+OWNER_LABEL = "relaylm.owner"
 
 
 def _call(
@@ -21,7 +27,12 @@ def _call(
     answers, as callers already report that."""
     try:
         return subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, env=env
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
@@ -38,7 +49,11 @@ def _works(name: str) -> bool:
         return False
     try:
         result = subprocess.run(
-            [path, "info"], capture_output=True, text=True, timeout=10
+            [path, "info"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return False
@@ -65,7 +80,8 @@ def runtime_limits(runtime: str) -> tuple[float | None, int | None]:
         out = subprocess.run(
             [runtime, "info", "--format", fmt],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         ).stdout.split()
         return round(int(out[0]) / 1024**3, 1), int(out[1])
@@ -79,7 +95,8 @@ def image_exists(runtime: str, image: str) -> bool:
         result = subprocess.run(
             [runtime, "image", "inspect", image],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         return result.returncode == 0
@@ -93,7 +110,8 @@ def image_id(runtime: str, image: str) -> str | None:
         result = subprocess.run(
             [runtime, "image", "inspect", "--format", "{{.Id}}", image],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -150,26 +168,131 @@ def run_container(
     return _call(cmd, 300, {**os.environ, **env})
 
 
-def list_managed_containers(
-    runtime: str, label: str = f"{MANAGED_LABEL}=true"
-) -> list[tuple[str, str, str]]:
-    """List managed containers as (id, status, config_signature) tuples.
+@dataclass(frozen=True)
+class Foreign:
+    """A running container of another RelayLM install on this runtime."""
+
+    id: str
+    role: str  # the managed label: "true" for a model server, "router"
+    image: str
+    mount: str  # the host path that shows whose it is; "" when only the label does
+    ports: tuple[int, ...]
+
+    def __str__(self) -> str:
+        where = f", uses {self.mount}" if self.mount else ""
+        return f"{self.id} ({self.image}{where})"
+
+
+def _outside_home(bind: str) -> str | None:
+    """The host path of a bind mount when it is outside this user's home."""
+    found = re.match(r"([A-Za-z]:[\\/][^:]*|[^:]*):", bind)
+    host = found[1] if found else bind
+    if not re.match(r"[A-Za-z]:|/", host):
+        return None  # a named volume
+    home = os.path.normcase(str(Path.home())).replace("\\", "/").rstrip("/")
+    path = os.path.normcase(host).replace("\\", "/")
+    return None if path == home or path.startswith(home + "/") else host
+
+
+def _foreign_mount(runtime: str, container_id: str) -> str | None:
+    """A host path outside this home that an unlabelled container mounts."""
+    result = _call(
+        [runtime, "inspect", "--format", "{{json .HostConfig.Binds}}", container_id],
+        30,
+    )
+    if result.returncode != 0:
+        if any(g in result.stderr.lower() for g in _GONE):
+            return None
+        raise RuntimeError(f"`{runtime} inspect` failed: {result.stderr.strip()}")
+    try:
+        binds = json.loads(result.stdout.strip() or "null") or []
+    except json.JSONDecodeError:
+        return None
+    return next(filter(None, map(_outside_home, map(str, binds))), None)
+
+
+def _managed(
+    runtime: str, label: str
+) -> tuple[list[tuple[str, str, str]], list[Foreign]]:
+    """(our containers, those of other installs that are not stopped).
 
     Raises RuntimeError when the runtime cannot tell: "no containers" would
     make the caller start a second server on a port in use.
     """
-    fmt = '{{.ID}}|{{.State}}|{{.Label "' + CONFIG_LABEL + '"}}'
+    labels = (
+        f'{{{{.Label "{n}"}}}}' for n in (CONFIG_LABEL, MANAGED_LABEL, OWNER_LABEL)
+    )
+    fmt = "|".join(["{{.ID}}", "{{.State}}", *labels, "{{.Image}}", "{{.Ports}}"])
     cmd = [runtime, "ps", "-a", "--filter", f"label={label}", "--format", fmt]
     result = _call(cmd, 30)
     if result.returncode != 0:
         raise RuntimeError(f"`{runtime} ps` failed: {result.stderr.strip()}")
-    out: list[tuple[str, str, str]] = []
+    ours: list[tuple[str, str, str]] = []
+    theirs: list[Foreign] = []
+    me = owner_id()
     for raw in result.stdout.splitlines():
         parts = raw.strip().split("|")
-        if len(parts) < 3 or not parts[0]:
+        if len(parts) < 7 or not parts[0]:
             continue
-        out.append((parts[0], parts[1], parts[2]))
-    return out
+        cid, state, signature, role, owner, image, ports = parts[:7]
+        mount = "" if owner else _foreign_mount(runtime, cid)
+        if owner == me or mount is None:
+            ours.append((cid, state, signature))
+        elif state not in ("exited", "dead", "created"):
+            published = tuple(int(p) for p in re.findall(r":(\d+)->", ports))
+            theirs.append(Foreign(cid, role, image, mount, published))
+    return ours, theirs
+
+
+def list_managed_containers(
+    runtime: str, label: str = f"{MANAGED_LABEL}=true"
+) -> list[tuple[str, str, str]]:
+    """This install's containers as (id, status, config_signature) tuples."""
+    return _managed(runtime, label)[0]
+
+
+def foreign_containers(runtime: str, label: str = MANAGED_LABEL) -> list[Foreign]:
+    """Containers another RelayLM install runs here, such as one in WSL2."""
+    return _managed(runtime, label)[1]
+
+
+def check_foreign(
+    runtime: str, port: int, *, models: bool, agreed: Collection[str] = ()
+) -> None:
+    """RuntimeError naming the container of another install that is in the way:
+    any on `port`, and for a model server any other one, since the router finds
+    both under one name. Those in `agreed` are about to be replaced."""
+    for c in foreign_containers(runtime):
+        if c.id not in agreed and (port in c.ports or models and c.role == "true"):
+            what = f"port {port} is held by" if port in c.ports else "there is already"
+            raise RuntimeError(
+                f"{what} a container of another RelayLM install: {c}. Stop it "
+                "there, or run `relaylm setup` here to replace it."
+            )
+
+
+def gpu_help(runtime: str, stderr: str) -> str:
+    """How to give `runtime` the GPU, when that is why a container did not
+    start on Windows; else ""."""
+    text = stderr.lower()
+    marks = ("cdi device", "nvidia.com/gpu", "device driver", "nvidia-container")
+    if sys.platform != "win32" or not any(m in text for m in marks):
+        return ""
+    if runtime == "podman":
+        return (
+            "\nPodman's machine has no NVIDIA support yet. Run `podman machine ssh`, "
+            "then in it:\n"
+            "  curl -sL https://nvidia.github.io/libnvidia-container/stable/rpm/"
+            "nvidia-container-toolkit.repo | sudo tee "
+            "/etc/yum.repos.d/nvidia-container-toolkit.repo\n"
+            "  sudo dnf install -y nvidia-container-toolkit\n"
+            "  sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+        )
+    return (
+        "\nDocker Desktop cannot use the GPU: turn on Settings > General > "
+        "'Use the WSL 2 based engine', update the NVIDIA driver, and run "
+        "`wsl --update`."
+    )
 
 
 def ensure_image(
@@ -207,7 +330,8 @@ def pull_image(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -241,7 +365,8 @@ def container_args(runtime: str, container_id: str) -> list[str]:
         result = subprocess.run(
             [runtime, "inspect", "--format", "{{json .Args}}", container_id],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if result.returncode == 0:
@@ -264,7 +389,8 @@ def container_status(runtime: str, container_id: str) -> str:
                 container_id,
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if result.returncode == 0:
@@ -284,7 +410,8 @@ def container_logs(runtime: str, container_id: str, lines: int) -> str:
             [runtime, "logs", "--tail", str(lines), container_id],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -341,7 +468,8 @@ def network_gateway(runtime: str, name: str) -> str | None:
         result = subprocess.run(
             [runtime, "network", "inspect", "--format", fmt, name],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
     except (subprocess.TimeoutExpired, OSError):

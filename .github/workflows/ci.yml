@@ -83,6 +83,36 @@ jobs:
       - name: Run pytest
         run: uv run pytest --cov=src/ --cov-report=term-missing
 
+  tests-windows:
+    name: "Gate: Tests (Windows)"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Create virtual environment
+        run: uv venv --python ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: uv pip install ".[dev]"
+      - name: Run unit tests
+        shell: bash
+        run: |
+          # Four at once, as in WSL2 below: the tests mostly wait on servers.
+          pids=()
+          for i in 0 1 2 3; do
+            find tests/unit -name 'test_*.py' | sort | awk "NR % 4 == $i" |
+              xargs uv run --no-sync pytest -q -rs --durations=3 > "shard$i.log" 2>&1 &
+            pids+=($!)
+          done
+          failed=0
+          for i in 0 1 2 3; do
+            wait "${pids[$i]}" || failed=1
+            cat "shard$i.log"
+          done
+          exit $failed
+
   tests-wsl2:
     name: "Gate: Tests (Windows WSL2)"
     runs-on: windows-latest

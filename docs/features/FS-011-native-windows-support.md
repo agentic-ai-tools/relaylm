@@ -119,8 +119,8 @@ Two results shaped the design. MXC's own proxy setting also blocks the container
   RelayLM never falls back to the CPU silently.
 - **FS-011.3.12** Every container RelayLM creates, on any system, carries the label `relaylm.owner`, an id made once and kept in `owner-id` in the config directory. The label is not part of the configuration signature, so running containers are not recreated.
 - **FS-011.3.13** A managed container belongs to another install when its `relaylm.owner` differs from ours, or when it has no such label and mounts a host path outside this user's home. For such containers:
-  - `setup` names each one with its image and the path it mounts, and asks before it replaces them. `--yes` agrees. A refusal changes nothing and exits 1.
-  - `fit --start`, `stop` and `providers add` never stop, replace or register them. When one holds a port they need, they say which.
+  - `setup` names each one that is running with its image and the path it mounts, and asks before it replaces them. A stopped one is in nobody's way and is left alone. `--yes` agrees. A refusal changes nothing and exits 1.
+  - `fit --start`, `stop` and `providers add` never stop, replace or register them. When one holds a port they need, they say which. `fit --start` also refuses beside a foreign model server on another port, since the router would find both under one name.
 
 ### Process mode
 
@@ -339,3 +339,4 @@ When this spec is implemented, those items get a note that points here.
 
 - 2026-12-25: created as a draft, with the decisions above.
 - 2026-12-25: added the sandbox (FS-011.3.37 to FS-011.3.49), at the user's request.
+- 2026-12-26: while building the first pull request: only running foreign containers matter, and one model server at a time per container runtime (FS-011.3.13).

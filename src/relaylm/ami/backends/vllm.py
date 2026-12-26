@@ -13,7 +13,7 @@ from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import Capabilities, LaunchSpec, answers
 from relaylm.ami.endpoints import InferenceEndpoint, served_id
 from relaylm.ami.planner import Plan
-from relaylm.container.runtime import detect_runtime, image_id
+from relaylm.container.runtime import detect_runtime, image_id, runtime_limits
 from relaylm.container.vllm import (
     _LLAMACPP_ENV,
     _MAX_MODEL_LEN_CAP,
@@ -42,6 +42,13 @@ def _runtime() -> str | None:
     from relaylm.config.loader import load_config
 
     return detect_runtime(prefer=load_config().get("container_runtime"))
+
+
+@functools.cache
+def _runtime_ram_gb() -> float | None:
+    """The RAM the runtime's containers get, asked once like the runtime."""
+    runtime = _runtime()
+    return runtime_limits(runtime)[0] if runtime else None
 
 
 class ContainerBackend:
@@ -89,6 +96,12 @@ class ContainerBackend:
                     f"({installed} info failed)"
                 )
             return "no container runtime (install Podman or Docker)"
+        limit, need = _runtime_ram_gb(), plan.tier_gb("ram")
+        if limit is not None and need > limit:
+            return (
+                f"{self.runtime} gives containers {limit:.0f} GB of RAM; "
+                f"this plan needs {need:.0f} GB"
+            )
         return self._download_problem(self._spec(arch))
 
     def _download_problem(self, spec: ModelSpec | None) -> str | None:
