@@ -150,12 +150,17 @@ def _detect_nvidia_gpu() -> tuple[bool, list[float], list[float]]:
 def _gpu_compute_cap() -> float | None:
     """GPU 0's compute capability, e.g. 8.6. Separate query: drivers older
     than 510 reject the field, and that must not hide the GPU itself."""
+    return gpu_query("compute_cap")
+
+
+def gpu_query(field: str) -> float | None:
+    """A number `nvidia-smi` knows about GPU 0; None when it does not say."""
     binary = _nvidia_smi_path()
     if binary is None:
         return None
     try:
         result = subprocess.run(
-            [binary, "--query-gpu=compute_cap", "--format=csv,noheader"],
+            [binary, f"--query-gpu={field}", "--format=csv,noheader"],
             capture_output=True,
             encoding="utf-8",
             errors="replace",

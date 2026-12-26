@@ -27,6 +27,7 @@ from relaylm.container.runtime import (
     stop_container,
     tail_logs,
 )
+from relaylm.engines import LLAMACPP_BUILD, PROCESS
 from relaylm.httpcheck import http_ok
 from relaylm.models.access import gated_help
 from relaylm.models.registry import REGISTRY, ModelSpec, tool_parser
@@ -40,9 +41,8 @@ _STATUS_CHECK_EVERY = 3  # ticks
 # Pinned: a new engine release must not change a setup. Raise them after a test.
 VLLM_VERSION = "0.34.0"
 VLLM_IMAGE = f"vllm/vllm-openai:v{VLLM_VERSION}"
-_LLAMACPP_BUILD = "b13043"
-LLAMACPP_IMAGE = f"ghcr.io/ggml-org/llama.cpp:server-{_LLAMACPP_BUILD}"
-LLAMACPP_CUDA_IMAGE = f"ghcr.io/ggml-org/llama.cpp:server-cuda-{_LLAMACPP_BUILD}"
+LLAMACPP_IMAGE = f"ghcr.io/ggml-org/llama.cpp:server-{LLAMACPP_BUILD}"
+LLAMACPP_CUDA_IMAGE = f"ghcr.io/ggml-org/llama.cpp:server-cuda-{LLAMACPP_BUILD}"
 # Newer llama.cpp builds ignore --reasoning-budget 0 for Qwen3 (it reasons in
 # plain text instead); this turns thinking off in the chat template. An env
 # var, not --reasoning off, because older cached images reject that flag.
@@ -201,6 +201,7 @@ def build_llamacpp_args(
     *,
     gpu: bool,
     overrides: VLLMOverrides | None = None,
+    listen: tuple[str, int] = ("0.0.0.0", CONTAINER_PORT),
 ) -> ResolvedVLLMArgs:
     """llama-server flags for the selected model's GGUF build."""
     if not specs or specs[0].gguf is None:
@@ -212,8 +213,8 @@ def build_llamacpp_args(
     args = [
         "--hf-repo", repo,
         "--hf-file", file,
-        "--host", "0.0.0.0",
-        "--port", str(CONTAINER_PORT),
+        "--host", listen[0],
+        "--port", str(listen[1]),
         "-c", str(ctx),
         # One slot: with more, llama-server splits the context between them.
         "-np", "1",
@@ -312,6 +313,8 @@ class VLLMManager:
             self.image = LLAMACPP_CUDA_IMAGE if gpu else LLAMACPP_IMAGE
         # Containers of another install the user agreed to replace.
         self.replace: list[str] = []
+        # Ends this install's servers of the other mode, once downloads are done.
+        self.retire: Callable[[], None] | None = None
 
     def _backend_args(self, specs: list[ModelSpec], gpu: bool) -> list[str]:
         if self.backend == "llamacpp":
@@ -364,22 +367,36 @@ class VLLMManager:
         Returns (container_id, resolved_args). `resolved_args` carries the
         memory breakdown the CLI may want to echo.
         """
-        env = {"HF_HOME": "/root/.cache/huggingface"}
+        cache = Path.home() / ".cache" / "huggingface"
+        mounted = Path("/root/.cache/huggingface")
+        inside = str(cache) if self.runtime == PROCESS else mounted.as_posix()
+        env = {"HF_HOME": inside}
         if gpu:
             # Make CUDA device 0 the same GPU as nvidia-smi index 0, which
             # is the one we sized for.
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if hf_token:
             env["HF_TOKEN"] = hf_token
-        volume = f"{Path.home() / '.cache' / 'huggingface'}:/root/.cache/huggingface"
+        volume = f"{cache}:{mounted.as_posix()}"
         if self.backend == "llamacpp":
             # Same host cache folder as vLLM, so no new mount to create.
-            env["LLAMA_CACHE"] = "/root/.cache/huggingface/llama.cpp"
+            env["LLAMA_CACHE"] = f"{inside}/llama.cpp"
             env.update(_LLAMACPP_ENV)
             if gpu:
                 # llama.cpp spreads layers over every visible GPU; we sized GPU 0.
                 env["CUDA_VISIBLE_DEVICES"] = "0"
             resolved = build_llamacpp_args(specs, gpu=gpu, overrides=overrides)
+            if self.runtime == PROCESS:
+                # Loopback: it has no key, and no container keeps the LAN out.
+                resolved = build_llamacpp_args(
+                    specs,
+                    gpu=gpu,
+                    overrides=overrides,
+                    listen=("127.0.0.1", self.port),
+                )
+                if gpu:
+                    # Without the GPU it then ends, and does not run on the CPU.
+                    resolved.args += ["-dev", "CUDA0"]
         else:
             resolved = build_vllm_args(
                 specs,
@@ -470,7 +487,8 @@ class VLLMManager:
         """
         desired_sig = self._signature(specs, gpu, overrides)
         existing = self.find_existing()
-        check_foreign(self.runtime, self.port, models=True, agreed=self.replace)
+        if self.retire is None:
+            check_foreign(self.runtime, self.port, models=True, agreed=self.replace)
 
         match = next(
             (
@@ -509,6 +527,9 @@ class VLLMManager:
 
         # First, so a failed download leaves the old server running.
         self.ensure_image(on_progress=on_pull_progress)
+        if self.retire is not None:
+            self.retire()
+            check_foreign(self.runtime, self.port, models=True, agreed=self.replace)
         for cid in [*(c.id for c in existing), *self.replace]:
             self.shutdown(cid)
 

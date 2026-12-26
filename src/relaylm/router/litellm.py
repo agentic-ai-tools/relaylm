@@ -34,6 +34,7 @@ from relaylm.container.vllm import (
     NETWORK,
     VLLM_ALIAS,
 )
+from relaylm.engines import PROCESS
 from relaylm.httpcheck import http_ok
 from relaylm.models.selector import resolve_specs
 from relaylm.providers.keychain import get_key, store_key
@@ -351,6 +352,11 @@ class LiteLLMManager:
         sig = config_signature(sig_text, self.image, self.port)
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(text, encoding="utf-8")
+
+        if self.runtime == PROCESS:
+            env = {**env, "PYTHONUTF8": "1"}  # it reads its own files as UTF-8
+            extra_args = ["--config", str(CONFIG_FILE), "--host", self.host]
+            extra_args += ["--port", str(self.port)]
 
         existing = self._existing()
         match = next(

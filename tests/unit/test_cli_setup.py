@@ -189,6 +189,7 @@ def test_setup_rejects_multiple_models() -> None:
 
 def test_setup_exits_cleanly_without_runtime() -> None:
     with (
+        patch("relaylm.cli.app.sys.platform", "linux"),  # Windows goes on without
         patch("relaylm.hardware.detector.detect", return_value=HW),
         patch("relaylm.container.runtime.detect_runtime", return_value=None),
     ):
@@ -297,7 +298,7 @@ def test_providers_remove_drops_it_from_config_and_router() -> None:
     assert runner.invoke(app, ["providers", "remove", "nope"]).exit_code == 2
 
 
-def test_setup_explains_why_container_exited() -> None:
+def test_setup_explains_why_container_exited(fresh_config: None) -> None:
     manager = _manager()
     manager.wait_until_ready.return_value = False
     with (
@@ -924,7 +925,10 @@ def test_rerun_keeps_the_saved_ports_and_runtime(fresh_config: None) -> None:
     assert ctor.call_args.kwargs["port"] == 9100
 
 
-def test_rerun_falls_back_when_the_saved_runtime_is_gone(fresh_config: None) -> None:
+def test_rerun_falls_back_when_the_saved_runtime_is_gone(
+    fresh_config: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", "linux")  # else it stops
     _run(["--runtime", "docker"], _manager())
     result, ctor = _setup_with_runtimes([], ("podman",))
     assert result.exit_code == 0, result.output
