@@ -235,7 +235,7 @@ relaylm setup [OPTIONS]
 |--------|-------------|
 | `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
-| `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman) |
+| `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman). `none`, on Windows only: run the servers as Windows processes, without containers |
 | `--port INTEGER` | vLLM port (default: the last setup's, else 8000) |
 | `--router TEXT` | Prompt router: `litellm` (default) or `none` |
 | `--router-port INTEGER` | Prompt router port (default: the last setup's, else 4000) |
@@ -249,6 +249,25 @@ relaylm setup [OPTIONS]
 The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
 defaults are auto-computed from your hardware and the selected model.
+
+#### Without containers (Windows)
+
+On Windows, `relaylm setup` uses Podman or Docker when one works, and otherwise
+runs llama.cpp and LiteLLM as Windows processes. It says which and why, and
+later setups keep that choice. `--runtime none` and `--runtime docker` change
+it; the servers of the old mode stop once the new downloads are complete.
+
+- The first setup downloads llama.cpp (up to 770 MB with CUDA, 25 MB without)
+  and installs LiteLLM, both into `~/.config/relaylm/engines`. RelayLM checks
+  the SHA-256 of the llama.cpp archives. LiteLLM comes from PyPI, in its own
+  virtual environment.
+- vLLM and `--team` need containers. Without them llama.cpp serves on any GPU.
+- Both servers listen on `127.0.0.1` only and write to `llamacpp.log` and
+  `litellm.log` in `~/.config/relaylm`.
+- If the GPU cannot be used, setup fails and says why. It never falls back to
+  the CPU by itself.
+- `relaylm stop` ends all servers in this mode, those `setup` started too.
+  `relaylm setup --yes` starts them again, also after a reboot.
 
 #### Containers of another install
 

@@ -115,6 +115,46 @@ jobs:
           done
           exit $failed
 
+  e2e-windows:
+    name: "Gate: Setup without containers (Windows)"
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Install RelayLM
+        run: |
+          uv venv --python ${{ env.PYTHON_VERSION }}
+          uv pip install -e .
+      - name: Set up, chat, take the router away, and stop
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          set -euo pipefail
+          relaylm() { uv run --no-sync relaylm "$@"; }
+          relaylm setup --runtime none --models Qwen/Qwen3-0.6B --yes
+          key=$(uv run --no-sync python -c \
+            "from relaylm.router.litellm import master_key; print(master_key())")
+          echo "::add-mask::$key"
+          curl -sS --fail --max-time 300 http://127.0.0.1:4000/v1/chat/completions \
+            -H "Authorization: Bearer $key" -H "Content-Type: application/json" \
+            -d '{"model": "local", "max_tokens": 8,
+                 "messages": [{"role": "user", "content": "Say hi"}]}' \
+            | grep '"choices"'
+          relaylm setup --router none --yes
+          ! curl -s --max-time 5 http://127.0.0.1:4000/health/liveliness
+          curl -sS --fail --max-time 5 http://127.0.0.1:8000/health
+          relaylm stop
+          ! curl -s --max-time 5 http://127.0.0.1:8000/health
+      - name: Show the server logs
+        if: failure()
+        shell: bash
+        run: tail -n 60 ~/.config/relaylm/*.log
+
   tests-wsl2:
     name: "Gate: Tests (Windows WSL2)"
     runs-on: windows-latest

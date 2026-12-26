@@ -40,7 +40,7 @@ providers:
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `version` | integer | yes | Config schema version |
-| `container_runtime` | string | no | Runtime to use: `podman` or `docker` |
+| `container_runtime` | string | no | Runtime to use: `podman` or `docker`; null when `install` is `process` |
 | `models` | array | yes | List of deployed models |
 | `models[].name` | string | yes | Hugging Face model ID |
 | `models[].source` | string | yes | Model source (e.g., `huggingface`) |
@@ -49,7 +49,7 @@ providers:
 | `router.host` | string | no | Router bind address (`127.0.0.1`, or `--bind` in team mode) |
 | `router.workers` | int | no | Team mode: LiteLLM worker processes |
 | `mode` | string | no | `team` when set up with `--team`; absent otherwise |
-| `install` | string | no | Team mode: `container` or `native` (systemd) |
+| `install` | string | no | Team mode: `container` or `native` (systemd). `process`: the servers run as Windows processes, set by `--runtime none` or when no container runtime works |
 | `router.port` | int | no | Port agents connect to (router, or vLLM when `type: none`) |
 | `router.vllm_port` | int | no | vLLM port |
 | `router.context` | int | no | Written each time the router is built: the local model's context window, which autoconfig gives OpenCode's `local` model as its limit |

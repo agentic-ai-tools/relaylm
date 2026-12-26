@@ -136,11 +136,11 @@ Two results shaped the design. MXC's own proxy setting also blocks the container
 - **FS-011.3.15** Each archive's SHA-256 is fixed in RelayLM's source and checked before anything is extracted. An entry whose path leaves the target folder is refused. Extraction goes to a temporary folder that is renamed when complete. A failed download or check leaves no engine folder and leaves running servers alone.
 - **FS-011.3.16** The router is LiteLLM at the version of `ROUTER_IMAGE`, in its own virtual environment under `engines\litellm\`. Nothing is installed into the Python that runs RelayLM.
 - **FS-011.3.17** Both servers listen on `127.0.0.1` only: `build_llamacpp_args` takes the host and port, since its container value of `0.0.0.0` would reach the LAN here. The other llama.cpp arguments, the model choice and the context are those of container mode. Models are kept in the same `%USERPROFILE%\.cache\huggingface` folder.
-- **FS-011.3.18** With an NVIDIA GPU, llama.cpp runs on GPU 0 in `nvidia-smi` order (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=0`). After the start, RelayLM checks in the server's log that a CUDA device was loaded. If not, it stops the server and reports a failed start with the log's last lines: a missing DLL must not turn into a slow CPU server.
+- **FS-011.3.18** With an NVIDIA GPU, llama.cpp runs on GPU 0 in `nvidia-smi` order (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=0`). It is started with `-dev CUDA0`, so without that device it ends at once, and setup reports a failed start with the log's last lines: a missing DLL must not turn into a slow CPU server. (The log of this build does not name the GPU.)
 - **FS-011.3.19** LiteLLM starts with `PYTHONUTF8=1`. API keys, the master key and `HF_TOKEN` reach both servers through their environment, never on a command line or in a log.
 - **FS-011.3.20** Both servers outlive the command and the terminal that started them, and open no window. Their output goes to `llamacpp.log` and `litellm.log` in the config directory, which start afresh at each start.
 - **FS-011.3.21** A new setup reuses a running server whose saved configuration signature matches, and otherwise replaces it, as in container mode. The confirmation rule of `VLLMManager.reconcile` holds.
-- **FS-011.3.22** `fit --start`, `stop`, `providers add`, `bench`, `autoconfig` and the router rebuilds of FS-010 work in process mode. `router_url` equals `host_url`, since the router runs on the host.
+- **FS-011.3.22** `fit --start`, `stop`, `providers add`, `bench`, `autoconfig` and the router rebuilds of FS-010 work in process mode. `router_url` equals `host_url`, since the router runs on the host. `stop` without a backend also ends the servers `setup` started, since no container tool can.
 - **FS-011.3.23** When Windows application control (Smart App Control, WDAC) blocks a server's program, the error says so and offers container mode. RelayLM never suggests turning the protection off.
 
 ### Processes on Windows
@@ -205,12 +205,12 @@ Files changed:
 
 - `src/relaylm/platform.py`: the Windows calls, through `ctypes` and `winreg` from the standard library: RAM, CPU name, disk kind, process creation time, unbuffered file open. No new dependency.
 - `src/relaylm/process.py` (new): start a detached process, tell whether it is ours, stop its tree. Colibrì and process mode share it; the POSIX code of `colibri.py` moves here unchanged.
-- `src/relaylm/engines.py` (new): the pinned archives with their SHA-256, download, check and extraction, and the LiteLLM environment. `_ensure_venv` in `src/relaylm/native.py` moves here and learns the `Scripts\` layout.
+- `src/relaylm/engines.py` (new): the pinned archives with their SHA-256, download, check and extraction, and the servers as processes. `ensure_venv` in `src/relaylm/native.py` learns the `Scripts\` layout and installs LiteLLM.
 - `src/relaylm/sandbox.py` (new): the policy, the gate, the allow list and the launch. `src/relaylm/sandbox_relay.py` (new): the part that runs inside, standard library only.
 - `src/relaylm/cloud/run.py`: `--sandbox`, through the one place that starts the child.
 - `src/relaylm/hardware/detector.py`, `src/relaylm/ami/profiler.py`: use the calls above.
 - `src/relaylm/container/runtime.py`, `container/vllm.py`: the owner label, foreign containers, GPU start errors, UTF-8 decoding; `build_llamacpp_args` takes host and port.
-- `src/relaylm/router/litellm.py`, `src/relaylm/ami/backends/vllm.py`: a process manager beside each container manager, with the methods their callers already use (`reconcile`, `wait_until_ready`, `endpoint_url`, `remove`).
+- `src/relaylm/container/runtime.py` treats `none` as a third runtime, whose containers are processes, so `VLLMManager`, `LiteLLMManager` and their callers keep one code path for both modes.
 - `src/relaylm/ami/backends/colibri.py`, `src/relaylm/ami/endpoints.py`: FS-011.3.24 and FS-011.3.27 to FS-011.3.32.
 - `src/relaylm/cli/app.py`: the mode choice, `--runtime none`, the question about foreign containers.
 - `.github/workflows/ci.yml`: a `tests-windows` job. `pyproject.toml`: the Windows classifier.
@@ -340,3 +340,4 @@ When this spec is implemented, those items get a note that points here.
 - 2026-12-25: created as a draft, with the decisions above.
 - 2026-12-25: added the sandbox (FS-011.3.37 to FS-011.3.49), at the user's request.
 - 2026-12-26: while building the first pull request: only running foreign containers matter, and one model server at a time per container runtime (FS-011.3.13).
+- 2026-12-26: while building process mode: `-dev CUDA0` in place of a check of the log (FS-011.3.18), and `stop` ends all servers (FS-011.3.22).

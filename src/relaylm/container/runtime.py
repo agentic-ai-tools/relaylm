@@ -6,11 +6,14 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from relaylm import engines
 from relaylm.config.loader import owner_id
+from relaylm.engines import PROCESS
 from relaylm.netproxy import proxy_env
 
 PullProgress = Callable[[int, int, float], None]
@@ -69,10 +72,19 @@ def detect_runtime(prefer: str | None = None) -> str | None:
     return next((name for name in names if _works(name)), None)
 
 
+def runtime_of(config: Mapping[str, Any]) -> str:
+    """The runtime of the last setup, `PROCESS` when it uses none."""
+    if config.get("install") == "process":
+        return PROCESS
+    return config.get("container_runtime") or "docker"
+
+
 def runtime_limits(runtime: str) -> tuple[float | None, int | None]:
     """(RAM GiB, CPUs) the runtime's containers get. On macOS they run in a VM
     much smaller than the machine (`podman machine` defaults to 2 GB).
     (None, None) when the runtime doesn't say."""
+    if runtime == PROCESS:
+        return None, None
     fmt = (
         "{{.Host.MemTotal}} {{.Host.CPUs}}"
         if runtime == "podman"
@@ -108,6 +120,8 @@ def image_exists(runtime: str, image: str) -> bool:
 
 def image_id(runtime: str, image: str) -> str | None:
     """The local image's ID, which changes with every pull; None if not pulled."""
+    if runtime == PROCESS:
+        return engines.version(image)
     try:
         result = subprocess.run(
             [runtime, "image", "inspect", "--format", "{{.Id}}", image],
@@ -135,6 +149,9 @@ def run_container(
     network_alias: str | None = None,
     host: str = "127.0.0.1",
 ) -> subprocess.CompletedProcess[str]:
+    if runtime == PROCESS:
+        signature = (labels or {}).get(CONFIG_LABEL, "")
+        return engines.run(image, extra_args or [], env or {}, signature)
     cmd = [runtime, "run", "-d", "--ipc=host"]
     if network:
         cmd.extend(["--network", network])
@@ -250,11 +267,15 @@ def list_managed_containers(
     runtime: str, label: str = f"{MANAGED_LABEL}=true"
 ) -> list[tuple[str, str, str]]:
     """This install's containers as (id, status, config_signature) tuples."""
+    if runtime == PROCESS:
+        return engines.servers(router=label.endswith("=router"))
     return _managed(runtime, label)[0]
 
 
 def foreign_containers(runtime: str, label: str = MANAGED_LABEL) -> list[Foreign]:
     """Containers another RelayLM install runs here, such as one in WSL2."""
+    if runtime == PROCESS:
+        return []
     return _managed(runtime, label)[1]
 
 
@@ -264,6 +285,8 @@ def check_foreign(
     """RuntimeError naming the container of another install that is in the way:
     any on `port`, and for a model server any other one, since the router finds
     both under one name. Those in `agreed` are about to be replaced."""
+    if runtime == PROCESS:
+        return engines.check_port(port)
     for c in foreign_containers(runtime):
         if c.id not in agreed and (port in c.ports or models and c.role == "true"):
             what = f"port {port} is held by" if port in c.ports else "there is already"
@@ -305,6 +328,8 @@ def ensure_image(
     Returns True when the image was already cached (no pull performed),
     False when a pull was performed. Raises RuntimeError on pull failure.
     """
+    if runtime == PROCESS:
+        return engines.ensure(image, progress)
     if image_exists(runtime, image):
         return True
     rc = pull_image(runtime, image, progress=progress)
@@ -363,6 +388,8 @@ def pull_image(
 
 def container_args(runtime: str, container_id: str) -> list[str]:
     """Return the arguments the container's entrypoint runs with, or []."""
+    if runtime == PROCESS:
+        return engines.arguments(container_id)
     try:
         result = subprocess.run(
             [runtime, "inspect", "--format", "{{json .Args}}", container_id],
@@ -381,6 +408,8 @@ def container_args(runtime: str, container_id: str) -> list[str]:
 
 def container_status(runtime: str, container_id: str) -> str:
     """Return the container's state (`running`, `exited`, ...) or `unknown`."""
+    if runtime == PROCESS:
+        return engines.status(container_id)
     try:
         result = subprocess.run(
             [
@@ -407,6 +436,8 @@ def container_logs(runtime: str, container_id: str, lines: int) -> str:
 
     vLLM writes startup chatter to stderr, so it is merged with stdout.
     """
+    if runtime == PROCESS:
+        return engines.logs(container_id, lines)
     try:
         result = subprocess.run(
             [runtime, "logs", "--tail", str(lines), container_id],
@@ -421,6 +452,13 @@ def container_logs(runtime: str, container_id: str, lines: int) -> str:
     return result.stdout if result.returncode == 0 else ""
 
 
+def logs_hint(runtime: str, container_id: str) -> str:
+    """Where the user finds the full log."""
+    if runtime == PROCESS:
+        return str(engines.log_file(container_id))
+    return f"`{runtime} logs {container_id}`"
+
+
 def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
     """Return the last non-empty log line from the container, or `""`."""
     for raw in reversed(container_logs(runtime, container_id, lines).splitlines()):
@@ -432,6 +470,8 @@ def tail_logs(runtime: str, container_id: str, lines: int = 1) -> str:
 def stop_container(runtime: str, container_id: str) -> None:
     """Ask a container to end by itself. Best effort: every caller removes it
     next, which ends it by force and reports a failure."""
+    if runtime == PROCESS:
+        return
     with contextlib.suppress(RuntimeError):
         _call([runtime, "stop", container_id], 30)
 
@@ -442,6 +482,8 @@ _GONE = ("no such container", "no container with", "already in progress")
 
 def remove_container(runtime: str, container_id: str) -> None:
     """End and remove a container; RuntimeError when it may still be there."""
+    if runtime == PROCESS:
+        return engines.remove(container_id)
     result = _call([runtime, "rm", "-f", container_id], 60)
     if result.returncode != 0 and not any(g in result.stderr.lower() for g in _GONE):
         raise RuntimeError(f"`{runtime} rm` failed: {result.stderr.strip()}")
@@ -455,6 +497,8 @@ def _run_idempotent(cmd: list[str]) -> None:
 
 
 def ensure_network(runtime: str, name: str) -> None:
+    if runtime == PROCESS:
+        return
     _run_idempotent([runtime, "network", "create", name])
 
 

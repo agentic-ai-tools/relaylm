@@ -1,10 +1,12 @@
 import copy
+import functools
 import getpass
 import io
 import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -200,7 +202,9 @@ def _router_endpoints(
     record holds it (an install from before FS-010.3.7)."""
     from relaylm.ami import endpoints
     from relaylm.ami.backends import colibri
+    from relaylm.container.runtime import runtime_of
     from relaylm.container.vllm import running_context, server_port
+    from relaylm.engines import PROCESS
     from relaylm.router.litellm import CONTAINER_API_BASE
 
     stored = [r for r in endpoints.load() if not fresh or r.host_url != fresh.host_url]
@@ -212,13 +216,19 @@ def _router_endpoints(
     if fresh:
         endpoints.register(fresh)
         kept.append(fresh)
+    rt = runtime_of(config)
+    if rt == PROCESS:  # the router runs on this machine, as they do
+        kept = [replace(r, router_url=r.host_url) for r in kept]
+    else:
+        # A Windows process started while the router was one too: its container
+        # cannot reach it.
+        kept = [r for r in kept if not (r.pid_started and r.router_url == r.host_url)]
     kept = [r for r in kept if r.router_url]  # `stop` alone needs the others
     models = config.get("models") or []
     if models and not any(_is_setups(r) for r in kept):
         local = f"http://127.0.0.1:{server_port(config)}/v1"
         native = config.get("install") == "native"
         name = models[0]["name"]
-        rt = config.get("container_runtime", "docker")
         context = None if native else running_context(rt)
         kept.append(
             endpoints.InferenceEndpoint(
@@ -226,7 +236,7 @@ def _router_endpoints(
                 name,
                 name,
                 local,
-                local if native else CONTAINER_API_BASE,
+                local if native or rt == PROCESS else CONTAINER_API_BASE,
                 context,
                 None,
                 0.0,
@@ -259,6 +269,79 @@ def _router_args(eps: list["InferenceEndpoint"]) -> dict[str, Any]:
         "params_b": main.params_b,
         "others": [e for e in eps if e is not main],
     }
+
+
+def _choose_runtime(asked: str | None, last: dict[str, Any], team: bool) -> str | None:
+    """The container runtime, or `PROCESS` to run without one on Windows (the
+    order of FS-011.3.6); None when there is no way to run."""
+    from relaylm.container.runtime import detect_runtime
+    from relaylm.engines import PROCESS
+
+    saved = last.get("container_runtime")
+    if sys.platform != "win32":
+        if asked == PROCESS:
+            typer.echo("Error: --runtime none works on Windows only.", err=True)
+            raise typer.Exit(code=2)
+        return asked or detect_runtime(prefer=saved)
+    if last.get("install") == "process":
+        saved = PROCESS
+    if asked:
+        rt, why = asked, "--runtime"
+    elif saved:
+        rt, why = saved, "as at the last setup"
+        if saved != PROCESS and detect_runtime(prefer=saved) != saved:
+            typer.echo(
+                f"{saved} is not running: start it, or pass --runtime none to run "
+                "without containers.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+    elif found := detect_runtime():
+        rt, why = found, f"{found} works here"
+    else:
+        rt, why = PROCESS, "no Docker or Podman works here"
+    if rt == PROCESS and team:
+        typer.echo("Error: --team needs Docker or Podman on Windows.", err=True)
+        raise typer.Exit(code=1)
+    mode = "Windows processes" if rt == PROCESS else "containers"
+    typer.echo(f"Running in {mode} ({why}).")
+    return rt
+
+
+def _end_servers(rt: str, router: bool) -> bool:
+    """End this install's model server or router on `rt`; False when none ran."""
+    from relaylm.container.runtime import (
+        MANAGED_LABEL,
+        list_managed_containers,
+        remove_container,
+        stop_container,
+    )
+
+    role = "router" if router else "true"
+    ours = list_managed_containers(rt, f"{MANAGED_LABEL}={role}")
+    for cid, _, _ in ours:
+        stop_container(rt, cid)
+        remove_container(rt, cid)
+    return any(state == "running" for _, state, _ in ours)
+
+
+def _retire(before: str, rt: str, router: str) -> None:
+    """End the servers of the mode this setup leaves, with the new mode's
+    downloads complete (FS-011.3.9)."""
+    from relaylm.engines import PROCESS
+    from relaylm.router.litellm import LiteLLMManager
+
+    if router != "none":
+        LiteLLMManager(rt).ensure_image()
+    typer.echo("Stopping the servers of the last setup...")
+    try:
+        _end_servers(before, router=False)
+        _end_servers(before, router=True)
+    except RuntimeError as exc:
+        if before == PROCESS:
+            raise
+        # A runtime that does not answer runs none of them.
+        typer.echo(f"Could not ask {before} for them: {exc}", err=True)
 
 
 def _agree_to_replace(rt: str, yes: bool) -> list["Foreign"]:
@@ -303,12 +386,15 @@ def _start_router(
     speed."""
     from relaylm.ami import endpoints
     from relaylm.config.loader import load_config
+    from relaylm.container.runtime import logs_hint
+    from relaylm.engines import PROCESS
     from relaylm.router import litellm
 
     mgr = litellm.LiteLLMManager(rt, port=router_port, host=host, workers=workers)
     mgr.replace = list(replace)
     # The saved mode is from the last run; this run's flag decides.
     config = {**load_config(), "mode": "team" if team else None}
+    config |= {"install": "process" if rt == PROCESS else None, "container_runtime": rt}
     try:
         eps = _router_endpoints(config, fresh)
         main = endpoints.primary(eps)
@@ -325,7 +411,7 @@ def _start_router(
         return None
     if not reused and not mgr.wait_until_ready(container_id):
         typer.echo(
-            f"Router did not become ready. Check `{rt} logs {container_id}`.",
+            f"Router did not become ready. Check {logs_hint(rt, container_id)}.",
             err=True,
         )
         return None
@@ -394,13 +480,14 @@ def _refresh_router(
     Routing settings are checked before the running router is removed.
     """
     from relaylm.config.loader import load_config, save_config
+    from relaylm.container.runtime import runtime_of
     from relaylm.hardware.detector import detect
     from relaylm.router.litellm import ROUTER_PORT, LiteLLMManager
 
     _check_routing(config)
     typer.echo("Updating prompt router...")
     router_cfg = config["router"]
-    rt = config.get("container_runtime", "docker")
+    rt = runtime_of(config)
     router_port = router_cfg.get("port", ROUTER_PORT)
     host = router_cfg.get("host", "127.0.0.1")
     workers = router_cfg.get("workers")
@@ -559,7 +646,7 @@ def setup(
     runtime: str | None = typer.Option(
         None,
         "--runtime",
-        help="Force container runtime: podman or docker (default: the last setup's)",
+        help="podman, docker, or none: Windows processes (default: the last setup's)",
     ),
     port: int | None = typer.Option(
         None,
@@ -787,11 +874,13 @@ def _serve_model(
 ) -> None:
     """Start or reuse the model server and wait until it answers, showing
     progress; an error exit when it does not."""
-    from relaylm.container.runtime import container_logs, container_status
+    from relaylm.container.runtime import container_logs, container_status, logs_hint
     from relaylm.container.vllm import VLLM_IMAGE, explain_startup_failure
+    from relaylm.engines import PROCESS
     from relaylm.hardware.detector import detect
 
     label, rt = manager.label, manager.runtime
+    thing = "process" if rt == PROCESS else "container"
     total_vram_gb = hardware.primary_gpu_vram_gb
     free_vram_gb = hardware.primary_gpu_vram_free_gb
 
@@ -801,7 +890,7 @@ def _serve_model(
         free_vram_gb = detect().primary_gpu_vram_free_gb
         return free_vram_gb
 
-    typer.echo(f"Checking for existing {label} container...")
+    typer.echo(f"Checking for existing {label} {thing}...")
 
     def _confirm(prompt: str) -> bool:
         return typer.confirm(prompt, default=False)
@@ -827,10 +916,13 @@ def _serve_model(
                 "First pull can take 10-30 minutes depending on your connection."
                 if not llamacpp
                 else f"Pulling llama.cpp image ({manager.image})."
+                if rt != PROCESS
+                else f"Downloading llama.cpp for Windows ({total} MB)."
             )
         mins, secs = divmod(int(elapsed), 60)
+        what = "MB" if rt == PROCESS else "Pulling layers"
         _emit(
-            f"  Pulling layers: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
+            f"  {what}: {done}/{total or '?'} (elapsed {mins}m{secs:02d}s)",
             elapsed,
         )
 
@@ -884,9 +976,9 @@ def _serve_model(
             typer.echo(f"Auto-tuned: {_tuned(resolved)}")
 
     if reused:
-        typer.echo(f"Reusing existing {label} container: {container_id}")
+        typer.echo(f"Reusing existing {label} {thing}: {container_id}")
     else:
-        typer.echo(f"{label} container started: {container_id}")
+        typer.echo(f"{label} {thing} started: {container_id}")
 
     typer.echo(f"Waiting for {label} to load models (5-15 minutes on first run)...")
     last_emit = float("-inf")
@@ -908,14 +1000,14 @@ def _serve_model(
                 bool(hf_token),
             )
             typer.echo(
-                f"{label} container exited during startup (status: {status}).\n"
-                f"{advice}\nFull logs: `{rt} logs {container_id}`",
+                f"{label} {thing} exited during startup (status: {status}).\n"
+                f"{advice}\nFull logs: {logs_hint(rt, container_id)}",
                 err=True,
             )
         else:
             typer.echo(
                 f"{label} did not become ready within 15 minutes. "
-                f"Check container logs: `{rt} logs {container_id}`",
+                f"Check the logs: {logs_hint(rt, container_id)}",
                 err=True,
             )
         raise typer.Exit(code=1)
@@ -991,8 +1083,9 @@ def _run_setup(
     setup's. `agents=False`: leave the coding agents' config alone (FR-001)."""
     from relaylm.config.backup import create_backup
     from relaylm.config.loader import load_config, save_config
-    from relaylm.container.runtime import detect_runtime, image_id
+    from relaylm.container.runtime import image_id, runtime_of
     from relaylm.container.vllm import server_port
+    from relaylm.engines import PROCESS, check_port
     from relaylm.hardware.detector import detect
     from relaylm.models.access import check_access
     from relaylm.models.registry import ModelSpec
@@ -1084,7 +1177,7 @@ def _run_setup(
     rt = None
     foreign: list[Foreign] = []
     if not native:
-        rt = runtime or detect_runtime(prefer=last.get("container_runtime"))
+        rt = _choose_runtime(runtime, last, team)
     if rt is None and not native:
         wsl_hint = (
             " On WSL2: enable Docker Desktop's WSL integration for this distro, "
@@ -1098,7 +1191,16 @@ def _run_setup(
             err=True,
         )
         raise typer.Exit(code=1)
-    if rt is not None:
+    # The mode of the last setup, whose servers this one takes over.
+    before = runtime_of(last) if last_router and rt else rt
+    new_mode = before != rt and PROCESS in (before, rt)
+    if rt == PROCESS and not new_mode:
+        try:
+            for p in (port, router_port) if router != "none" else (port,):
+                check_port(p)
+        except RuntimeError as exc:
+            raise _error_exit(exc) from exc
+    if rt is not None and rt != PROCESS:
         typer.echo(f"Using container runtime: {rt}")
         foreign = _agree_to_replace(rt, yes)
         hardware = _within_runtime(hardware, rt)
@@ -1111,11 +1213,16 @@ def _run_setup(
 
     # Team mode is vLLM only: it batches many users, llama.cpp serves one.
     backend: Backend = "vllm" if team else pick_backend(hardware)
+    if rt == PROCESS and backend == "vllm":
+        typer.echo("vLLM needs Docker or Podman on Windows, so llama.cpp serves here.")
+        backend = "llamacpp"
     llamacpp = backend == "llamacpp"
     if team:
         why = f"team mode, tensor parallel across {tp} GPU(s)"
     elif not hardware.has_nvidia_gpu:
         why = "no NVIDIA GPU"
+    elif llamacpp and rt == PROCESS:
+        why = f"on GPU 0 with {hardware.primary_gpu_vram_gb:.1f} GB VRAM"
     elif llamacpp:
         why = (
             f"GPU 0 has {hardware.primary_gpu_vram_gb:.1f} GB "
@@ -1132,6 +1239,8 @@ def _run_setup(
     )
     if manager:
         manager.replace = [c.id for c in foreign if c.role == "true"]
+        if new_mode and rt and before:
+            manager.retire = functools.partial(_retire, before, rt, router)
     label = manager.label if manager else "vLLM"
     typer.echo(f"Backend: {label} ({why})")
     if llamacpp and (gpu_memory_util is not None or max_num_seqs is not None):
@@ -1284,7 +1393,7 @@ def _run_setup(
                     "llamacpp" if llamacpp else "vllm",
                     primary,
                     manager.endpoint_url,
-                    CONTAINER_API_BASE,
+                    manager.endpoint_url if rt == PROCESS else CONTAINER_API_BASE,
                     running_context(rt),
                 ),
                 replace=other_routers,
@@ -1296,7 +1405,7 @@ def _run_setup(
     create_backup()
     config = load_config()
     config["version"] = 1
-    config["container_runtime"] = rt
+    config["container_runtime"] = None if rt == PROCESS else rt
     config["models"] = [spec_to_config_entry(primary)]
     config.setdefault("fallback", {"order": ["local"]})
     config["router"] = {
@@ -1314,6 +1423,8 @@ def _run_setup(
     else:
         config.pop("mode", None)
         config.pop("install", None)
+        if rt == PROCESS:
+            config["install"] = "process"
     save_config(config)
 
     from relaylm.agents.detector import run_autoconfig
@@ -1904,10 +2015,17 @@ def stop(
         None, help="colibri, vllm or llamacpp; all by default"
     ),
 ) -> None:
-    """Stop the servers `relaylm fit --start` started, and route without them."""
+    """Stop the servers `relaylm fit --start` started, and route without them.
+
+    Without containers (Windows), it also stops those `relaylm setup` started."""
     from relaylm.ami import backends, endpoints
     from relaylm.config.loader import load_config
-    from relaylm.container.runtime import remove_container, stop_container
+    from relaylm.container.runtime import (
+        remove_container,
+        runtime_of,
+        stop_container,
+    )
+    from relaylm.engines import PROCESS
 
     if backend is not None:
         try:
@@ -1916,7 +2034,9 @@ def stop(
             raise _error_exit(exc, code=2) from exc
     config = load_config()
     targets = [r for r in endpoints.load() if backend in (None, r.backend)]
-    if not targets:
+    # Without containers, only this command can end what `setup` started.
+    on_host = config.get("install") == "process"
+    if not targets and not (on_host and backend is None):
         typer.echo("Nothing that relaylm fit --start started is running.")
         return
     gone = []
@@ -1927,9 +2047,11 @@ def stop(
                 backends.get_backend("colibri").stop()
             elif r.container_id:
                 # A record from before `runtime` was kept has only the config.
-                rt = r.runtime or config.get("container_runtime") or "docker"
+                rt = r.runtime or runtime_of(config)
                 stop_container(rt, r.container_id)
                 remove_container(rt, r.container_id)
+            elif on_host:
+                _end_servers(PROCESS, router=False)
             else:
                 typer.echo(
                     f"{r.model} was started by `relaylm setup`; it keeps running."
@@ -1942,6 +2064,18 @@ def stop(
         typer.echo(f"Stopped {r.model} on {r.backend}.")
         gone.append(r)
     endpoints.unregister(gone)
+    if on_host and backend is None:
+        try:
+            model = _end_servers(PROCESS, router=False)
+            if _end_servers(PROCESS, router=True):
+                typer.echo("Stopped the router.")
+            elif not (model or gone):
+                typer.echo("Nothing was running.")
+            typer.echo("`relaylm setup --yes` starts everything again.")
+        except RuntimeError as exc:
+            typer.echo(f"Could not stop the router: {exc}", err=True)
+            failed = True
+        raise typer.Exit(code=1 if failed else 0)
     router = config.get("router") or {}
     if router.get("type") != "litellm" or not any(r.router_url for r in gone):
         pass  # the router never knew them
