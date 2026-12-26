@@ -15,6 +15,7 @@ RelayLM's FS-010 release covers:
 - The LiteLLM router container sending prompts to local model servers: setup's vLLM or llama.cpp container, and a Colibrì host process started by `relaylm fit --start`.
 - The `endpoints.json` registry that chooses those servers.
 - `relaylm stop`.
+- Colibrì as a native Windows process, reached from the router container (FS-011).
 
 Out of scope:
 
@@ -67,6 +68,9 @@ flowchart LR
 | I-2 | Router to cloud | Information disclosure | When the local server dies, `relaylm-auto` sends prompts meant for the local model to the cloud provider | 3 | 2 | 6 Medium | Accepted: the user configured that provider for `relaylm-auto`, which already sends hard prompts there; `local` never falls back (FS-010.3.9) | relaylm maintainers | `test_auto_falls_back_to_the_cloud_on_any_error` |
 | D-1 | Other containers to Colibrì | Denial of service | Another container on the `relaylm` network, or a local program, floods Colibrì, which has no key | 2 | 2 | 4 Low | Accepted: only RelayLM's own containers join that network, and local programs can already reach any local port | relaylm maintainers | |
 | E-1 | relaylm stop | Elevation of privilege | `stop` ends an unrelated process whose pid was recycled from Colibrì | 1 | 3 | 3 Low | `colibri.pid` is trusted only while `/proc/<pid>/cmdline` names `coli serve` (FS-006.3.6); the stop runs as the user | relaylm maintainers | `test_stop_ignores_a_pid_that_is_not_coli` |
+| I-3 | Colibrì on Windows | Information disclosure | A container outside the `relaylm` network reaches Colibrì on `127.0.0.1` through `host.docker.internal` and uses the model, which has no key | 2 | 2 | 4 Low | Listens on loopback only, so other machines cannot; Colibrì refuses every `Host` name but its own and the one RelayLM passes with `--allowed-host`, which stops web pages (DNS rebinding) but not a container; accepted for containers, which the user starts | relaylm maintainers | `test_windows_router_url_is_asked_from_the_container` |
+| E-2 | relaylm stop on Windows | Elevation of privilege | `stop` ends an unrelated process, and all it started, whose pid was recycled from Colibrì | 1 | 3 | 3 Low | The pid counts only with the creation time recorded at the start | relaylm maintainers | `test_stop_ignores_a_pid_that_is_not_coli`, `test_a_recycled_pid_is_not_ours_on_windows` |
+| E-3 | Starting `coli` on Windows | Elevation of privilege | A model path with `&` or `%` runs a command through `cmd.exe` | 1 | 4 | 4 Low | RelayLM runs the `coli` script with its own Python and an argument list, never `coli.cmd` | relaylm maintainers | `test_odd_model_path_arrives_unchanged` |
 | R-1 | Router build | Repudiation | Nobody can tell which server answered a prompt after a dead endpoint was dropped | 2 | 1 | 2 Low | Accepted: each build prints the endpoints it dropped; the router logs the model name of each call | relaylm maintainers | |
 
 ## STRIDE-AI
@@ -91,4 +95,5 @@ flowchart LR
 
 ## Review
 
+- 2026-12-26: added Colibrì on native Windows (FS-011): I-3, E-2 and E-3.
 - 2026-12-20: first model, scoped to FS-010. Not yet reviewed by a second person; pull request to follow.

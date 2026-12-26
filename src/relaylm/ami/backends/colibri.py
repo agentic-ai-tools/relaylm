@@ -10,7 +10,6 @@ import math
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +18,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from relaylm import process
 from relaylm.ami import artifacts
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import (
@@ -31,7 +31,7 @@ from relaylm.ami.backends.base import (
 from relaylm.ami.endpoints import InferenceEndpoint, served_id
 from relaylm.ami.planner import Plan
 from relaylm.config.loader import CONFIG_DIR
-from relaylm.container.runtime import network_gateway
+from relaylm.container.runtime import host_name, host_url, network_gateway
 from relaylm.container.vllm import NETWORK
 
 # The oldest release whose `coli serve` flags this adapter follows (FS-006.3.21).
@@ -39,6 +39,7 @@ MIN_VERSION = (2, 4, 0)
 INSTALL_COMMAND = (
     "git clone https://github.com/JustVugg/colibri && cd colibri && ./start-here.sh"
 )
+_RELEASES = "https://github.com/JustVugg/colibri/releases/download"
 # Colibrì's own default is 8000, the port of RelayLM's vLLM/llama.cpp server.
 COLIBRI_PORT = 8001
 LOOPBACK = "127.0.0.1"
@@ -64,15 +65,51 @@ _BUILD_TIMEOUT_S = 1800.0
 _STOP_WAIT_S = 10.0
 
 
+def _archive(version: tuple[int, int, int], cuda: bool = False) -> str:
+    """The URL of a release's Windows archive. The CUDA one holds only the CUDA
+    engines and their DLLs, to unpack over the other."""
+    tag = f"v{_dotted(version)}"
+    variant = "-cuda" if cuda else ""
+    return f"{_RELEASES}/{tag}/colibri-{tag}-windows-x86_64{variant}.zip"
+
+
+def install_help() -> str:
+    """How to get Colibrì, which RelayLM never downloads."""
+    if sys.platform != "win32":
+        return f"Install Colibrì with: {INSTALL_COMMAND}"
+    plain = _archive(MIN_VERSION)
+    return (
+        f"To install Colibrì:\n"
+        f"  1. Download {plain}\n"
+        f"     and, for an NVIDIA RTX 30 series card or newer,\n"
+        f"     {_archive(MIN_VERSION, cuda=True)}\n"
+        f"  2. Compare `Get-FileHash <file>` with "
+        f"{plain.rsplit('/', 1)[0]}/SHA256SUMS.txt\n"
+        f"  3. Unpack both into one folder, and name that folder in "
+        f"{CONFIG_DIR / 'config.yml'}:\n"
+        f"     ami:\n       colibri:\n         path: C:\\colibri"
+    )
+
+
 def find_coli(config: Mapping[str, Any]) -> Path | None:
     """`ami.colibri.path`, then PATH, then a clone in ~/colibri."""
     configured = ((config.get("ami") or {}).get("colibri") or {}).get("path")
-    if configured and os.path.isfile(path := os.path.expanduser(configured)):
-        return Path(path)
+    if configured:
+        path = Path(os.path.expanduser(configured))
+        if sys.platform == "win32" and path.is_dir():
+            path /= "coli"  # an unpacked release
+        if path.is_file():
+            return _script(path)
     if found := shutil.which("coli"):
-        return Path(found)
+        return _script(Path(found))
     cloned = Path.home() / "colibri" / "c" / "coli"
     return cloned if cloned.is_file() else None
+
+
+def _script(path: Path) -> Path:
+    """The Python script beside a `coli.cmd`, which `cmd.exe` would run, reading
+    `&` and `%` in a model's path as its own."""
+    return path.with_suffix("") if path.suffix.lower() == ".cmd" else path
 
 
 def _made_from(folder: Path, gguf: Path) -> bool:
@@ -192,6 +229,8 @@ def bind_host(config: Mapping[str, Any]) -> tuple[str, str | None]:
     container network, never on a LAN address (FS-010.3.4)."""
     router = config.get("router") or {}
     runtime = config.get("container_runtime")
+    if sys.platform == "win32":  # no gateway to bind; see `_router_url`
+        return LOOPBACK, None
     if router.get("type") != "litellm" or config.get("install") == "native":
         return LOOPBACK, None
     gateway = network_gateway(runtime, NETWORK) if runtime else None
@@ -238,6 +277,7 @@ class ColibriBackend:
         self.roots = artifacts.search_roots(Path(named) if named else None)
         self._tool_calls = False
         self._proc: subprocess.Popen[bytes] | None = None
+        self._started: int | None = None  # when it was created, on Windows
         self._version_out: tuple[str | None] | None = None  # read once
         self._warned = False
         self._failed_builds: dict[Path, str] = {}  # one try per model per run
@@ -254,13 +294,37 @@ class ColibriBackend:
         return Capabilities(POLICIES, self._tool_calls, 0)
 
     def can_run(self, arch: ModelArchitecture, plan: Plan) -> str | None:
-        if sys.platform != "linux":  # `stop` finds the server through /proc
-            return "Colibrì runs on Linux and WSL2 only"
+        if sys.platform not in ("linux", "win32"):  # how `stop` finds the server
+            return "Colibrì runs on Linux, WSL2 and Windows only"
         if self.coli is None:
             return "coli was not found (set ami.colibri.path or install Colibrì)"
         if plan.policy not in POLICIES:
             return f"colibri does not run the {plan.policy} policy"
         return self._installed()[1] or self._model(arch.name)[1]
+
+    @property
+    def _cmd(self) -> list[str]:
+        """How to run `coli`: a Python script, which Windows cannot start."""
+        python = [sys.executable] if sys.platform == "win32" else []
+        return [*python, str(self.coli)]
+
+    def gpu_note(self, compute_cap: float | None) -> str | None:
+        """What to unpack when a GPU could run Colibrì's CUDA engines and they
+        are not there (FS-011.3.30)."""
+        if (
+            sys.platform != "win32"
+            or self.coli is None
+            or (compute_cap or 0) < 8.0
+            or (self.coli.parent / "coli_cuda.dll").exists()
+        ):
+            return None
+        found, why = self._installed()
+        if why:
+            return None  # `can_run` reports it
+        return (
+            "Colibrì runs without CUDA here. To use the GPU, unpack "
+            f"{_archive(found, cuda=True)} into {self.coli.parent}"
+        )
 
     def _installed(self) -> tuple[tuple[int, int, int], str | None]:
         """The installed version, and why RelayLM cannot use it (FS-006.3.21)."""
@@ -359,7 +423,7 @@ class ColibriBackend:
         """Run a long `coli` command: (exited 0, its last line, all output)."""
         try:
             done = subprocess.run(
-                [str(self.coli), *args],
+                [*self._cmd, *args],
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
@@ -406,13 +470,17 @@ class ColibriBackend:
         self.host, self.unroutable = bind_host(self.config)
         self._serving = (arch.name, plan.context, arch.total_params_b)
         args = colibri_args(plan, model, self.port, self.host)
-        return LaunchSpec([str(self.coli), *args], {}, self.port)
+        runtime = self.config.get("container_runtime")
+        if sys.platform == "win32" and runtime:
+            # It answers 403 to names it was not told, against DNS rebinding.
+            args += ["--allowed-host", host_name(runtime)]
+        return LaunchSpec([*self._cmd, *args], {}, self.port)
 
     def _doctor(self, model: Path, plan: Plan) -> tuple[str | None, bool]:
         """Why `coli doctor` says Colibrì cannot run the model's family (None
         when it passes or gives no verdict we can read, FS-006.3.22), and
         whether it says the family's engine is not built (FS-006.3.24)."""
-        cmd = [str(self.coli), "doctor", "--json", "--model", str(model)]
+        cmd = [*self._cmd, "doctor", "--json", "--model", str(model)]
         try:
             done = subprocess.run(
                 [*cmd, *_budget_args(plan)],
@@ -441,6 +509,13 @@ class ColibriBackend:
         output in the server log."""
         if model in self._failed_builds:
             raise RuntimeError(self._failed_builds[model])
+        if sys.platform == "win32" and self.coli is not None:
+            folder = self.coli.parent
+            if not (folder / "Makefile").exists():  # a release: nothing to build
+                raise RuntimeError(
+                    f"Colibrì's engine for {name} is missing from {folder}; "
+                    f"unpack {_archive(self._installed()[0])} into it again"
+                )
         # shortcut: plain `make`, so a CPU engine; build for CUDA when Colibrì's
         # own backend choice (coli setup --backend) is reachable without setup.
         print(f"Building Colibrì's engine for {name}, once; this takes minutes.")
@@ -468,16 +543,11 @@ class ColibriBackend:
             raise RuntimeError(f"port {self.port} is in use by another server")
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         with self._log.open("ab") as log:
-            # Its own session, so it outlives this command and ^C here.
-            self._proc = subprocess.Popen(
-                launch.args,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                env={**os.environ, **launch.env},
-                start_new_session=True,
-            )
-        self._pid_file.write_text(str(self._proc.pid), encoding="utf-8")
+            env = {**os.environ, **launch.env}
+            self._proc = process.start(launch.args, log, env)
+        self._started = process.started_at(self._proc.pid)
+        record = f"{self._proc.pid} {self._started or ''}".strip()
+        self._pid_file.write_text(record, encoding="utf-8")
         deadline = time.monotonic() + _READY_TIMEOUT_S
         while time.monotonic() < deadline and self._proc.poll() is None:
             if self.health():
@@ -499,9 +569,12 @@ class ColibriBackend:
         # Without a router now, a later one runs in a container: no loopback.
         routed = (self.config.get("router") or {}).get("type") == "litellm"
         router_url = url if routed and not self.unroutable else None
+        runtime = self.config.get("container_runtime")
+        if router_url and runtime and sys.platform == "win32":
+            router_url, self.unroutable = host_url(runtime, self.port)
         self._served = InferenceEndpoint(
             self.name, name, served_id(url) or name, url, router_url,
-            context, params_b, time.time(), pid,
+            context, params_b, time.time(), pid, pid_started=self._started,
         )  # fmt: skip
 
     def served(self) -> InferenceEndpoint | None:
@@ -525,38 +598,42 @@ class ColibriBackend:
         """Stops the coli serve we started, and nothing else."""
         self._served = None
         try:
-            pid = int(self._pid_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            record = self._pid_file.read_text(encoding="utf-8").split()
+            pid, started = int(record[0]), int(record[1]) if record[1:] else None
+        except (OSError, ValueError, IndexError):
             return
-        if self._alive(pid):
+        if self._alive(pid, started):
             # coli's own stop also ends its engine, which a plain kill orphans.
             if self.coli is not None:
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     subprocess.run(
-                        [str(self.coli), "stop", "--port", str(self.port)],
+                        [*self._cmd, "stop", "--port", str(self.port)],
                         capture_output=True,
                         timeout=60,
                         check=False,
                     )
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                if not self._wait_gone(pid):
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(pid, sig)
+            for force in (False, True):
+                if not self._wait_gone(pid, started):
+                    process.end(pid, force)
+            if not self._wait_gone(pid, started):
+                raise RuntimeError(f"process {pid} did not end")
         if self._proc is not None:
             self._proc.wait(timeout=_STOP_WAIT_S)  # reap it
             self._proc = None
         self._pid_file.unlink(missing_ok=True)
 
-    def _alive(self, pid: int) -> bool:
+    def _alive(self, pid: int, started: int | None) -> bool:
         if self._proc is not None and self._proc.pid == pid:
             return self._proc.poll() is None  # our child: this also reaps it
+        if started is not None:
+            return process.started_at(pid) == started
         return is_ours(pid)
 
-    def _wait_gone(self, pid: int) -> bool:
+    def _wait_gone(self, pid: int, started: int | None) -> bool:
         deadline = time.monotonic() + _STOP_WAIT_S
-        while self._alive(pid) and time.monotonic() < deadline:
+        while self._alive(pid, started) and time.monotonic() < deadline:
             time.sleep(0.2)
-        return not self._alive(pid)
+        return not self._alive(pid, started)
 
     def endpoint(self) -> str:
         return f"http://{self.host}:{self.port}/v1"
@@ -578,7 +655,7 @@ class ColibriBackend:
             return None
         try:
             done = subprocess.run(
-                [str(self.coli), "--version"],
+                [*self._cmd, "--version"],
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",

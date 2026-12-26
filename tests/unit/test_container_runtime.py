@@ -376,3 +376,39 @@ class TestRemoveContainer:
         gone = MagicMock(returncode=1, stderr="Error: No such container: c1")
         with patch("subprocess.run", return_value=gone):
             runtime.remove_container("docker", "c1")
+
+
+# FS-011.6.13
+@pytest.mark.parametrize(
+    ("rt", "host", "rc"),
+    [
+        ("docker", "host.docker.internal", 0),
+        ("podman", "host.containers.internal", 0),
+        ("docker", "host.docker.internal", 1),
+    ],
+)
+def test_host_url_asks_from_inside_the_router(rt, host, rc) -> None:
+    seen = []
+
+    def call(cmd, timeout, env=None):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, rc, "", "Trace\nURLError: refused\n")
+
+    routers = [("old", "exited", ""), ("r1", "running", "")]
+    with (
+        patch.object(runtime, "list_managed_containers", return_value=routers),
+        patch.object(runtime, "_call", call),
+    ):
+        url, why = runtime.host_url(rt, 8001)
+    assert seen[0][:3] == [rt, "exec", "r1"]
+    assert seen[0][-1] == f"http://{host}:8001/v1/models"
+    if rc == 0:
+        assert (url, why) == (f"http://{host}:8001/v1", None)
+    else:
+        assert url is None and "URLError: refused" in why
+
+
+def test_host_url_without_a_router() -> None:
+    with patch.object(runtime, "list_managed_containers", return_value=[]):
+        url, why = runtime.host_url("docker", 8001)
+    assert url is None and "relaylm setup" in why

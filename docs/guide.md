@@ -534,7 +534,7 @@ runs in a container, on the gateway address of RelayLM's `relaylm` container
 network, so the router can reach it. RelayLM never installs Colibrì or downloads its
 models.
 
-To install it, you need Python 3.10 or newer as the `python3` on your
+To install it on Linux or in WSL2, you need Python 3.10 or newer as the `python3` on your
 `PATH`, and a C compiler. If your distro's Python is older, put a current
 one in a virtual environment with [uv](https://docs.astral.sh/uv/):
 
@@ -556,7 +556,27 @@ CPU only; to use the GPU, build Colibrì for CUDA yourself.
 `coli` runs on the first `python3` on `PATH`, so activate that venv in the
 shell where you run `relaylm fit` and `fit --start` too.
 
-It runs on Linux and in WSL2 only, not on macOS or native Windows. Keep its models on a local
+On Windows there is nothing to build:
+
+1. Download `colibri-v2.4.0-windows-x86_64.zip` from [Colibrì's
+   releases](https://github.com/JustVugg/colibri/releases/tag/v2.4.0). With an
+   NVIDIA RTX 30 series card or newer, also download
+   `colibri-v2.4.0-windows-x86_64-cuda.zip`, which holds the CUDA engines.
+2. Compare `Get-FileHash <file>` with the release's `SHA256SUMS.txt`.
+3. Unpack both into one folder and name it in `config.yml`:
+
+   ```yaml
+   ami:
+     colibri:
+       path: C:\colibri
+   ```
+
+RelayLM runs it with its own Python. There Colibrì always listens on
+`127.0.0.1`, and a container router reaches it as `host.docker.internal`
+(Podman: `host.containers.internal`). `fit --start` asks for its model list
+from inside the router's container first, and says when that fails.
+
+It runs on Linux, in WSL2 and on Windows, not on macOS. Keep its models on a local
 NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
 experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
 then on `PATH`, then in `~/colibri/c/coli`.
@@ -643,7 +663,8 @@ the others are reachable by their model name, for example
   prints to use it directly.
 
 Colibrì has no API key. On the gateway address, other containers and programs
-on this machine can reach it, but other machines cannot.
+on this machine can reach it, but other machines cannot. On Windows that goes
+for every container of Docker or Podman, whatever its network.
 
 #### Measured speed
 

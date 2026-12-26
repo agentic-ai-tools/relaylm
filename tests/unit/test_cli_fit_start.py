@@ -1,7 +1,6 @@
 import dataclasses
 import json
 import subprocess
-import sys
 import time
 from unittest.mock import MagicMock, patch
 
@@ -588,11 +587,14 @@ def test_logged_speed_uses_the_disk_the_model_is_on(monkeypatch, tmp_path):
 
 
 # FS-006.6.42
-@pytest.mark.skipif(sys.platform == "win32", reason="Colibrì needs POSIX")
 def test_folder_without_weights_is_never_started(machine, monkeypatch):
     log = machine / "coli.log"
     coli = machine / "coli"
-    coli.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\necho "colibri 2.4.0"\n')
+    coli.write_text(
+        "#!/usr/bin/env python3\nimport sys\n"
+        f"print(*sys.argv[1:], file=open({str(log)!r}, 'a'))\n"
+        "print('colibri 2.4.0')\n"
+    )
     coli.chmod(0o755)
     folder = machine / "glm-weightless"
     folder.mkdir()
