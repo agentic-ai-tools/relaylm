@@ -1,5 +1,6 @@
 import copy
 import getpass
+import io
 import os
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import typer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from relaylm.ami.analyzer import ModelArchitecture
     from relaylm.ami.backends import Choice
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from relaylm.ami.planner import Plan, Row
     from relaylm.ami.profiler import MemoryTopology
     from relaylm.cloud.log import CallLog
+    from relaylm.container.runtime import Foreign
     from relaylm.container.vllm import ResolvedVLLMArgs, VLLMManager, VLLMOverrides
     from relaylm.hardware.detector import HardwareProfile
     from relaylm.models.registry import ModelSpec
@@ -65,6 +67,11 @@ def _main(
     ),
 ) -> None:
     from relaylm.netproxy import proxy_env
+
+    # A model server's log line can hold what a redirected console cannot.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="replace")
 
     # Behind a proxy, our calls to the local router and model must not go
     # through it; children (containers, the app under `cloud run`) inherit.
@@ -254,6 +261,29 @@ def _router_args(eps: list["InferenceEndpoint"]) -> dict[str, Any]:
     }
 
 
+def _agree_to_replace(rt: str, yes: bool) -> list["Foreign"]:
+    """Containers of another RelayLM install on `rt`, once the user agreed to
+    replace them; an error exit when not (FS-011.3.13)."""
+    from relaylm.container.runtime import foreign_containers
+
+    try:
+        found = foreign_containers(rt)
+    except RuntimeError as exc:
+        raise _error_exit(exc) from exc
+    if not found:
+        return []
+    typer.echo(f"{rt} already runs containers of another RelayLM install:")
+    for c in found:
+        typer.echo(f"  {c}")
+    if not yes and not typer.confirm(
+        "Replace them? That install then has no server until its next setup.",
+        default=False,
+    ):
+        typer.echo("Nothing was changed.", err=True)
+        raise typer.Exit(code=1)
+    return found
+
+
 def _start_router(
     rt: str,
     router_port: int,
@@ -264,6 +294,7 @@ def _start_router(
     predicted_tok_s: float | None = None,
     fresh: "InferenceEndpoint | None" = None,
     estimated: bool = False,
+    replace: "Sequence[str]" = (),
 ) -> tuple[str, dict[str, Any]] | None:
     """Start or refresh the LiteLLM router for the live endpoints plus `fresh`.
     Return its URL and the context windows to save under ``router``
@@ -275,6 +306,7 @@ def _start_router(
     from relaylm.router import litellm
 
     mgr = litellm.LiteLLMManager(rt, port=router_port, host=host, workers=workers)
+    mgr.replace = list(replace)
     # The saved mode is from the last run; this run's flag decides.
     config = {**load_config(), "mode": "team" if team else None}
     try:
@@ -376,6 +408,7 @@ def _refresh_router(
     # container.
     old = LiteLLMManager(rt, port=router_port, host=host, workers=workers)
     try:
+        old.check_port()
         old.ensure_image()
         old.remove()
     except RuntimeError as exc:
@@ -688,8 +721,10 @@ def _auto_model(
         held = held_share * hardware.primary_gpu_vram_gb if running else None
     else:
         held = (
-            manager.held_memory_gb(saved_specs[0], hardware.primary_gpu_vram_gb)
-            if saved and running
+            manager.held_memory_gb(
+                saved_specs[0] if saved else None, hardware.primary_gpu_vram_gb
+            )
+            if (saved and running) or (manager.replace and not running)
             else None
         )
     skipped: list[str] = []
@@ -1047,6 +1082,7 @@ def _run_setup(
     workers = num_workers(hardware.cpu_cores) if team else None
 
     rt = None
+    foreign: list[Foreign] = []
     if not native:
         rt = runtime or detect_runtime(prefer=last.get("container_runtime"))
     if rt is None and not native:
@@ -1064,6 +1100,7 @@ def _run_setup(
         raise typer.Exit(code=1)
     if rt is not None:
         typer.echo(f"Using container runtime: {rt}")
+        foreign = _agree_to_replace(rt, yes)
         hardware = _within_runtime(hardware, rt)
 
     from relaylm.container.vllm import (
@@ -1093,6 +1130,8 @@ def _run_setup(
             runtime=rt, port=port, backend=backend, gpu=hardware.has_nvidia_gpu
         )
     )
+    if manager:
+        manager.replace = [c.id for c in foreign if c.role == "true"]
     label = manager.label if manager else "vLLM"
     typer.echo(f"Backend: {label} ({why})")
     if llamacpp and (gpu_memory_util is not None or max_num_seqs is not None):
@@ -1215,9 +1254,12 @@ def _run_setup(
         from relaylm.router.litellm import LiteLLMManager
 
         endpoint = manager.endpoint_url
+        other_routers = [c.id for c in foreign if c.role != "true"]
         if router == "none":
             try:
-                LiteLLMManager(rt, port=router_port).remove()
+                old_router = LiteLLMManager(rt, port=router_port)
+                old_router.replace = other_routers
+                old_router.remove()
             except RuntimeError as exc:
                 raise _error_exit(exc) from exc
         else:
@@ -1245,6 +1287,7 @@ def _run_setup(
                     CONTAINER_API_BASE,
                     running_context(rt),
                 ),
+                replace=other_routers,
             )
             if started is None:
                 raise typer.Exit(code=1)

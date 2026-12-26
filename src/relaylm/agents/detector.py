@@ -29,7 +29,12 @@ def _stdout(argv: list[str]) -> str | None:
     """What a quick command prints; None when it fails or prints nothing."""
     try:
         result = subprocess.run(
-            argv, capture_output=True, text=True, timeout=2, check=True
+            argv,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+            check=True,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -66,7 +71,9 @@ def _version_invocation(executable: str) -> list[str] | None:
 
 def _run_version(argv: list[str]) -> str | None:
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+        result = subprocess.run(
+            argv, capture_output=True, encoding="utf-8", errors="replace", timeout=5
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     match = _VERSION_RE.search(f"{result.stdout or ''} {result.stderr or ''}")

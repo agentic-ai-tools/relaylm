@@ -361,7 +361,8 @@ class ColibriBackend:
             done = subprocess.run(
                 [str(self.coli), *args],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdin=subprocess.DEVNULL,
                 timeout=timeout,
                 check=False,
@@ -416,7 +417,8 @@ class ColibriBackend:
             done = subprocess.run(
                 [*cmd, *_budget_args(plan)],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 stdin=subprocess.DEVNULL,
                 timeout=_DOCTOR_TIMEOUT_S,
                 check=False,  # it exits 1 when any check fails, not only ours
@@ -475,7 +477,7 @@ class ColibriBackend:
                 env={**os.environ, **launch.env},
                 start_new_session=True,
             )
-        self._pid_file.write_text(str(self._proc.pid))
+        self._pid_file.write_text(str(self._proc.pid), encoding="utf-8")
         deadline = time.monotonic() + _READY_TIMEOUT_S
         while time.monotonic() < deadline and self._proc.poll() is None:
             if self.health():
@@ -507,7 +509,11 @@ class ColibriBackend:
 
     def _last_log_line(self) -> str:
         try:
-            lines = self._log.read_text(errors="replace").strip().splitlines()
+            lines = (
+                self._log.read_text(encoding="utf-8", errors="replace")
+                .strip()
+                .splitlines()
+            )
         except OSError:
             return ""
         return lines[-1] if lines else ""
@@ -519,7 +525,7 @@ class ColibriBackend:
         """Stops the coli serve we started, and nothing else."""
         self._served = None
         try:
-            pid = int(self._pid_file.read_text())
+            pid = int(self._pid_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
         if self._alive(pid):
@@ -574,7 +580,8 @@ class ColibriBackend:
             done = subprocess.run(
                 [str(self.coli), "--version"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
         except (OSError, subprocess.SubprocessError):

@@ -56,7 +56,7 @@ def store_key(service: str, key: str) -> None:
     _ensure_fallback_dir()
     # Create owner-only from the start (no world-readable window).
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(key)
     os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)  # file may predate this code
 
@@ -71,7 +71,7 @@ def migrate() -> list[str]:
     """Move plaintext keys into the credential manager where it works now."""
     moved = []
     for path in plaintext_keys():
-        if _to_keyring(path.name, path.read_text().strip()):
+        if _to_keyring(path.name, path.read_text(encoding="utf-8").strip()):
             path.unlink()
             moved.append(path.name)
     return moved
@@ -117,7 +117,7 @@ def get_key(service: str) -> str | None:
             pass
     key_path = KEYCHAIN_FALLBACK_DIR / service
     if key_path.exists():
-        return key_path.read_text().strip()
+        return key_path.read_text(encoding="utf-8").strip()
     return None
 
 

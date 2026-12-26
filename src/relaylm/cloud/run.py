@@ -93,6 +93,8 @@ def _child(cmd: Sequence[str], env: Mapping[str, str]) -> int:
                 break
             except KeyboardInterrupt:
                 continue  # the terminal sent it Ctrl-C too: let it clean up
+    if code > 0x7FFFFFFF:  # a Windows crash code, more than sys.exit() takes
+        return code - (1 << 32)
     return code if code >= 0 else 128 - code  # ended by a signal: as a shell says
 
 

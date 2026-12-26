@@ -6,7 +6,9 @@ speed) on top of it, cached so they run rarely.
 
 import contextlib
 import ctypes
+import io
 import json
+import mmap
 import os
 import platform
 import random
@@ -21,6 +23,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
+from relaylm import platform as system
 from relaylm.ami.gpu_table import GPU_BANDWIDTH_GBS, UNLISTED_NVIDIA_GBS
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.hardware.detector import _nvidia_smi_path, detect
@@ -110,12 +113,13 @@ class MemoryTopology:
 def _cpu_model() -> str:
     # On Linux, platform.processor() only gives the architecture.
     try:
-        for line in _CPUINFO.read_text().splitlines():
+        for line in _CPUINFO.read_text(encoding="utf-8").splitlines():
             if line.startswith("model name"):
                 return line.split(":", 1)[1].strip()
     except OSError:
         pass
-    return platform.processor() or platform.machine() or "unknown"
+    named = system.windows_cpu_name()
+    return named or platform.processor() or platform.machine() or "unknown"
 
 
 def _memchr() -> Callable[[int, int, int], int | None]:
@@ -168,7 +172,8 @@ def _gpu_names() -> list[str]:
     out = subprocess.run(
         [binary, "--query-gpu=name", "--format=csv,noheader"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=10,
         check=True,
     ).stdout
@@ -178,7 +183,7 @@ def _gpu_names() -> list[str]:
 def _fs_type(path: Path) -> str:
     """Filesystem type of the mount holding `path`; "" without /proc/mounts."""
     try:
-        lines = _PROC_MOUNTS.read_text().splitlines()
+        lines = _PROC_MOUNTS.read_text(encoding="utf-8").splitlines()
     except OSError:
         return ""
     target = PurePosixPath(path.resolve().as_posix())
@@ -193,6 +198,8 @@ def _fs_type(path: Path) -> str:
 
 
 def storage_kind(model_dir: Path) -> str:
+    if sys.platform == "win32":
+        return system.windows_disk_kind(model_dir)
     parts = PurePosixPath(model_dir.as_posix()).parts
     if is_wsl2():
         if parts[:2] == ("/", "mnt") and len(parts) > 2 and len(parts[2]) == 1:
@@ -214,7 +221,7 @@ def storage_kind(model_dir: Path) -> str:
         if rot.exists():
             if node.name.startswith("nvme"):
                 return "nvme"
-            return "hdd" if rot.read_text().strip() == "1" else "ssd"
+            return "hdd" if rot.read_text(encoding="utf-8").strip() == "1" else "ssd"
     return "unknown"
 
 
@@ -225,13 +232,19 @@ def _check_deadline(deadline: float) -> None:
 
 def _drop_cache(fd: int) -> None:
     if fadvise := getattr(os, "posix_fadvise", None):
-        fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        fadvise(fd, 0, 0, getattr(os, "POSIX_FADV_DONTNEED"))
 
 
-def _read_at(fd: int, offset: int, n: int) -> bytes:
-    # Not os.pread: native Windows has none. One fd per thread keeps it safe.
-    os.lseek(fd, offset, os.SEEK_SET)
-    return os.read(fd, n)
+def _open_read(path: Path, block: int) -> tuple[int, Callable[[int], int]]:
+    """(descriptor, read(n) -> bytes read) for reads of up to `block` bytes.
+    On Windows they go around the page cache, which cannot be dropped there."""
+    if sys.platform != "win32":
+        fd = os.open(path, os.O_RDONLY)
+        return fd, lambda n: len(os.read(fd, n))
+    fd = system.open_unbuffered(path)
+    file = io.FileIO(fd, closefd=False)
+    buffer = memoryview(mmap.mmap(-1, block))  # page-aligned, as Windows wants
+    return fd, lambda n: file.readinto(buffer[:n]) or 0
 
 
 def _block_read(
@@ -248,14 +261,16 @@ def _block_read(
     todo = iter(offsets)  # next() on a list iterator is atomic under the GIL
 
     def worker() -> int:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        fd, read = _open_read(path, block)
         done = 0
         try:
             while time.perf_counter() - start < budget:
                 offset = next(todo, None)
                 if offset is None:
                     break
-                done += len(_read_at(fd, offset, block))
+                # Not os.pread: Windows has none. One fd per thread is safe.
+                os.lseek(fd, offset, os.SEEK_SET)
+                done += read(block)
         finally:
             os.close(fd)
         return done
@@ -273,15 +288,15 @@ def _block_read(
 
 
 def _timed_reads(path: Path, size: int, deadline: float) -> Speeds:
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    fd, read = _open_read(path, 1 << 20)
     try:
         _drop_cache(fd)
         start = time.perf_counter()
-        read = 0
-        while read < size and (chunk := os.read(fd, min(1 << 20, size - read))):
-            read += len(chunk)
+        done = 0
+        while done < size and (got := read(min(1 << 20, size - done))):
+            done += got
             _check_deadline(deadline)
-        seq = Measure(read / (time.perf_counter() - start) / 1e9, "measured")
+        seq = Measure(done / (time.perf_counter() - start) / 1e9, "measured")
     finally:
         os.close(fd)
     # Past the deadline a block probe is unknown; the figure above stays.
@@ -320,6 +335,8 @@ def _model_file(model_dir: Path, size: int) -> Path | None:
 def _no_page_cache_bypass(size: int) -> bool:
     # Without a way to drop the page cache a file that fits in RAM reads back
     # from memory, which says nothing about the disk.
+    if sys.platform == "win32":
+        return False  # read unbuffered instead
     return not hasattr(os, "posix_fadvise") and size < detect().ram_available_gb * 1e9
 
 
@@ -430,7 +447,9 @@ def machine(key: str) -> str:
 def _cache_entries() -> dict[str, Any]:
     """Entries by key; one per disk. The old one-entry file reads as empty."""
     try:
-        entries = json.loads((CONFIG_DIR / CACHE_FILE).read_text())["entries"]
+        entries = json.loads((CONFIG_DIR / CACHE_FILE).read_text(encoding="utf-8"))[
+            "entries"
+        ]
         return entries if isinstance(entries, dict) else {}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
@@ -461,7 +480,9 @@ def _save_cache(key: str, values: dict[str, float]) -> None:
     entries[key] = {"at": time.time(), "values": values}
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        (CONFIG_DIR / CACHE_FILE).write_text(json.dumps({"entries": entries}))
+        (CONFIG_DIR / CACHE_FILE).write_text(
+            json.dumps({"entries": entries}), encoding="utf-8"
+        )
     except OSError:
         pass
 
@@ -477,7 +498,12 @@ def _names() -> list[str]:
     path = CONFIG_DIR / NAMES_FILE
     none: list[str] = []
     last = _safe(
-        lambda: [n for n in json.loads(path.read_text()) if isinstance(n, str)], none
+        lambda: [
+            n
+            for n in json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(n, str)
+        ],
+        none,
     )
     try:
         names = _gpu_names()
@@ -486,7 +512,7 @@ def _names() -> list[str]:
     if names and names != last:
         with contextlib.suppress(OSError):
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(names))
+            path.write_text(json.dumps(names), encoding="utf-8")
     return names
 
 

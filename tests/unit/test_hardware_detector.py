@@ -147,7 +147,10 @@ class TestHardwareProfileVram:
 class TestMemAvailable:
     def test_reads_mem_available(self) -> None:
         meminfo = "MemTotal:       14680064 kB\nMemAvailable:    9437184 kB\n"
-        with patch("builtins.open", return_value=io.StringIO(meminfo)):
+        with (
+            patch("relaylm.platform.windows_memory", return_value=None),
+            patch("builtins.open", return_value=io.StringIO(meminfo)),
+        ):
             assert detector._read_mem_available() == 9.0
 
     def test_profile_defaults_available_to_total(self) -> None:

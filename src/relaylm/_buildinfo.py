@@ -39,14 +39,16 @@ def git_info() -> tuple[str, bool] | None:
         sha = subprocess.run(
             ["git", "-C", pkg_dir, "rev-parse", "--short", "HEAD"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
             check=True,
         ).stdout.strip()
         status = subprocess.run(
             ["git", "-C", pkg_dir, "status", "--porcelain"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=2,
             check=True,
         ).stdout.strip()

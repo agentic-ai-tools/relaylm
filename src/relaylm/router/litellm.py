@@ -16,10 +16,12 @@ import yaml
 
 from relaylm import netproxy
 from relaylm.ami.endpoints import InferenceEndpoint
-from relaylm.config.loader import CONFIG_DIR
+from relaylm.config.loader import CONFIG_DIR, owner_id
 from relaylm.container.runtime import (
     CONFIG_LABEL,
     MANAGED_LABEL,
+    OWNER_LABEL,
+    check_foreign,
     container_status,
     ensure_image,
     ensure_network,
@@ -319,6 +321,8 @@ class LiteLLMManager:
         self.image = ROUTER_IMAGE
         self.host = host
         self.workers = workers
+        # Containers of another install the user agreed to replace.
+        self.replace: list[str] = []
 
     @property
     def endpoint_url(self) -> str:
@@ -346,15 +350,16 @@ class LiteLLMManager:
             sig_text += f"|{proxy}"  # only behind a proxy, so others stay put
         sig = config_signature(sig_text, self.image, self.port)
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(text)
+        CONFIG_FILE.write_text(text, encoding="utf-8")
 
         existing = self._existing()
         match = next(
             (cid for cid, st, s in existing if st == "running" and s == sig), None
         )
         if match is None:
+            self.check_port()
             self.ensure_image()
-        for cid, _, _ in existing:
+        for cid in [*(cid for cid, _, _ in existing), *self.replace]:
             if cid != match:
                 remove_container(self.runtime, cid)
         if match is not None:
@@ -368,7 +373,11 @@ class LiteLLMManager:
             volumes=[f"{CONFIG_FILE}:/app/config.yaml:ro"],
             env=env,
             extra_args=extra_args,
-            labels={MANAGED_LABEL: _ROLE, CONFIG_LABEL: sig},
+            labels={
+                MANAGED_LABEL: _ROLE,
+                CONFIG_LABEL: sig,
+                OWNER_LABEL: owner_id(),
+            },
             network=NETWORK,
             host=self.host,
         )
@@ -378,13 +387,18 @@ class LiteLLMManager:
             )
         return (result.stdout or "").strip(), False
 
+    def check_port(self) -> None:
+        """RuntimeError when another install holds the port. Call it before
+        removing a running router, like `ensure_image`."""
+        check_foreign(self.runtime, self.port, models=False, agreed=self.replace)
+
     def ensure_image(self) -> None:
         """Pull the router image if it is missing. Call it before removing a
         running router, so a failed download leaves that one running."""
         ensure_image(self.runtime, self.image)
 
     def remove(self) -> None:
-        for cid, _, _ in self._existing():
+        for cid in [*(cid for cid, _, _ in self._existing()), *self.replace]:
             remove_container(self.runtime, cid)
 
     def wait_until_ready(

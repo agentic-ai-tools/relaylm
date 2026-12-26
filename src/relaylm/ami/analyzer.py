@@ -151,9 +151,11 @@ def analyze(
 
 def _local_card(d: Path) -> dict[str, Any] | None:
     try:
-        card = {"config": json.loads((d / "config.json").read_text())}
+        card = {"config": json.loads((d / "config.json").read_text(encoding="utf-8"))}
         index = d / "model.safetensors.index.json"
-        card["index"] = json.loads(index.read_text()) if index.exists() else None
+        card["index"] = (
+            json.loads(index.read_text(encoding="utf-8")) if index.exists() else None
+        )
         single = d / "model.safetensors"
         if card["index"] is None and single.exists():
             card["index"] = _sized(os.path.getsize(single))
@@ -339,7 +341,7 @@ def _cached_card(model: str, offline: bool) -> dict[str, Any] | None:
     saved, age = False, float("inf")
     cached: dict[str, Any] | None = None
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         if data["card"] is None or _valid(data["card"]):
             cached, age, saved = data["card"], time.time() - float(data["at"]), True
     except (OSError, ValueError, KeyError, TypeError):
@@ -358,7 +360,7 @@ def _cached_card(model: str, offline: bool) -> dict[str, Any] | None:
         ) from exc
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"at": time.time(), "card": card}))
+        path.write_text(json.dumps({"at": time.time(), "card": card}), encoding="utf-8")
     except OSError:
         pass
     return card

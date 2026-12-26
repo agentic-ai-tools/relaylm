@@ -584,6 +584,7 @@ def test_team_sizes_for_all_gpus_and_exposes_only_router() -> None:
         "team": True,
         "on_gpu": True,  # FS-001.3.7: vLLM always runs on the GPU
         "predicted_tok_s": None,  # FS-008.3.8: no speed logged
+        "replace": [],
     }
     # Autoconfig is for developer machines, not the shared server.
     assert "agents" not in result.stdout  # the summary; warnings go to stderr

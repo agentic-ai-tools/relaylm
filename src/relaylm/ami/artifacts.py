@@ -101,7 +101,7 @@ def _cached(model: str, roots: Sequence[Path]) -> Iterator[Path]:
 def _snapshots(repo_dir: Path) -> Iterator[Path]:
     """The snapshot refs/main names first, then the rest, newest first."""
     try:
-        main = (repo_dir / "refs" / "main").read_text().strip()
+        main = (repo_dir / "refs" / "main").read_text(encoding="utf-8").strip()
     except OSError:
         main = ""
     snaps = repo_dir / "snapshots"

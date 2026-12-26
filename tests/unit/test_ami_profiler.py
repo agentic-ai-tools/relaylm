@@ -113,9 +113,7 @@ def test_storage_probe_skipped_when_disk_is_tight(tmp_path, monkeypatch):
 
 
 # FS-003.6.10
-@pytest.mark.skipif(
-    not hasattr(os, "posix_fadvise"), reason="cannot drop the page cache here"
-)
+@pytest.mark.skipif(sys.platform == "darwin", reason="cannot drop the page cache here")
 def test_storage_probe_measures_and_cleans_up(tmp_path):
     seq, _ = profiler.storage_read(tmp_path, size=1 << 20)
     assert seq.source == "measured"
@@ -186,6 +184,7 @@ def test_cpu_model_comes_from_cpuinfo(monkeypatch, tmp_path):
 # FS-003.6.5
 def test_wsl_windows_mount(monkeypatch):
     monkeypatch.setattr(profiler, "is_wsl2", lambda: True)
+    monkeypatch.setattr(profiler.sys, "platform", "linux")
     assert profiler.storage_kind(Path("/mnt/c/models")) == "windows-mount"
     assert profiler.storage_kind(Path("/mnt/data/models")) != "windows-mount"
 
@@ -194,6 +193,7 @@ def test_wsl_windows_mount(monkeypatch):
 def test_wsl_virtual_disk_is_not_called_hdd(monkeypatch, tmp_path):
     # WSL2 sets the rotational flag on every virtual disk, SSD-backed or not.
     monkeypatch.setattr(profiler, "is_wsl2", lambda: True)
+    monkeypatch.setattr(profiler.sys, "platform", "linux")
     assert profiler.storage_kind(tmp_path) == "unknown"
 
 
@@ -207,6 +207,7 @@ def test_network_mount(monkeypatch, tmp_path):
     mounts.write_text(f"/dev/sda1 {root} ext4 rw 0 0\nnas:/m {escaped} nfs4 rw 0 0\n")
     monkeypatch.setattr(profiler, "_PROC_MOUNTS", mounts)
     monkeypatch.setattr(profiler, "is_wsl2", lambda: True)
+    monkeypatch.setattr(profiler.sys, "platform", "linux")
     assert profiler.storage_kind(share) == "network"
     assert profiler.storage_kind(tmp_path) == "unknown"
 

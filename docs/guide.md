@@ -250,6 +250,16 @@ The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
 defaults are auto-computed from your hardware and the selected model.
 
+#### Containers of another install
+
+RelayLM in WSL2 and RelayLM in Windows, or two users of one machine, can share
+one Docker. Every container carries the id of the install that made it, kept in
+`~/.config/relaylm/owner-id`. When another install's model server or router is
+running, `relaylm setup` names it and asks before it replaces it; `--yes`
+agrees. `fit --start`, `stop` and `providers add` never touch it, and say so
+when it is in the way. Deleting `owner-id` makes your own containers look like
+another install's.
+
 #### Override Model Selection
 
 ```bash

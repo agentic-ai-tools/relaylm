@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 # Must run before any relaylm import: config/keychain paths are computed from
 # the home directory at import time. Without this, tests overwrite the
@@ -29,9 +30,22 @@ assert str(CONFIG_DIR).startswith(_test_home), "tests must not touch the real ho
 @pytest.fixture(autouse=True)
 def _fresh_container_runtime():
     """The runtime probe is cached per process; each test patches its own."""
-    _vllm_backend._runtime.cache_clear()
+    caches = (_vllm_backend._runtime, _vllm_backend._runtime_ram_gb)
+    for cached in caches:
+        cached.cache_clear()
     yield
-    _vllm_backend._runtime.cache_clear()
+    for cached in caches:
+        cached.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_other_install(request):
+    """No test sees the containers another RelayLM runs on this machine."""
+    if "foreign" in request.path.name:
+        yield
+        return
+    with patch("relaylm.container.runtime.foreign_containers", return_value=[]):
+        yield
 
 
 @pytest.fixture(autouse=True)
