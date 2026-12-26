@@ -8,6 +8,7 @@
 - [Basic Setup](#basic-setup)
 - [Provider Configuration](#provider-configuration)
 - [Agent Configuration](#agent-configuration)
+- [Sandbox (Windows)](#sandbox-windows)
 - [Local Cloud Stack](#local-cloud-stack)
 - [Configuration Management](#configuration-management)
 - [Managing Secrets](#managing-secrets)
@@ -1032,6 +1033,62 @@ relaylm autoconfig revert
 Undoes what autoconfig wrote, and nothing else. In `~/.config/relaylm/config.yml` the `agents` section goes back to how the first autoconfig found it; providers and other settings added since are kept. In each agent config file, the settings RelayLM wrote go back to their earlier values (or are removed); your own edits since then are kept.
 
 ---
+
+## Sandbox (Windows)
+
+`relaylm sandbox` runs any program on native Windows with little of your PC in
+reach: a coding agent, a test suite, or an eval framework.
+
+```powershell
+cd C:\code\my-project
+relaylm sandbox -- opencode
+relaylm sandbox -- python run_evals.py
+relaylm cloud run --sandbox -- pytest -q
+```
+
+It needs Windows 11 24H2 or later with the updates of August 2026. On an older
+Windows nothing is started. The first run downloads Microsoft's MXC launcher
+(41 MB), which sends required diagnostic events to Microsoft.
+
+| The program can | It cannot |
+|---|---|
+| Read and change the current folder | Read the rest of your user profile |
+| Read the folders on `PATH` | Change Git hooks or `.git/config` |
+| Call your models through RelayLM's router | Use the router's admin API, or see its key |
+| Reach the hosts in `sandbox.yml` by HTTPS | Reach other hosts, your LAN, or other servers on this PC |
+| Use half of the free RAM and 512 processes | Read the clipboard, or keep running after RelayLM ends |
+
+| Option | Description |
+|---|---|
+| `--read PATH` | Another file or folder it may read (repeatable) |
+| `--write PATH` | Another file or folder it may change (repeatable) |
+| `--env NAME` | Pass on a variable of your shell (repeatable). Keys, `HF_TOKEN` and AWS credentials are not passed otherwise |
+| `--memory GB` | Memory for all its processes together |
+
+**Allowed hosts.** `~/.config/relaylm/sandbox.yml` is made on the first run and
+lists the hosts RelayLM itself needs. Edit it to add or remove some; RelayLM never
+changes it again. Refused hosts are named when the program ends, and in
+`sandbox.log`. Some hosts in the list, such as `github.com`, accept uploads, so
+remove those your program does not need. A program that ignores the standard proxy
+variables has no network.
+
+**Models.** The OpenAI, Anthropic and Bedrock SDKs, OpenCode and Claude Code are
+pointed at the router by variables. A program with `127.0.0.1:4000` written into it
+does not reach it. A model call may not name a URL to fetch, such as an image link:
+send the content itself.
+
+**What it does not protect.** The program can read everything in the project, `.env`
+files included, and can change files that you run later, such as build scripts.
+Review its changes as you would a stranger's pull request. Git repositories inside
+the project's folders are not locked. The sandbox shares the Windows kernel.
+
+**Known limits.**
+
+- Git Bash and shell hooks do not start before Git for Windows 2.98.0.
+- `python` from the Microsoft Store does not start; use another Python.
+- A tool installed in a folder that is not on `PATH`, such as one from
+  `uv tool install`, needs `--read` for that folder.
+- Networks where the internet needs a corporate proxy are not supported yet.
 
 ## Local Cloud Stack
 

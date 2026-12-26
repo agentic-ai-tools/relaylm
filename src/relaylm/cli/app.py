@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import functools
 import getpass
@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import typer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from relaylm.ami.analyzer import ModelArchitecture
     from relaylm.ami.backends import Choice
@@ -2413,6 +2414,68 @@ def revert() -> None:
     raise typer.Exit(code=1)
 
 
+@contextlib.contextmanager
+def _run_errors(cmd: list[str]) -> "Iterator[None]":
+    """Exit as a shell does when `cmd` cannot be run."""
+    try:
+        yield
+    except RuntimeError as exc:
+        raise _error_exit(exc) from exc
+    except FileNotFoundError as exc:
+        typer.echo(f"Error: command not found: {cmd[0]}", err=True)
+        raise typer.Exit(code=127) from exc
+    except OSError as exc:  # e.g. a script that is not executable
+        typer.echo(f"Error: cannot run {cmd[0]}: {exc}", err=True)
+        raise typer.Exit(code=126) from exc
+
+
+def _windows_only() -> None:
+    if sys.platform != "win32":
+        typer.echo("Error: the sandbox works on Windows only.", err=True)
+        raise typer.Exit(code=2)
+
+
+@app.command(
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def sandbox(
+    cmd: list[str] = typer.Argument(..., help="The command to run, after `--`."),
+    read: list[Path] = typer.Option(
+        [], "--read", help="Another file or folder it may read (repeatable)."
+    ),
+    write: list[Path] = typer.Option(
+        [], "--write", help="Another file or folder it may change (repeatable)."
+    ),
+    env: list[str] = typer.Option(
+        [], "--env", help="Pass on this variable of your shell (repeatable)."
+    ),
+    memory: float | None = typer.Option(
+        None, "--memory", min=0.5, help="GB for all its processes (default: half)."
+    ),
+) -> None:
+    """Run a program with little of this machine in reach (Windows).
+
+    It can change the current folder, call your models, and reach the hosts in
+    ~/.config/relaylm/sandbox.yml. Example: relaylm sandbox -- opencode
+    """
+    from relaylm import sandbox as box
+    from relaylm.cloud.run import make_proxy, router_target
+    from relaylm.config.loader import load_config
+
+    _windows_only()
+    config = load_config()
+    options = box.Options(tuple(read), tuple(write), tuple(env), memory)
+    with _run_errors(cmd):
+        code = box.run(
+            cmd,
+            make_proxy(config, "local"),
+            options,
+            openai=True,
+            router=router_target(config),
+        )
+    raise typer.Exit(code=code)
+
+
 cloud_app = typer.Typer(
     help="Local cloud stack: answer an app's Bedrock calls with the local model."
 )
@@ -2548,6 +2611,9 @@ def cloud_run(
     ),
     openai: bool = typer.Option(False, "--openai", help=_OPENAI_HELP),
     capture: bool = typer.Option(False, "--capture", help=_CAPTURE_HELP),
+    sandbox: bool = typer.Option(
+        False, "--sandbox", help="Windows: contain it, as `relaylm sandbox` does."
+    ),
 ) -> None:
     """Run a command with its model calls routed to the chosen target.
 
@@ -2557,17 +2623,18 @@ def cloud_run(
     from relaylm.cloud.run import run
     from relaylm.config.loader import load_config
 
+    if sandbox:
+        _windows_only()
     log = None if target == CloudTarget.direct else _call_log(target.value, capture)
-    try:
-        code = run(cmd, load_config(), target=target.value, openai=openai, log=log)
-    except RuntimeError as exc:
-        raise _error_exit(exc) from exc
-    except FileNotFoundError as exc:
-        typer.echo(f"Error: command not found: {cmd[0]}", err=True)
-        raise typer.Exit(code=127) from exc
-    except OSError as exc:  # e.g. a script that is not executable
-        typer.echo(f"Error: cannot run {cmd[0]}: {exc}", err=True)
-        raise typer.Exit(code=126) from exc
+    with _run_errors(cmd):
+        code = run(
+            cmd,
+            load_config(),
+            target=target.value,
+            openai=openai,
+            log=log,
+            sandbox=sandbox,
+        )
     if log is not None:
         typer.echo(one_line(log, code), err=True)
     raise typer.Exit(code=code)
