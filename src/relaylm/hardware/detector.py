@@ -3,6 +3,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from relaylm import platform
+
 _WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
 
 
@@ -66,17 +68,21 @@ class HardwareProfile:
 
 
 def _read_meminfo() -> float:
+    if memory := platform.windows_memory():
+        return round(memory[0] / 1024**3, 1)
     return _read_meminfo_field("MemTotal:") or _read_sysctl_mem()
 
 
 def _read_mem_available() -> float:
-    """Free RAM incl. reclaimable cache; total where /proc/meminfo is absent."""
+    """Free RAM incl. reclaimable cache; total where the system does not say."""
+    if memory := platform.windows_memory():
+        return round(memory[1] / 1024**3, 1)
     return _read_meminfo_field("MemAvailable:") or _read_meminfo()
 
 
 def _read_meminfo_field(field: str) -> float | None:
     try:
-        with open("/proc/meminfo") as f:
+        with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
                 if line.startswith(field):
                     kb = int(line.split()[1])
@@ -89,7 +95,11 @@ def _read_meminfo_field(field: str) -> float | None:
 def _read_sysctl_mem() -> float:
     try:
         result = subprocess.run(
-            ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5
+            ["sysctl", "-n", "hw.memsize"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
         )
         if result.returncode == 0:
             return round(int(result.stdout.strip()) / 1024**3, 1)
@@ -118,7 +128,8 @@ def _detect_nvidia_gpu() -> tuple[bool, list[float], list[float]]:
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         if result.returncode == 0:
@@ -146,7 +157,8 @@ def _gpu_compute_cap() -> float | None:
         result = subprocess.run(
             [binary, "--query-gpu=compute_cap", "--format=csv,noheader"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         if result.returncode == 0 and result.stdout.strip():

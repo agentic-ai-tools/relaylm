@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from relaylm.config.loader import owner_id
 from relaylm.container import runtime
 
 
@@ -188,7 +189,8 @@ class TestRunContainer:
 
 class TestListManagedContainers:
     def test_parses_pipe_separated_rows(self) -> None:
-        stdout = "abc123|running|sigA\ndef456|exited|sigB\n"
+        ours = f"true|{owner_id()}|img|"
+        stdout = f"abc123|running|sigA|{ours}\ndef456|exited|sigB|{ours}\n"
         completed = MagicMock(returncode=0, stdout=stdout, stderr="")
         with patch("subprocess.run", return_value=completed) as run:
             rows = runtime.list_managed_containers("docker")
@@ -203,7 +205,8 @@ class TestListManagedContainers:
         assert cmd[idx + 1] == "label=relaylm.managed=true"
 
     def test_skips_malformed_rows(self) -> None:
-        stdout = "abc|running|sigA\n\n|||\ndef|exited|sigB\n"
+        ours = f"true|{owner_id()}|img|"
+        stdout = f"abc|running|sigA|{ours}\n\n|||\ndef|exited|sigB|{ours}\n"
         completed = MagicMock(returncode=0, stdout=stdout, stderr="")
         with patch("subprocess.run", return_value=completed):
             rows = runtime.list_managed_containers("docker")

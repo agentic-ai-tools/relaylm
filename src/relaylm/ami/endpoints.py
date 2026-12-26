@@ -36,7 +36,10 @@ def _file() -> Path:
 def load() -> list[InferenceEndpoint]:
     """The registry; unreadable or malformed reads as empty."""
     try:
-        return [InferenceEndpoint(**r) for r in json.loads(_file().read_text())]
+        return [
+            InferenceEndpoint(**r)
+            for r in json.loads(_file().read_text(encoding="utf-8"))
+        ]
     except (OSError, ValueError, TypeError):
         return []
 
@@ -46,7 +49,7 @@ def _save(records: Iterable[InferenceEndpoint]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump([asdict(r) for r in records], f, indent=2)
         os.replace(tmp, path)
     except BaseException:

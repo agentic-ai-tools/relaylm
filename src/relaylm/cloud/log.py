@@ -183,7 +183,7 @@ class Prices:
 def load_prices(path: Path) -> Prices:
     """Read `model: {input: x, output: y}` (USD per 1k tokens); ValueError if bad."""
     try:
-        data = yaml.safe_load(path.read_text()) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"{path} is not valid YAML: {exc}") from exc
     if not isinstance(data, dict):

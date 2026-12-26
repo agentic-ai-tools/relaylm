@@ -8,15 +8,19 @@ from pathlib import Path
 from typing import Any
 
 from relaylm import netproxy
+from relaylm.config.loader import owner_id
 from relaylm.container.runtime import (
     CONFIG_LABEL,
     MANAGED_LABEL,
+    OWNER_LABEL,
     PullProgress,
+    check_foreign,
     container_args,
     container_status,
     detect_runtime,
     ensure_image,
     ensure_network,
+    gpu_help,
     list_managed_containers,
     remove_container,
     run_container,
@@ -25,7 +29,7 @@ from relaylm.container.runtime import (
 )
 from relaylm.httpcheck import http_ok
 from relaylm.models.access import gated_help
-from relaylm.models.registry import ModelSpec, tool_parser
+from relaylm.models.registry import REGISTRY, ModelSpec, tool_parser
 from relaylm.models.selector import MIN_CONTEXT_TOKENS, Backend
 
 WaitTick = Callable[[float, str | None], None]
@@ -306,6 +310,8 @@ class VLLMManager:
             self.image: str = VLLM_IMAGE
         else:
             self.image = LLAMACPP_CUDA_IMAGE if gpu else LLAMACPP_IMAGE
+        # Containers of another install the user agreed to replace.
+        self.replace: list[str] = []
 
     def _backend_args(self, specs: list[ModelSpec], gpu: bool) -> list[str]:
         if self.backend == "llamacpp":
@@ -384,6 +390,7 @@ class VLLMManager:
         labels = {
             MANAGED_LABEL: "true",
             CONFIG_LABEL: self._signature(specs, gpu, overrides),
+            OWNER_LABEL: owner_id(),
         }
 
         # Joined at start: rootless Podman's default "pasta" network can't be
@@ -404,6 +411,7 @@ class VLLMManager:
         if result.returncode != 0:
             raise RuntimeError(
                 f"Failed to start {self.label} container: {result.stderr.strip()}"
+                + (gpu_help(self.runtime, result.stderr) if gpu else "")
             )
         container_id = (result.stdout or "").strip()
         return container_id, resolved
@@ -412,22 +420,28 @@ class VLLMManager:
         rows = list_managed_containers(self.runtime)
         return [ManagedContainer(id=i, status=s, signature=g) for i, s, g in rows]
 
-    def held_memory_gb(self, spec: ModelSpec, total_vram_gb: float) -> float | None:
-        """Memory our running server holds, ours to reuse when picking again.
+    def held_memory_gb(
+        self, spec: ModelSpec | None, total_vram_gb: float
+    ) -> float | None:
+        """Memory our running server holds, ours to reuse when picking again; or
+        that of the one in `replace`, whose model is known by its file.
 
         vLLM: its `--gpu-memory-utilization` share of VRAM. llama.cpp: the
         estimate for `spec` (the saved model) at the container's `-c`. None
         when nothing runs or the arguments can't be read.
         """
-        for c in self.find_existing():
-            if c.status != "running":
-                continue
-            args = container_args(self.runtime, c.id)
+        running = [c.id for c in self.find_existing() if c.status == "running"]
+        for cid in running or self.replace:
+            args = container_args(self.runtime, cid)
+            if not running and "--hf-file" in args:
+                file = args[args.index("--hf-file") + 1]
+                known = (s for s in REGISTRY if s.gguf)
+                spec = next((s for s in known if s.gguf_repo_file[1] == file), None)
             try:
                 if "--gpu-memory-utilization" in args:
                     i = args.index("--gpu-memory-utilization")
                     return float(args[i + 1]) * total_vram_gb
-                if "--hf-file" in args and spec.gguf is not None:
+                if "--hf-file" in args and spec and spec.gguf is not None:
                     return spec.gguf_runtime_gb(int(args[args.index("-c") + 1]))
             except (IndexError, ValueError):
                 return None
@@ -456,6 +470,7 @@ class VLLMManager:
         """
         desired_sig = self._signature(specs, gpu, overrides)
         existing = self.find_existing()
+        check_foreign(self.runtime, self.port, models=True, agreed=self.replace)
 
         match = next(
             (
@@ -469,6 +484,8 @@ class VLLMManager:
             for c in existing:
                 if c.id != match.id:
                     self.shutdown(c.id)
+            for cid in self.replace:
+                self.shutdown(cid)
             return (match.id, True, None)
 
         running_mismatch = [
@@ -492,8 +509,8 @@ class VLLMManager:
 
         # First, so a failed download leaves the old server running.
         self.ensure_image(on_progress=on_pull_progress)
-        for c in existing:
-            self.shutdown(c.id)
+        for cid in [*(c.id for c in existing), *self.replace]:
+            self.shutdown(cid)
 
         new_id, resolved = self.start_container(
             specs,
