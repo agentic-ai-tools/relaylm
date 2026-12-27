@@ -15,6 +15,9 @@ RelayLM's FS-010 release covers:
 - The LiteLLM router container sending prompts to local model servers: setup's vLLM or llama.cpp container, and a Colibrì host process started by `relaylm fit --start`.
 - The `endpoints.json` registry that chooses those servers.
 - `relaylm stop`.
+- Colibrì as a native Windows process, reached from the router container (FS-011).
+- Process mode on Windows: llama.cpp and LiteLLM as processes of the user, downloaded by RelayLM (FS-011).
+- The sandbox on Windows: an untrusted program in an MXC container, and the gate it reaches RelayLM through (FS-011).
 
 Out of scope:
 
@@ -38,7 +41,11 @@ flowchart LR
     agent[Coding agent]
     cli[relaylm CLI]
     registry[(endpoints.json)]
+    gate[Sandbox gate]
     coli[Colibri coli serve, gateway:8001]
+  end
+  subgraph box[MXC container, untrusted]
+    program[Program in the sandbox]
   end
   subgraph net[relaylm container network]
     router[LiteLLM router container]
@@ -55,6 +62,8 @@ flowchart LR
   router -.-> coli
   router -.-> provider
   other -.-> coli
+  program -.-> gate
+  gate -.-> router
 ```
 
 ## STRIDE
@@ -67,6 +76,22 @@ flowchart LR
 | I-2 | Router to cloud | Information disclosure | When the local server dies, `relaylm-auto` sends prompts meant for the local model to the cloud provider | 3 | 2 | 6 Medium | Accepted: the user configured that provider for `relaylm-auto`, which already sends hard prompts there; `local` never falls back (FS-010.3.9) | relaylm maintainers | `test_auto_falls_back_to_the_cloud_on_any_error` |
 | D-1 | Other containers to Colibrì | Denial of service | Another container on the `relaylm` network, or a local program, floods Colibrì, which has no key | 2 | 2 | 4 Low | Accepted: only RelayLM's own containers join that network, and local programs can already reach any local port | relaylm maintainers | |
 | E-1 | relaylm stop | Elevation of privilege | `stop` ends an unrelated process whose pid was recycled from Colibrì | 1 | 3 | 3 Low | `colibri.pid` is trusted only while `/proc/<pid>/cmdline` names `coli serve` (FS-006.3.6); the stop runs as the user | relaylm maintainers | `test_stop_ignores_a_pid_that_is_not_coli` |
+| I-3 | Colibrì on Windows | Information disclosure | A container outside the `relaylm` network reaches Colibrì on `127.0.0.1` through `host.docker.internal` and uses the model, which has no key | 2 | 2 | 4 Low | Listens on loopback only, so other machines cannot; Colibrì refuses every `Host` name but its own and the one RelayLM passes with `--allowed-host`, which stops web pages (DNS rebinding) but not a container; accepted for containers, which the user starts | relaylm maintainers | `test_windows_router_url_is_asked_from_the_container` |
+| E-2 | relaylm stop on Windows | Elevation of privilege | `stop` ends an unrelated process, and all it started, whose pid was recycled from Colibrì | 1 | 3 | 3 Low | The pid counts only with the creation time recorded at the start | relaylm maintainers | `test_stop_ignores_a_pid_that_is_not_coli`, `test_a_recycled_pid_is_not_ours_on_windows` |
+| E-3 | Starting `coli` on Windows | Elevation of privilege | A model path with `&` or `%` runs a command through `cmd.exe` | 1 | 4 | 4 Low | RelayLM runs the `coli` script with its own Python and an argument list, never `coli.cmd` | relaylm maintainers | `test_odd_model_path_arrives_unchanged` |
+| T-2 | llama.cpp download | Tampering | A changed release archive or a broken connection makes RelayLM run another program as the user | 1 | 5 | 5 Low | HTTPS; each archive's SHA-256 is fixed in the source and checked before unpacking; paths that leave the folder are refused; a failed check installs nothing | relaylm maintainers | `test_a_bad_archive_installs_nothing` |
+| T-3 | LiteLLM from PyPI | Tampering | A malicious release of a LiteLLM dependency runs as the user, with the provider keys in its environment; no container holds it | 1 | 5 | 5 Low | LiteLLM's own version is pinned; its environment is separate from RelayLM's; its dependencies resolve at install time, accepted as with `--native` on Linux; container mode stays available | relaylm maintainers | |
+| I-4 | Process mode servers | Information disclosure | llama.cpp, which has no key, or the router is reachable from other machines | 1 | 3 | 3 Low | Both get `--host 127.0.0.1`, and variables of the user's shell that could change it do not reach them | relaylm maintainers | `test_llamacpp_listens_on_loopback_and_needs_its_gpu`, `test_a_server_gets_a_clean_environment` |
+| I-5 | Process mode environment | Information disclosure | Keys of the user's shell or of a project's `.env` reach a server and its logs | 2 | 3 | 6 Medium | Servers get a fixed list of variables, and run in the config directory, where LiteLLM finds no project `.env`; keys are never in arguments | relaylm maintainers | `test_a_server_gets_a_clean_environment` |
+| S-2 | Process mode ports | Spoofing | Another program already listens on the model or router port, and RelayLM takes it for its server | 2 | 3 | 6 Medium | The port must be free, or held by our recorded process, before a start | relaylm maintainers | `test_a_port_another_program_holds` |
+| T-4 | Sandbox to the project's Git folder | Tampering | A sandboxed program plants a hook, a setting or a `commondir` file, and Git runs it outside later | 1 | 5 | 5 Low | What makes Git run programs is read-only, also before it exists; `.git` is held open so that it cannot be swapped; a new `.git` is reported | relaylm maintainers | `test_escapes_fail_and_work_goes_on`, `test_a_git_folder_is_locked` |
+| T-5 | Sandbox, next run | Tampering | A program leaves a link or a forged `pyvenv.cfg` or `.git` file, so that the next run opens another folder to it | 1 | 4 | 4 Low | Links out of the project are not followed; a worktree must point back; a Python folder must hold Python; the container cannot make links | relaylm maintainers | `test_what_a_program_left_behind_opens_nothing_next_time`, `test_a_worktree_adds_the_shared_folder_only_if_it_points_back` |
+| T-6 | MXC launcher download | Tampering | A changed launcher runs as the user and contains nothing | 1 | 5 | 5 Low | SHA-256 fixed in the source; without support for the policy nothing is started | relaylm maintainers | `test_a_changed_launcher_is_not_used`, `test_no_support_starts_nothing` |
+| I-6 | Sandbox to the network | Information disclosure | A program sends the project's code away, or reaches the LAN and other local servers | 2 | 4 | 8 Medium | No network in the container; the gate opens port 443 of listed names only, at an address checked to be public. Accepted: some listed hosts take uploads; the user edits the list | relaylm maintainers | `test_refused_hosts`, `test_escapes_fail_and_work_goes_on` |
+| I-7 | Sandbox to the router | Information disclosure | A model call names a URL that the router, a provider or the model server fetches from outside, past the allow list | 2 | 4 | 8 Medium | The gate refuses calls with such fields and writes each request anew. Accepted: a cloud provider's own web tools | relaylm maintainers | `test_urls_that_others_would_fetch` |
+| E-4 | Sandbox to the router | Elevation of privilege | A program uses the router's administration or its key | 1 | 4 | 4 Low | A fixed list of paths; one request per connection; the gate adds the key, which never enters the container | relaylm maintainers | `test_nothing_but_model_calls_reaches_the_router`, `test_a_request_cannot_smuggle_another` |
+| S-3 | The gate's pipe | Spoofing | Another local program uses the gate, and so the router's key | 1 | 3 | 3 Low | Random name, first-instance flag, access for this user and app containers on this machine only, and a token per launch | relaylm maintainers | |
+| D-2 | Sandbox | Denial of service | A program uses all memory, or leaves processes behind | 2 | 2 | 4 Low | A job object limits memory and processes, and ends all when RelayLM ends. Accepted: it can fill the disk | relaylm maintainers | `test_killing_relaylm_ends_the_program` |
 | R-1 | Router build | Repudiation | Nobody can tell which server answered a prompt after a dead endpoint was dropped | 2 | 1 | 2 Low | Accepted: each build prints the endpoints it dropped; the router logs the model name of each call | relaylm maintainers | |
 
 ## STRIDE-AI
@@ -83,6 +108,7 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | C-1 | T-1, AI-1 | Prompts with source code go to a server an attacker runs | 1 | 4 | 4 Low | Registry under user-only permissions (Infrastructure); model id and pid check before each build (Application) | Build output names dropped or replaced endpoints | `test_dead_endpoint_is_dropped_at_the_next_build` |
 | C-2 | S-1, AI-1 | A local program takes over port 8001 after Colibrì dies and answers agent prompts | 1 | 4 | 4 Low | Model id and pid check (Application); gateway address unreachable from other machines (Infrastructure) | Build output names the dropped endpoint | `test_restart_keeps_a_running_colibri` |
+| C-3 | T-4, I-6 | An agent misled by text it read runs code outside the sandbox through Git, and sends source code away | 1 | 5 | 5 Low | Read-only Git files (Infrastructure); allow list in the gate (Edge) | A new `.git` and refused hosts are named at the end; `sandbox.log` | `test_escapes_fail_and_work_goes_on` |
 
 ## Residual risk
 
@@ -91,4 +117,7 @@ flowchart LR
 
 ## Review
 
+- 2026-12-26: added Colibrì on native Windows (FS-011): I-3, E-2 and E-3.
+- 2026-12-26: added the sandbox on Windows (FS-011): T-4, T-5, T-6, I-6, I-7, E-4, S-3, D-2 and C-3.
+- 2026-12-26: added process mode on Windows (FS-011): T-2, T-3, I-4, I-5 and S-2.
 - 2026-12-20: first model, scoped to FS-010. Not yet reviewed by a second person; pull request to follow.

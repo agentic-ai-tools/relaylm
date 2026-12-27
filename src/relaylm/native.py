@@ -41,7 +41,8 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 def preflight() -> None:
     """Raise RuntimeError unless this host can take a native install."""
     if not sys.platform.startswith("linux"):
-        raise RuntimeError("--native needs Linux (systemd + NVIDIA driver).")
+        hint = " Use --team, which runs in containers." * (sys.platform == "win32")
+        raise RuntimeError("--native needs Linux (systemd + NVIDIA driver)." + hint)
     if os.geteuid() != 0:  # type: ignore[attr-defined,unused-ignore]
         raise RuntimeError("--native installs system services: run it with sudo.")
     for tool in ("nvidia-smi", "systemctl"):
@@ -152,8 +153,14 @@ def _write(path: Path, text: str, mode: int) -> bool:
     return True
 
 
+def _in_venv(venv: Path, program: str) -> Path:
+    if sys.platform == "win32":
+        return venv / "Scripts" / f"{program}.exe"
+    return venv / "bin" / program
+
+
 def _installed(venv: Path, package: str) -> str | None:
-    python = venv / "bin" / "python"
+    python = _in_venv(venv, "python")
     if not python.exists():
         return None
     code = f"import importlib.metadata as m; print(m.version({package!r}))"
@@ -167,13 +174,13 @@ def _installed(venv: Path, package: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _ensure_venv(venv: Path, package: str, requirement: str, version: str) -> bool:
+def ensure_venv(venv: Path, package: str, requirement: str, version: str) -> bool:
     """Install `requirement` into `venv` unless present at `version`."""
     if _installed(venv, package) == version:
         return False
     uv = shutil.which("uv")
     if uv:
-        if not (venv / "bin" / "python").exists():
+        if not _in_venv(venv, "python").exists():
             _run([uv, "venv", "--seed", str(venv)])
         _run(
             [
@@ -181,14 +188,14 @@ def _ensure_venv(venv: Path, package: str, requirement: str, version: str) -> bo
                 "pip",
                 "install",
                 "--python",
-                str(venv / "bin" / "python"),
+                str(_in_venv(venv, "python")),
                 requirement,
             ]
         )
     else:
-        if not (venv / "bin" / "python").exists():
+        if not _in_venv(venv, "python").exists():
             _run([sys.executable, "-m", "venv", str(venv)])
-        _run([str(venv / "bin" / "pip"), "install", requirement])
+        _run([str(_in_venv(venv, "pip")), "install", requirement])
     return True
 
 
@@ -256,10 +263,10 @@ def install(
     pending.touch()
     try:
         _ensure_user()
-        new_vllm = _ensure_venv(
+        new_vllm = ensure_venv(
             OPT / "vllm", "vllm", f"vllm=={VLLM_VERSION}", VLLM_VERSION
         )
-        new_litellm = _ensure_venv(
+        new_litellm = ensure_venv(
             OPT / "litellm",
             "litellm",
             f"litellm[proxy]=={LITELLM_VERSION}",

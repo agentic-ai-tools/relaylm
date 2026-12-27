@@ -8,6 +8,7 @@
 - [Basic Setup](#basic-setup)
 - [Provider Configuration](#provider-configuration)
 - [Agent Configuration](#agent-configuration)
+- [Sandbox (Windows)](#sandbox-windows)
 - [Local Cloud Stack](#local-cloud-stack)
 - [Configuration Management](#configuration-management)
 - [Managing Secrets](#managing-secrets)
@@ -24,7 +25,7 @@
 | RAM | 8 GB (16 GB recommended for larger models) |
 | CPU | 4 cores |
 | Disk | 10 GB free for model storage |
-| Container Runtime | Podman or Docker |
+| Container Runtime | Podman or Docker; optional on Windows |
 
 ### GPU Recommendations
 
@@ -55,7 +56,7 @@ nproc
 nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits
 ```
 
-On WSL2, use the same Linux commands inside the distro. `nvidia-smi` works
+On Windows, `relaylm setup` prints all of this. On WSL2, use the same Linux commands inside the distro. `nvidia-smi` works
 when the Windows-side NVIDIA CUDA on WSL driver is installed.
 
 ---
@@ -94,10 +95,35 @@ relaylm --help
 You should see the list of available commands, starting with `setup`, `fit`,
 `bench` and `stop`.
 
+### Windows
+
+RelayLM runs natively on Windows 11, with CUDA on NVIDIA GPUs. In PowerShell,
+[install uv](https://docs.astral.sh/uv/getting-started/installation/), then:
+
+```powershell
+uv tool install relaylm
+relaylm setup
+```
+
+For a GPU, install the current
+[NVIDIA driver](https://www.nvidia.com/drivers); no CUDA toolkit is needed.
+
+| You have | What runs |
+|---|---|
+| Docker Desktop or Podman, running | Containers, as on Linux. vLLM serves on GPUs with 24 GB of VRAM or more |
+| Neither | llama.cpp and LiteLLM as [Windows processes](#without-containers-windows) |
+
+`relaylm setup --team` needs Docker or Podman. If RelayLM also runs in WSL2 on the
+same Docker Desktop, setup asks before it replaces those containers. To keep both,
+give one of them [other ports](#custom-port).
+
+To run agents, tests or evals with less of the PC in reach, see the
+[Sandbox](#sandbox-windows).
+
 ### Windows (WSL2)
 
-Native Windows Python is not supported. Install and run RelayLM inside a WSL2
-Linux distro on Windows 10 22H2+ or Windows 11.
+RelayLM also runs inside a WSL2 Linux distro on Windows 10 22H2+ or Windows 11.
+Choose it when your projects live in the distro.
 
 1. **Enable WSL2 and install Ubuntu** (Windows PowerShell, as administrator):
 
@@ -235,7 +261,7 @@ relaylm setup [OPTIONS]
 |--------|-------------|
 | `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
-| `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman) |
+| `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman). `none`, on Windows only: run the servers as Windows processes, without containers |
 | `--port INTEGER` | vLLM port (default: the last setup's, else 8000) |
 | `--router TEXT` | Prompt router: `litellm` (default) or `none` |
 | `--router-port INTEGER` | Prompt router port (default: the last setup's, else 4000) |
@@ -249,6 +275,25 @@ relaylm setup [OPTIONS]
 The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
 defaults are auto-computed from your hardware and the selected model.
+
+#### Without containers (Windows)
+
+On Windows, `relaylm setup` uses Podman or Docker when one works, and otherwise
+runs llama.cpp and LiteLLM as Windows processes. It says which and why, and
+later setups keep that choice. `--runtime none` and `--runtime docker` change
+it; the servers of the old mode stop once the new downloads are complete.
+
+- The first setup downloads llama.cpp (up to 770 MB with CUDA, 25 MB without)
+  and installs LiteLLM, both into `~/.config/relaylm/engines`. RelayLM checks
+  the SHA-256 of the llama.cpp archives. LiteLLM comes from PyPI, in its own
+  virtual environment.
+- vLLM and `--team` need containers. Without them llama.cpp serves on any GPU.
+- Both servers listen on `127.0.0.1` only and write to `llamacpp.log` and
+  `litellm.log` in `~/.config/relaylm`.
+- If the GPU cannot be used, setup fails and says why. It never falls back to
+  the CPU by itself.
+- `relaylm stop` ends all servers in this mode, those `setup` started too.
+  `relaylm setup --yes` starts them again, also after a reboot.
 
 #### Containers of another install
 
@@ -510,7 +555,7 @@ missing, or its files do not fully describe it. `fit --json` has this as
 Prompt processing speed is not estimated. Models streamed
 from disk are slow (often under 1 token per second on a 5 GB/s NVMe drive);
 streaming needs a local NVMe or SSD, not a network drive or a Windows drive
-under `/mnt/c` in WSL2. Native Windows is not supported yet.
+under `/mnt/c` in WSL2.
 
 `relaylm fit --start` then starts the largest useful model on the backend and
 placement `fit` printed for it (on a tie between backends, vLLM, then
@@ -534,7 +579,7 @@ runs in a container, on the gateway address of RelayLM's `relaylm` container
 network, so the router can reach it. RelayLM never installs Colibrì or downloads its
 models.
 
-To install it, you need Python 3.10 or newer as the `python3` on your
+To install it on Linux or in WSL2, you need Python 3.10 or newer as the `python3` on your
 `PATH`, and a C compiler. If your distro's Python is older, put a current
 one in a virtual environment with [uv](https://docs.astral.sh/uv/):
 
@@ -556,7 +601,27 @@ CPU only; to use the GPU, build Colibrì for CUDA yourself.
 `coli` runs on the first `python3` on `PATH`, so activate that venv in the
 shell where you run `relaylm fit` and `fit --start` too.
 
-It runs on Linux and in WSL2 only, not on macOS or native Windows. Keep its models on a local
+On Windows there is nothing to build:
+
+1. Download `colibri-v2.4.0-windows-x86_64.zip` from [Colibrì's
+   releases](https://github.com/JustVugg/colibri/releases/tag/v2.4.0). With an
+   NVIDIA RTX 30 series card or newer, also download
+   `colibri-v2.4.0-windows-x86_64-cuda.zip`, which holds the CUDA engines.
+2. Compare `Get-FileHash <file>` with the release's `SHA256SUMS.txt`.
+3. Unpack both into one folder and name it in `config.yml`:
+
+   ```yaml
+   ami:
+     colibri:
+       path: C:\colibri
+   ```
+
+RelayLM runs it with its own Python. There Colibrì always listens on
+`127.0.0.1`, and a container router reaches it as `host.docker.internal`
+(Podman: `host.containers.internal`). `fit --start` asks for its model list
+from inside the router's container first, and says when that fails.
+
+It runs on Linux, in WSL2 and on Windows, not on macOS. Keep its models on a local
 NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
 experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
 then on `PATH`, then in `~/colibri/c/coli`.
@@ -643,7 +708,8 @@ the others are reachable by their model name, for example
   prints to use it directly.
 
 Colibrì has no API key. On the gateway address, other containers and programs
-on this machine can reach it, but other machines cannot.
+on this machine can reach it, but other machines cannot. On Windows that goes
+for every container of Docker or Podman, whatever its network.
 
 #### Measured speed
 
@@ -793,8 +859,7 @@ and access to gated models (e.g. some Llama and Mistral releases).
      echo 'export HF_TOKEN=hf_xxx...' >> ~/.bashrc
      ```
 
-   - **Windows PowerShell** (only relevant if you ever run RelayLM
-     natively on Windows — currently unsupported, see WSL2 above):
+   - **Windows PowerShell**:
 
      ```powershell
      $env:HF_TOKEN = "hf_xxx..."
@@ -802,11 +867,10 @@ and access to gated models (e.g. some Llama and Mistral releases).
      setx HF_TOKEN "hf_xxx..."
      ```
 
-   On WSL2, set the variable **inside the distro**, not in PowerShell —
-   `relaylm setup` runs inside WSL2, and PowerShell env vars do not
-   propagate unless `WSLENV` is configured.
+   For RelayLM in WSL2, set the variable **inside the distro**: PowerShell's
+   variables do not reach it unless `WSLENV` is configured.
 
-4. **Run `relaylm setup`** — the token is forwarded to the vLLM container
+4. **Run `relaylm setup`** — the token is forwarded to the model server
    automatically. If you omit `--yes`, you will be prompted interactively
    if the env var is not set.
 
@@ -992,6 +1056,62 @@ relaylm autoconfig revert
 Undoes what autoconfig wrote, and nothing else. In `~/.config/relaylm/config.yml` the `agents` section goes back to how the first autoconfig found it; providers and other settings added since are kept. In each agent config file, the settings RelayLM wrote go back to their earlier values (or are removed); your own edits since then are kept.
 
 ---
+
+## Sandbox (Windows)
+
+`relaylm sandbox` runs any program on native Windows with little of your PC in
+reach: a coding agent, a test suite, or an eval framework.
+
+```powershell
+cd C:\code\my-project
+relaylm sandbox -- opencode
+relaylm sandbox -- python run_evals.py
+relaylm cloud run --sandbox -- pytest -q
+```
+
+It needs Windows 11 24H2 or later with the updates of August 2026. On an older
+Windows nothing is started. The first run downloads Microsoft's MXC launcher
+(41 MB), which sends required diagnostic events to Microsoft.
+
+| The program can | It cannot |
+|---|---|
+| Read and change the current folder | Read the rest of your user profile |
+| Read the folders on `PATH` | Change Git hooks or `.git/config` |
+| Call your models through RelayLM's router | Use the router's admin API, or see its key |
+| Reach the hosts in `sandbox.yml` by HTTPS | Reach other hosts, your LAN, or other servers on this PC |
+| Use half of the free RAM and 512 processes | Read the clipboard, or keep running after RelayLM ends |
+
+| Option | Description |
+|---|---|
+| `--read PATH` | Another file or folder it may read (repeatable) |
+| `--write PATH` | Another file or folder it may change (repeatable) |
+| `--env NAME` | Pass on a variable of your shell (repeatable). Keys, `HF_TOKEN` and AWS credentials are not passed otherwise |
+| `--memory GB` | Memory for all its processes together |
+
+**Allowed hosts.** `~/.config/relaylm/sandbox.yml` is made on the first run and
+lists the hosts RelayLM itself needs. Edit it to add or remove some; RelayLM never
+changes it again. Refused hosts are named when the program ends, and in
+`sandbox.log`. Some hosts in the list, such as `github.com`, accept uploads, so
+remove those your program does not need. A program that ignores the standard proxy
+variables has no network.
+
+**Models.** The OpenAI, Anthropic and Bedrock SDKs, OpenCode and Claude Code are
+pointed at the router by variables. A program with `127.0.0.1:4000` written into it
+does not reach it. A model call may not name a URL to fetch, such as an image link:
+send the content itself.
+
+**What it does not protect.** The program can read everything in the project, `.env`
+files included, and can change files that you run later, such as build scripts.
+Review its changes as you would a stranger's pull request. Git repositories inside
+the project's folders are not locked. The sandbox shares the Windows kernel.
+
+**Known limits.**
+
+- Git Bash and shell hooks do not start before Git for Windows 2.98.0.
+- `python` from the Microsoft Store does not start; use another Python.
+- A tool installed in a folder that is not on `PATH`, such as one from
+  `uv tool install`, needs `--read` for that folder.
+- Networks where the internet needs a corporate proxy are not supported yet.
 
 ## Local Cloud Stack
 
@@ -1302,11 +1422,11 @@ your agents may run as well.
 **Symptom**: after a restart, your agent or `relaylm cloud run` can't reach
 the router (`Connection refused`, or "router is not answering").
 
-**Cause**: RelayLM's containers don't restart by themselves. They stay
+**Cause**: RelayLM's servers don't restart by themselves. They stay
 stopped after a reboot, a crash, or a container runtime restart.
 
 **Solution**: make sure the container runtime is running (on Windows, start
-Docker Desktop), then run setup again:
+Docker Desktop, if you use it), then run setup again:
 
 ```bash
 relaylm setup --yes          # developer machine
@@ -1314,7 +1434,7 @@ relaylm cloud setup --yes    # if you use only the local cloud stack
 relaylm setup --team --yes   # team server installed with containers
 ```
 
-Setup starts new containers with your saved settings (ports, container
+Setup starts new servers with your saved settings (ports, container
 runtime and, with `--team`, the listen address):
 
 - **Model files**: they are cached in `~/.cache/huggingface`, so nothing is

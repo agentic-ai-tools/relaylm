@@ -66,7 +66,7 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
   - `model_id` is read from `/v1/models`; if that read fails, it falls back to `model`.
   - `ContainerBackend`: `router_url` is `http://relaylm-vllm:8000/v1`, and `container_id` is set only for a container it created.
   - `ColibriBackend`: `pid` is the process it started, and `context` and `params_b` come from the plan and the analyzed model.
-- **FS-010.3.4** Colibrì's bind address:
+- **FS-010.3.4** Colibrì's bind address (on native Windows: [FS-011.3.32](FS-011-native-windows-support.md)):
   - When the router is a container (`router.type: litellm` and `install` is not `native`), `coli serve` binds the gateway address of the `relaylm` container network, and `router_url` uses that address. The address is used only when `<runtime> network inspect` reports it and this host can bind a socket to it. A LAN address is never used.
   - With a native router, it binds `127.0.0.1`, and `router_url` equals `host_url`.
   - With no router, it binds `127.0.0.1`, and `router_url` is `None`: a router set up later runs in a container, which cannot reach that address.
@@ -77,7 +77,7 @@ As a result, FS-002.6.2 (a chat through the router answered by Colibrì) is unme
 
   This replaces FS-008.3.6's rule that only the router's own model is refreshed. A start that fails or is too slow registers nothing.
 - **FS-010.3.6** `relaylm setup` registers the endpoint of the server it runs before it builds the router, with `container_id` set to `None`. For a native install, `router_url` is `http://127.0.0.1:<port>/v1`.
-- **FS-010.3.7** Each router build (by setup, `providers add`, `fit --start` or `stop`) takes the live endpoints. The output names each dropped record as `Dropped <model> on <backend>: it no longer answers.`
+- **FS-010.3.7** Each router build (by setup, `providers add`, `fit --start` or `stop`) takes the live endpoints. The output names each dropped record as `Dropped <model> on <backend>: it no longer answers.` On native Windows: [FS-011.3.24](FS-011-native-windows-support.md).
   - A stored record is live when its `host_url` answers `/v1/models` with its `model_id`, and, when it has a `pid`, that process is still `coli serve` (FS-006.3.6).
   - Records that are not live are removed from the registry.
   - A live record with no `router_url` stays registered and is left out of the router config.

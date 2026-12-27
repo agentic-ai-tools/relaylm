@@ -333,10 +333,10 @@ def test_installed_but_unavailable(monkeypatch):
     monkeypatch.setattr(vllm_backend.shutil, "which", lambda n: None)
     assert "no container runtime" in backends.get_backend("vllm").can_run(small, plan)
     monkeypatch.setattr(colibri, "find_coli", lambda config: Path("/usr/bin/coli"))
-    monkeypatch.setattr(colibri.sys, "platform", "win32")
+    monkeypatch.setattr(colibri.sys, "platform", "darwin")
     stream = Plan("stream-experts", CTX, (("experts", "nvme", 9.0),))
     why = colibri.ColibriBackend(config={}).can_run(small, stream)
-    assert "Linux and WSL2" in why
+    assert "Linux, WSL2 and Windows" in why
 
 
 class _ShortContext(StubBackend):
@@ -488,7 +488,7 @@ def test_colibri_version(monkeypatch, tmp_path, out, version):
     b = colibri.ColibriBackend(config={})
     assert b.version("stream-experts") == version
     b.version("ram-resident")
-    assert seen == [([str(tmp_path / "coli"), "--version"], 5)]
+    assert seen == [([*b._cmd, "--version"], 5)]
 
 
 def test_colibri_version_when_coli_fails(monkeypatch, tmp_path):

@@ -17,6 +17,7 @@ from relaylm.cloud.env import cloud_env, strip_env
 from relaylm.cloud.log import CallLog
 from relaylm.cloud.proxy import Proxy
 from relaylm.httpcheck import http_ok
+from relaylm.sandbox_relay import wait
 
 # The shared team server's router key, kept apart from this machine's own.
 TEAM_KEY_SERVICE = "relaylm-team-server"
@@ -87,15 +88,7 @@ def _child(cmd: Sequence[str], env: Mapping[str, str]) -> int:
     # PATH, so `python` would skip an active venv: find it on the child's PATH.
     argv = [shutil.which(cmd[0], path=env.get("PATH")) or cmd[0], *cmd[1:]]
     with subprocess.Popen(argv, env=dict(env)) as child:
-        while True:
-            try:
-                code = child.wait()
-                break
-            except KeyboardInterrupt:
-                continue  # the terminal sent it Ctrl-C too: let it clean up
-    if code > 0x7FFFFFFF:  # a Windows crash code, more than sys.exit() takes
-        return code - (1 << 32)
-    return code if code >= 0 else 128 - code  # ended by a signal: as a shell says
+        return wait(child)
 
 
 def run(
@@ -105,8 +98,9 @@ def run(
     target: str = "local",
     openai: bool = False,
     log: CallLog | None = None,
+    sandbox: bool = False,
 ) -> int:
-    """Run `cmd` on `target`; return its exit code.
+    """Run `cmd` on `target`, in the sandbox if asked; return its exit code.
 
     Raises RuntimeError when the target isn't ready, FileNotFoundError when
     `cmd` doesn't exist.
@@ -114,7 +108,17 @@ def run(
     # Settings left in this shell by `cloud env` must not leak into any target.
     base = strip_env(os.environ)
     if target == "direct":
+        if sandbox:
+            raise RuntimeError(
+                "--sandbox does not work with --target direct, which needs your "
+                "AWS credentials inside."
+            )
         return _child(cmd, base)
+    if sandbox:
+        from relaylm import sandbox as box
+
+        proxy = make_proxy(config, target, log=log)
+        return box.run(cmd, proxy, box.Options(), openai=openai)
     with make_proxy(config, target, log=log) as port:
         return _child(cmd, {**base, **cloud_env(base, port, openai=openai)})
 

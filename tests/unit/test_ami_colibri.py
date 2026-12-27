@@ -6,17 +6,19 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
+from relaylm import process
 from relaylm.ami.backends import base, colibri
 from relaylm.ami.planner import Plan
 
 from .test_ami_artifacts import safetensors
 from .test_ami_planner import arch
 
-# Colibrì runs as a host process on Linux and WSL2; native Windows is deferred.
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+WINDOWS = sys.platform == "win32"
+needs_gateway = pytest.mark.skipif(WINDOWS, reason="no gateway to bind on Windows")
 
 CTX = 16384
 STREAM = Plan(
@@ -61,6 +63,20 @@ def _executable(path, text="#!/bin/sh\n"):
     path.write_text(text)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+def _pid(tmp_path):
+    return int((tmp_path / "config" / "colibri.pid").read_text().split()[0])
+
+
+def _gone(pid):
+    if WINDOWS:  # os.kill(pid, 0) sends Ctrl-C there
+        return process.started_at(pid) is None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def _free_port():
@@ -110,6 +126,7 @@ def test_raw_folder_the_engine_refuses(
 # FS-006.6.3
 def test_finder_order(monkeypatch, tmp_path):
     on_path = _executable(tmp_path / "bin" / "coli")
+    _executable(tmp_path / "bin" / "coli.cmd")  # beside it in every release
     monkeypatch.setenv("PATH", str(on_path.parent))
     monkeypatch.setattr(colibri.Path, "home", lambda: tmp_path / "home")
     assert colibri.find_coli({}) == on_path
@@ -383,24 +400,22 @@ def test_start_waits_for_health_and_stop_ends_it(fake, tmp_path):
     ticks = []
     fake.start(fake.configure(model, STREAM), on_tick=ticks.append, poll=0.2)
     assert fake.health()
-    pid = int((tmp_path / "config" / "colibri.pid").read_text())
+    pid = _pid(tmp_path)
     assert ticks and "loading experts" in ticks[-1]
     fake.stop()
     assert not fake.health()
     assert not (tmp_path / "config" / "colibri.pid").exists()
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    assert _gone(pid)
 
 
 # FS-006.6.5
 def test_restart_replaces_our_old_server(fake, tmp_path):
     launch = fake.configure(arch(str(_model_dir(tmp_path))), STREAM)
     fake.start(launch, poll=0.2)
-    old = int((tmp_path / "config" / "colibri.pid").read_text())
+    old = _pid(tmp_path)
     fake.start(launch, poll=0.2)
-    assert int((tmp_path / "config" / "colibri.pid").read_text()) != old
-    with pytest.raises(ProcessLookupError):
-        os.kill(old, 0)
+    assert _pid(tmp_path) != old
+    assert _gone(old)
 
 
 # FS-006.6.5
@@ -429,12 +444,14 @@ def test_stop_ends_our_own_server_without_proc(fake, tmp_path, monkeypatch):
 
 # FS-006.6.5
 def test_stop_ignores_a_pid_that_is_not_coli(fake, tmp_path):
-    other = subprocess.Popen(["sleep", "30"])
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         (tmp_path / "config").mkdir(parents=True)
-        (tmp_path / "config" / "colibri.pid").write_text(str(other.pid))
-        fake.stop()
-        assert other.poll() is None
+        # On Windows the pid is right and the process is not the recorded one.
+        for record in (f"{other.pid}", f"{other.pid} 1"):
+            (tmp_path / "config" / "colibri.pid").write_text(record)
+            fake.stop()
+            assert other.poll() is None
     finally:
         other.kill()
         other.wait()
@@ -481,7 +498,7 @@ def test_tool_probe_and_refusal(monkeypatch):
 
 
 def _version_backend(monkeypatch, tmp_path, out, rc=0):
-    monkeypatch.setenv("COLI_VERSION", out)
+    monkeypatch.setenv("COLI_VERSION", out or " ")  # Windows drops an empty one
     monkeypatch.setenv("COLI_VERSION_RC", str(rc))
     return _backend(monkeypatch, tmp_path)
 
@@ -567,6 +584,7 @@ def _doctor_report(status, summary, engine="pass"):
 def test_missing_engine_is_built_at_configure(monkeypatch, tmp_path):
     monkeypatch.setenv("BUILD_LOG", str(tmp_path / "build.log"))
     b = _backend(monkeypatch, tmp_path)
+    (tmp_path / "bin" / "Makefile").touch()  # a source checkout
     model = arch(str(_model_dir(tmp_path)))
     monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen", engine="fail"))
     assert _model_arg(b.configure(model, STREAM)).endswith("qwen3")
@@ -584,6 +602,7 @@ def test_missing_engine_is_built_at_configure(monkeypatch, tmp_path):
 def test_failed_engine_build_says_why(monkeypatch, tmp_path):
     monkeypatch.setenv("BUILD_FAIL", "1")
     b = _backend(monkeypatch, tmp_path)
+    (tmp_path / "bin" / "Makefile").touch()  # a source checkout
     model = arch(str(_model_dir(tmp_path)))
     monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen", engine="fail"))
     with pytest.raises(RuntimeError, match="omp.h: No such file") as err:
@@ -631,6 +650,7 @@ def _routed(monkeypatch, tmp_path, gateway):
 
 # FS-010.6.7
 # FS-010.6.1
+@needs_gateway
 def test_container_router_reaches_colibri_on_the_gateway(monkeypatch, tmp_path):
     b = _routed(monkeypatch, tmp_path, "127.0.0.2")  # bindable on Linux
     model = arch(str(_model_dir(tmp_path)), total=235.0)
@@ -654,6 +674,7 @@ def test_container_router_reaches_colibri_on_the_gateway(monkeypatch, tmp_path):
 
 
 # FS-010.6.7
+@needs_gateway
 @pytest.mark.parametrize("gateway", [None, "203.0.113.7"])  # none, not on host
 def test_no_usable_gateway_keeps_loopback(monkeypatch, tmp_path, gateway):
     # No coli to ask: `stop` waits this long before it ends the server itself.
@@ -670,3 +691,116 @@ def test_no_usable_gateway_keeps_loopback(monkeypatch, tmp_path, gateway):
         b.stop()
     assert ep.router_url is None and ep.pid  # registered, but never routed
     assert not colibri.is_ours(ep.pid)
+
+
+windows_only = pytest.mark.skipif(not WINDOWS, reason="native Windows")
+
+
+# FS-011.6.13
+@windows_only
+@pytest.mark.parametrize("reaches", [True, False])
+def test_windows_router_url_is_asked_from_the_container(monkeypatch, tmp_path, reaches):
+    b = _routed(monkeypatch, tmp_path, "172.18.0.1")
+    inside = f"http://host.containers.internal:{b.port}/v1"
+    answer = (inside, None) if reaches else (None, "no answer")
+    monkeypatch.setattr(colibri, "host_url", lambda rt, port: answer)
+    launch = b.configure(arch(str(_model_dir(tmp_path))), STREAM)
+    assert launch.args[launch.args.index("--host") + 1] == "127.0.0.1"
+    assert launch.args[-2:] == ["--allowed-host", "host.containers.internal"]
+    try:
+        b.start(launch, poll=0.2)
+        ep = b.served()
+    finally:
+        b.stop()
+    assert (ep.router_url, b.unroutable) == answer
+    assert ep.host_url == f"http://127.0.0.1:{b.port}/v1"
+    assert ep.pid_started and process.started_at(ep.pid) is None
+
+
+# FS-011.6.13: cmd.exe would read & and % as its own
+@windows_only
+def test_odd_model_path_arrives_unchanged(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOCTOR_LOG", str(tmp_path / "doctor.log"))
+    release = tmp_path / "colibri & 100%"
+    _executable(release / "coli", FAKE_IMPORT)
+    _executable(release / "coli.cmd", "@exit 9")
+    b = _backend(monkeypatch, tmp_path, release / "coli")
+    monkeypatch.undo()
+    monkeypatch.setenv("DOCTOR_LOG", str(tmp_path / "doctor.log"))
+    for named in (release, release / "coli.cmd", release / "coli"):
+        config = {"ami": {"colibri": {"path": str(named)}}}
+        assert colibri.find_coli(config) == release / "coli"
+    odd = _model_dir(tmp_path / "a & b %PATH% ^c")
+    launch = b.configure(arch(str(odd)), STREAM)
+    assert launch.args[:2] == [sys.executable, str(release / "coli")]
+    assert f"--model {odd} --ram" in (tmp_path / "doctor.log").read_text()
+
+
+# FS-011.6.13
+@windows_only
+def test_cuda_note(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+    note = b.gpu_note(8.6)
+    assert "colibri-v2.4.0-windows-x86_64-cuda.zip" in note
+    assert str(tmp_path / "bin") in note
+    assert b.gpu_note(7.5) is None and b.gpu_note(None) is None
+    (tmp_path / "bin" / "coli_cuda.dll").touch()
+    assert b.gpu_note(8.6) is None
+
+
+# FS-011.6.13
+@windows_only
+def test_release_without_the_engine_names_its_archive(monkeypatch, tmp_path):
+    b = _backend(monkeypatch, tmp_path)
+    monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen", engine="fail"))
+    with pytest.raises(RuntimeError, match="v2.4.0-windows-x86_64.zip"):
+        b.configure(arch(str(_model_dir(tmp_path))), STREAM)
+
+
+# FS-011.6.13
+@windows_only
+def test_install_help_names_the_release_files():
+    text = colibri.install_help()
+    for part in ("windows-x86_64.zip", "-cuda.zip", "SHA256SUMS.txt", "config.yml"):
+        assert part in text
+
+
+# FS-011.6.10
+def test_a_whole_process_tree_ends(tmp_path):
+    """The server's own child, as coli's engine is, does not stay behind."""
+    code = (
+        "import subprocess, sys, time\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print(c.pid, flush=True)\n"
+        "time.sleep(60)"
+    )
+    log = tmp_path / "log"
+    with log.open("wb") as out:
+        p = process.start([sys.executable, "-c", code], out, os.environ)
+    try:
+        while not log.read_text().strip():
+            time.sleep(0.1)
+        child = int(log.read_text())
+        assert not _gone(child)
+    finally:
+        process.end(p.pid, force=True)
+        p.wait(10)
+    deadline = time.monotonic() + 10
+    while not _gone(child) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert _gone(child)
+
+
+# FS-011.6.10
+@windows_only
+def test_a_server_that_does_not_end_stays_recorded(fake, tmp_path, monkeypatch):
+    fake.start(fake.configure(arch(str(_model_dir(tmp_path))), STREAM), poll=0.2)
+    monkeypatch.setattr(colibri, "_STOP_WAIT_S", 0.5)
+    monkeypatch.setattr(process, "end", lambda pid, force: None)
+    coli, fake.coli = fake.coli, None
+    with pytest.raises(RuntimeError, match="did not end"):
+        fake.stop()
+    assert _pid(tmp_path)
+    monkeypatch.undo()
+    monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path / "config")
+    fake.coli = coli
