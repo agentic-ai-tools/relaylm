@@ -391,6 +391,7 @@ def test_agent_settings():
     env = sandbox._agent(Path("claude.exe"), 5000, {})
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:5000"
     assert env["CLAUDE_CODE_USE_POWERSHELL_TOOL"] == "1"
+    assert env["DISABLE_AUTOUPDATER"] == "1"
     router = {"router": {"context": 16384, "auto_context": 16384}}
     env = sandbox._agent(Path("opencode.CMD"), 5000, router)
     provider = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["relaylm"]
@@ -415,6 +416,21 @@ def test_agent_settings():
 def test_opencode_gets_its_own_server(args, want):
     assert sandbox._arguments(Path("opencode.CMD"), args) == want
     assert sandbox._arguments(Path("claude.exe"), args) == args
+
+
+# FS-011.3.48
+def test_claude_code_starts_without_its_first_run_questions(monkeypatch, tmp_path):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", sandbox.PLACEHOLDER)
+    file = tmp_path / ".claude.json"
+    sandbox.sandbox_relay._set_up_claude()
+    made = json.loads(file.read_text())
+    assert made["hasCompletedOnboarding"] is True
+    assert made["customApiKeyResponses"]["approved"] == [sandbox.PLACEHOLDER[-20:]]
+    assert "projects" not in made  # trusting the folder stays the user's choice
+    file.write_text("{}")
+    sandbox.sandbox_relay._set_up_claude()
+    assert file.read_text() == "{}"  # what Claude Code saved stays
 
 
 # FS-011.3.50

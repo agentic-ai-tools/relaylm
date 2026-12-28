@@ -1097,7 +1097,9 @@ variables has no network.
 
 **Models.** The OpenAI, Anthropic and Bedrock SDKs, OpenCode and Claude Code are
 pointed at the router by variables. A program with `127.0.0.1:4000` written into it
-does not reach it. A model call may not name a URL to fetch, such as an image link:
+does not reach it. The agents start without your own settings, logins, plugins and
+memory: the sandbox keeps those out of reach, and has a home of its own for each
+project. A model call may not name a URL to fetch, such as an image link:
 send the content itself.
 
 **What it does not protect.** The program can read everything in the project, `.env`

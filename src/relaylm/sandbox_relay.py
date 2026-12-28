@@ -132,12 +132,33 @@ def _own_taskkill() -> None:
     os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
 
 
+def _set_up_claude() -> None:
+    """Answer Claude Code's first-run questions in the sandbox's own home, which
+    is new for each project. One is about the router's placeholder key."""
+    made = {
+        "hasCompletedOnboarding": True,
+        "customApiKeyResponses": {
+            "approved": [os.environ["ANTHROPIC_API_KEY"][-20:]],
+            "rejected": [],
+        },
+    }
+    path = os.path.join(os.environ["USERPROFILE"], ".claude.json")
+    with (
+        contextlib.suppress(FileExistsError),
+        open(path, "x", encoding="utf-8") as file,
+    ):
+        json.dump(made, file)
+
+
 def main() -> int:
     if sys.argv[1] == "taskkill":  # a program to run is a full path
         return taskkill(sys.argv[2:])
     from multiprocessing.connection import Client
 
     _own_taskkill()
+    name = os.path.splitext(os.path.basename(sys.argv[1]))[0].lower()
+    if name == "claude" and "ANTHROPIC_API_KEY" in os.environ:
+        _set_up_claude()
     pipe, token, port = json.loads(os.environ.pop(SETTINGS))
 
     def connect(sock: socket.socket) -> None:

@@ -302,6 +302,7 @@ def _agent(command: Path, port: int, config: Mapping[str, Any]) -> dict[str, str
         return {
             **claude_code.env_block(url, PLACEHOLDER),
             "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1",
+            "DISABLE_AUTOUPDATER": "1",  # its folder is read-only there
         }
     if name == "opencode":
         router = config.get("router") or {}
