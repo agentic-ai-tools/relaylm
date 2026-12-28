@@ -4,6 +4,7 @@ import http.client
 import json
 import re
 import socket
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -390,12 +391,63 @@ def test_agent_settings():
     env = sandbox._agent(Path("claude.exe"), 5000, {})
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:5000"
     assert env["CLAUDE_CODE_USE_POWERSHELL_TOOL"] == "1"
+    assert env["DISABLE_AUTOUPDATER"] == "1"
     router = {"router": {"context": 16384, "auto_context": 16384}}
     env = sandbox._agent(Path("opencode.CMD"), 5000, router)
     provider = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["relaylm"]
     assert provider["options"]["baseURL"] == "http://127.0.0.1:5000/v1"
     assert provider["models"]["local"]["limit"]["context"] == 16384
     assert sandbox._agent(Path("python.exe"), 5000, {}) == {}
+
+
+# FS-011.3.48: the port of its shared service can be in use outside
+@pytest.mark.parametrize(
+    ("args", "want"),
+    [
+        ([], ["--standalone"]),
+        (["--continue"], ["--standalone", "--continue"]),
+        (["."], ["--standalone", "."]),
+        (["mini", "-c"], ["mini", "--standalone", "-c"]),
+        (["models"], ["models"]),
+        (["--standalone"], ["--standalone"]),
+        (["--server=http://x"], ["--server=http://x"]),
+    ],
+)
+def test_opencode_gets_its_own_server(args, want):
+    assert sandbox._arguments(Path("opencode.CMD"), args) == want
+    assert sandbox._arguments(Path("claude.exe"), args) == args
+
+
+# FS-011.3.48
+def test_claude_code_starts_without_its_first_run_questions(monkeypatch, tmp_path):
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", sandbox.PLACEHOLDER)
+    file = tmp_path / ".claude.json"
+    sandbox.sandbox_relay._set_up_claude()
+    made = json.loads(file.read_text())
+    assert made["hasCompletedOnboarding"] is True
+    assert made["customApiKeyResponses"]["approved"] == [sandbox.PLACEHOLDER[-20:]]
+    assert "projects" not in made  # trusting the folder stays the user's choice
+    file.write_text("{}")
+    sandbox.sandbox_relay._set_up_claude()
+    assert file.read_text() == "{}"  # what Claude Code saved stays
+
+
+# FS-011.3.50
+@pytest.mark.skipif(sys.platform != "win32", reason="the sandbox is for Windows")
+def test_taskkill():
+    def kill(*args):
+        cmd = [sys.executable, "-I", "-S", sandbox.sandbox_relay.__file__]
+        return subprocess.run(
+            [*cmd, "taskkill", *args], capture_output=True, text=True, timeout=20
+        )
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    assert kill("/F", "//PID", str(child.pid)).returncode == 0
+    assert child.wait(5) == 15
+    assert kill("/pid", str(child.pid), "/T").returncode == 128  # it has ended
+    done = kill("/FI", "STATUS eq RUNNING")
+    assert done.returncode == 1 and "Stop-Process" in done.stderr
 
 
 # FS-011.6.28

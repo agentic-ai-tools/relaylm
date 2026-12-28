@@ -37,6 +37,7 @@ _MB = 1 << 20
 _STOP_WAIT_S = 15.0
 # CreateProcess errors of Smart App Control, WDAC and AppLocker.
 _BLOCKED = (1260, 4551)
+_LINUX_LINK = 0xA000001D  # IO_REPARSE_TAG_LX_SYMLINK
 # All a server gets of this shell's variables, as in a container: others can
 # change its settings (`LLAMA_ARG_*`) or hold secrets it does not need.
 _KEPT_ENV = (
@@ -265,6 +266,19 @@ def _load(cid: str) -> dict[str, Any]:
         return {}
 
 
+def _clear_linux_links(cache: Path) -> None:
+    """Remove the links a Linux container made in the model cache: Windows
+    cannot open them. llama-server then uses the data they point to, without
+    another download.
+
+    shortcut: it asks Hugging Face which file that is, so the first start
+    after a change of mode needs the internet; read the link's target if that
+    matters."""
+    for file in cache.glob("models--*/snapshots/**/*"):
+        if getattr(file.lstat(), "st_reparse_tag", 0) == _LINUX_LINK:
+            file.unlink()
+
+
 def run(
     image: str, args: list[str], env: dict[str, str], signature: str
 ) -> subprocess.CompletedProcess[str]:
@@ -277,6 +291,8 @@ def run(
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [str(program), *args]
     try:
+        if cache := env.get("LLAMA_CACHE"):
+            _clear_linux_links(Path(cache))
         with _log(name).open("wb") as log:
             # The config directory: LiteLLM loads a `.env` from where it runs.
             p = process.start(

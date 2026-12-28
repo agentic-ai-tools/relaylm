@@ -152,7 +152,8 @@ def run_container(
     if runtime == PROCESS:
         signature = (labels or {}).get(CONFIG_LABEL, "")
         return engines.run(image, extra_args or [], env or {}, signature)
-    cmd = [runtime, "run", "-d", "--ipc=host"]
+    # The llama.cpp image's health check asks port 8080, which we do not use.
+    cmd = [runtime, "run", "-d", "--ipc=host", "--no-healthcheck"]
     if network:
         cmd.extend(["--network", network])
     if network_alias:
@@ -184,7 +185,12 @@ def run_container(
     cmd.append(image)
     if extra_args:
         cmd.extend(extra_args)
-    return _call(cmd, 300, {**os.environ, **env})
+    done = _call(cmd, 300, {**os.environ, **env})
+    if done.returncode != 0 and (cid := done.stdout.strip()):
+        # Created but not started, for example because its port is taken.
+        with contextlib.suppress(RuntimeError):
+            _call([runtime, "rm", "-f", cid], 60)
+    return done
 
 
 @dataclass(frozen=True)
