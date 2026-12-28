@@ -302,6 +302,7 @@ def _agent(command: Path, port: int, config: Mapping[str, Any]) -> dict[str, str
         return {
             **claude_code.env_block(url, PLACEHOLDER),
             "CLAUDE_CODE_USE_POWERSHELL_TOOL": "1",
+            "DISABLE_AUTOUPDATER": "1",  # its folder is read-only there
         }
     if name == "opencode":
         router = config.get("router") or {}
@@ -314,6 +315,19 @@ def _agent(command: Path, port: int, config: Mapping[str, Any]) -> dict[str, str
         }
         return {"OPENCODE_CONFIG_CONTENT": json.dumps(settings)}
     return {}
+
+
+def _arguments(command: Path, args: Sequence[str]) -> list[str]:
+    """`args`, with a private server for OpenCode's own screens: they use a
+    service on a fixed port, which one outside the sandbox can hold."""
+    given = {a.split("=")[0] for a in args}
+    if command.stem.lower() != "opencode" or given & {"--standalone", "--server"}:
+        return list(args)
+    if args and args[0] == "mini":
+        return ["mini", "--standalone", *args[1:]]
+    if not args or args[0].startswith("-") or Path(args[0]).is_dir():
+        return ["--standalone", *args]
+    return list(args)
 
 
 def _old_git() -> bool:
@@ -603,7 +617,8 @@ def run(
         env[sandbox_relay.SETTINGS] = json.dumps([pipe, token, port])
         relay = [
             str(Path(sys.base_prefix).resolve() / "python.exe"), "-I", "-S",
-            str(Path(sandbox_relay.__file__).resolve()), str(command), *cmd[1:],
+            str(Path(sandbox_relay.__file__).resolve()), str(command),
+            *_arguments(command, cmd[1:]),
         ]  # fmt: skip
         request = {
             "version": "1.0.0",

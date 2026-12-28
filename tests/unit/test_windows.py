@@ -85,6 +85,8 @@ def test_storage_kind_on_windows(
 
     monkeypatch.setattr(platform, "_disk_answers", broken)
     assert profiler.storage_kind(tmp_path) == "unknown"
+    monkeypatch.setattr(os.path, "realpath", broken)  # a share that went away
+    assert platform.windows_disk_kind(share) == "network"
 
 
 # FS-011.6.3
@@ -287,3 +289,18 @@ def _hidden() -> object:
     info = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
     info.dwFlags |= subprocess.STARTF_USESHOWWINDOW  # type: ignore[attr-defined]
     return info
+
+
+# FS-011.3.37
+def test_a_commands_arguments_arrive_unchanged(tmp_path: Path) -> None:
+    (tmp_path / "file.txt").touch()
+    given = ["$A_SECRET", "%A_SECRET%", "~", "*.txt"]
+    show = "import json, sys; print(json.dumps(sys.argv[1:]))"
+    done = subprocess.run(
+        [sys.executable, "-m", "relaylm", "cloud", "run", "--target", "direct",
+         "--", sys.executable, "-c", show, *given],
+        capture_output=True, encoding="utf-8", timeout=60, cwd=tmp_path,
+        env={**os.environ, "A_SECRET": "leaked"},
+    )  # fmt: skip
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == given

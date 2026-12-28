@@ -181,6 +181,29 @@ def test_a_new_git_folder_and_refused_hosts_are_named(project, router, capfd):
     assert "evil.example.net" in sandbox.LOG_FILE.read_text()
 
 
+def test_taskkill_ends_a_program_and_its_child(project, router, capfd):
+    """Windows' own asks for a password there and waits, in a console."""
+    (project / "tree.py").write_text(
+        "import subprocess as s, sys\n"
+        "loop = 'import time; print(1, flush=True); time.sleep(60)'\n"
+        "s.run([sys.executable, '-c', loop])"
+    )
+    code = (
+        "import subprocess as s, sys\n"
+        "p = s.Popen([sys.executable, 'tree.py'], stdout=s.PIPE)\n"
+        "p.stdout.readline()\n"
+        "end = f'taskkill /pid {p.pid} /T /F'\n"
+        "print(s.run(end, shell=True, timeout=20).returncode)\n"
+        "print(p.stdout.read(), p.wait(5))"  # the read ends with the child
+    )
+    done = sandbox.run(
+        [sys.executable, "-c", code], Proxy(router, KEY), sandbox.Options()
+    )
+    out, err = capfd.readouterr()
+    assert done == 0, out + err
+    assert out.split()[-3:] == ["0", "b''", "15"], out + err
+
+
 # FS-011.6.23: however RelayLM ends, the program ends
 def test_killing_relaylm_ends_the_program(project, launcher):
     beat = project / "beat.txt"

@@ -1,11 +1,13 @@
 """Process mode (FS-011): downloads, server records, and the mode choice."""
 
+import ctypes
 import hashlib
 import http.server
 import io
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -443,3 +445,44 @@ def test_process_mode_backends(monkeypatch):
     assert refused == "vLLM needs Docker or Podman on Windows"
     with patch("shutil.disk_usage", return_value=MagicMock(free=1e12)):
         assert get_backend("llamacpp").can_run(arch("Qwen/Qwen3-8B"), plan) is None
+
+
+def _linux_link(path, target: str) -> None:
+    """The link a Linux container makes in a mounted Windows folder."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = ctypes.c_void_p
+    path.touch()
+    # GENERIC_WRITE, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    h = ctypes.c_void_p(
+        k.CreateFileW(str(path), 0x40000000, 0, None, 3, 0x02200000, None)
+    )
+    data = struct.pack("<I", 2) + target.encode()
+    data = struct.pack("<IHH", 0xA000001D, len(data), 0) + data
+    got = ctypes.c_ulong()
+    done = k.DeviceIoControl(
+        h, 0x900A4, data, len(data), None, 0, ctypes.byref(got), None
+    )
+    error = ctypes.get_last_error()
+    k.CloseHandle(h)
+    assert done, ctypes.WinError(error)
+
+
+@windows_only
+def test_links_a_container_made_are_cleared(python_as_server, tmp_path):
+    """llama.cpp cannot open them; it then uses the data they point to."""
+    model = tmp_path / "cache" / "models--Qwen--Q-GGUF"
+    snapshot = model / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    (model / "blobs").mkdir()
+    (model / "blobs" / "123").write_bytes(b"weights")
+    _linux_link(snapshot / "q.gguf", "../../blobs/123")
+    (snapshot / "own.gguf").write_bytes(b"kept")
+    with pytest.raises(OSError):
+        (snapshot / "q.gguf").read_bytes()
+
+    env = {"LLAMA_CACHE": str(tmp_path / "cache")}
+    cid = engines.run(vllm.LLAMACPP_IMAGE, ["-c", "1"], env, "s").stdout
+    engines.remove(cid)
+
+    assert [p.name for p in snapshot.iterdir()] == ["own.gguf"]
+    assert (model / "blobs" / "123").read_bytes() == b"weights"
