@@ -85,6 +85,8 @@ def test_storage_kind_on_windows(
 
     monkeypatch.setattr(platform, "_disk_answers", broken)
     assert profiler.storage_kind(tmp_path) == "unknown"
+    monkeypatch.setattr(os.path, "realpath", broken)  # a share that went away
+    assert platform.windows_disk_kind(share) == "network"
 
 
 # FS-011.6.3

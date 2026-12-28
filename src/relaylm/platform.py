@@ -143,7 +143,10 @@ if sys.platform == "win32":
 
     def windows_disk_kind(path: Path) -> str:
         """`network`, `nvme`, `ssd`, `hdd` or `unknown` for the disk of `path`."""
-        full = os.path.realpath(path)
+        try:
+            full = os.path.realpath(path)
+        except OSError:  # for example a network share that went away
+            full = os.path.abspath(path)
         if full.startswith("\\\\") and not full.startswith("\\\\?\\"):
             return "network"
         root = ctypes.create_unicode_buffer(1024)

@@ -343,4 +343,4 @@ Those items have a note that points here.
 - 2026-12-26: while building process mode: `-dev CUDA0` in place of a check of the log (FS-011.3.18), and `stop` ends all servers (FS-011.3.22).
 - 2026-12-26: while building the sandbox: more of the Git folder is locked (FS-011.3.41), model calls may not name a URL (FS-011.3.45), and agents get variables instead of files (FS-011.3.48).
 - 2026-12-26: documentation written. Open: the manual checks FS-011.6.16 to 6.20 and 6.29, of which vLLM needs a GPU of 24 GB or more.
-- 2026-12-28: manual checks. FS-011.6.19 passes. A model downloaded in container mode could not be used in process mode; fixed (FS-011.3.17).
+- 2026-12-28: manual checks on an RTX 3060 Ti. FS-011.6.16, 6.19, 6.20 and 6.23 pass: Qwen3-4B with a 32k context gives about 113 tok/s in both modes, and loads in 3 s in process mode against 61 s in Docker. A model downloaded in container mode could not be used in process mode; fixed (FS-011.3.17).
