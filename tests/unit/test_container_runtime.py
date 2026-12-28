@@ -358,6 +358,21 @@ def test_run_container_binds_given_host() -> None:
     assert cmd[cmd.index("-p") + 1] == "[::1]:4000:4000"
 
 
+def test_a_container_that_cannot_start_is_removed() -> None:
+    """Docker keeps it when, for example, its port is taken."""
+    failed = MagicMock(returncode=125, stdout="cid\n", stderr="port is allocated")
+    with patch("subprocess.run", return_value=failed) as run:
+        done = runtime.run_container("docker", "img")
+    assert done.stderr == "port is allocated"
+    assert run.call_args.args[0] == ["docker", "rm", "-f", "cid"]
+
+    ok = MagicMock(returncode=0, stdout="cid\n", stderr="")
+    with patch("subprocess.run", return_value=ok) as run:
+        runtime.run_container("docker", "img")
+    # The image's own check asks a port we do not use.
+    assert "--no-healthcheck" in run.call_args.args[0]
+
+
 class TestRemoveContainer:
     def test_a_failure_or_no_answer_is_reported(self) -> None:
         down = MagicMock(returncode=1, stderr="Cannot connect to the Docker daemon")

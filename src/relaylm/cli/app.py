@@ -1257,9 +1257,9 @@ def _run_setup(
     ):
         contexts.insert(0, LOCAL_ONLY_CONTEXT_TOKENS)
         typer.echo(
-            "No cloud provider: sizing the local model for a "
-            f"{LOCAL_ONLY_CONTEXT_TOKENS // 1024}k context, so agents have room "
-            "to edit code."
+            "No cloud provider: aiming for a "
+            f"{LOCAL_ONLY_CONTEXT_TOKENS // 1024}k context if it fits, so agents "
+            "have room to edit code."
         )
 
     def _probe(spec: ModelSpec) -> tuple[str, str]:
