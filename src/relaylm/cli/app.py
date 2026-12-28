@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import typer
+from typer.core import TyperGroup
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -51,8 +52,17 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
+class _Commands(TyperGroup):
+    def main(self, *args: Any, **extra: Any) -> Any:
+        # On Windows, Typer expands $VAR, %VAR%, ~ and * in every argument. What
+        # follows `--` is another program's, and must not gain secrets that way.
+        extra.setdefault("windows_expand_args", "--" not in sys.argv)
+        return super().main(*args, **extra)
+
+
 app = typer.Typer(
     name="relaylm",
+    cls=_Commands,
     help="Single-command AI router environment bootstrap",
     no_args_is_help=True,
 )
