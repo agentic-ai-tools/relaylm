@@ -1,5 +1,6 @@
 import os
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,9 @@ os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"
 for _name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
     os.environ.pop(_name, None)
     os.environ.pop(_name.lower(), None)
+
+# Python loads its build settings once, by platform name: not while a test fakes it.
+sysconfig.get_config_vars()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

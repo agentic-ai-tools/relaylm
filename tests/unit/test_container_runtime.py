@@ -213,6 +213,21 @@ class TestListManagedContainers:
         # Empty first column is skipped; otherwise both kept.
         assert rows == [("abc", "running", "sigA"), ("def", "exited", "sigB")]
 
+    def test_podman_4_has_labels_only_as_a_map(self) -> None:
+        """Ubuntu 24.04 ships 4.9, whose `ps` has no `.Label` (5.0 and newer do)."""
+        old = MagicMock(
+            returncode=125,
+            stdout="",
+            stderr="Error: template: ps:1:32: can't evaluate field Label in type "
+            "containers.psReporter",
+        )
+        row = f"abc|running|sigA|true|{owner_id()}|img|\n"
+        listed = MagicMock(returncode=0, stdout=row, stderr="")
+        with patch("subprocess.run", side_effect=[old, listed]) as run:
+            rows = runtime.list_managed_containers("podman")
+        assert rows == [("abc", "running", "sigA")]
+        assert '{{index .Labels "relaylm.config"}}' in run.call_args.args[0][-1]
+
     def test_an_unreadable_list_is_not_an_empty_one(self) -> None:
         completed = MagicMock(returncode=1, stdout="", stderr="boom")
         with patch("subprocess.run", return_value=completed):
