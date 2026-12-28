@@ -320,12 +320,15 @@ def _managed(
     Raises RuntimeError when the runtime cannot tell: "no containers" would
     make the caller start a second server on a port in use.
     """
-    labels = (
-        f'{{{{.Label "{n}"}}}}' for n in (CONFIG_LABEL, MANAGED_LABEL, OWNER_LABEL)
-    )
-    fmt = "|".join(["{{.ID}}", "{{.State}}", *labels, "{{.Image}}", "{{.Ports}}"])
-    cmd = [runtime, "ps", "-a", "--filter", f"label={label}", "--format", fmt]
-    result = _call(cmd, 30)
+    # Podman 4 has only the map; in Docker and Podman 6 `.Labels` is text.
+    for get in (".Label", "index .Labels"):
+        names = (CONFIG_LABEL, MANAGED_LABEL, OWNER_LABEL)
+        labels = (f'{{{{{get} "{n}"}}}}' for n in names)
+        fmt = "|".join(["{{.ID}}", "{{.State}}", *labels, "{{.Image}}", "{{.Ports}}"])
+        cmd = [runtime, "ps", "-a", "--filter", f"label={label}", "--format", fmt]
+        result = _call(cmd, 30)
+        if "can't evaluate field Label " not in result.stderr:
+            break
     if result.returncode != 0:
         raise RuntimeError(f"`{runtime} ps` failed: {result.stderr.strip()}")
     ours: list[tuple[str, str, str]] = []

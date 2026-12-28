@@ -155,7 +155,7 @@ None. User decisions of 2026-12-28:
 
 To confirm during the build, since it was not tested for this spec:
 
-- Rootless Docker, `userns-remap` and Docker Desktop on Linux: the table in FS-012.3.1 rests on how they are known to work.
+- `userns-remap` and Docker Desktop on Linux: the table in FS-012.3.1 rests on how they are known to work.
 - Linux machines whose `/dev/nvidia*` files are not open to every user. There, a container without root may lose the GPU.
 
 ## 9. Deprecations
@@ -167,3 +167,4 @@ None.
 - 2026-12-28: created as a draft, with the decisions above.
 - 2026-12-28: built. Checked in WSL2 with Docker Desktop, through `VLLMManager` in a scratch home and on the CPU: a cache and a `~/.cache` that root owned were given back in about a second, and llama.cpp then downloaded a small model and answered as uid 1000. The checks by hand followed.
 - 2026-12-28: checks by hand on the RTX 3060 Ti, in WSL2 with Docker Desktop. FS-012.6.10 passes, so this can merge: `setup --backend vllm --yes` gave back the real cache (199 entries of root, 38 GB), and vLLM served as uid 1000. With 5.8 GB free it picked Qwen3-0.6B; Qwen3-4B-AWQ served with `--models` and an 8k context. The same command again reused the server, and `hf download` wrote to a model folder that root had owned. A plain `setup` went back to llama.cpp, which served Qwen3-4B on the GPU as uid 1000. That also covers FS-012.6.5, except that the repair ran before vLLM instead of llama.cpp and the second run was vLLM's. Open: FS-012.6.6 to FS-012.6.9, FS-012.6.11 and FS-012.6.12.
+- 2026-12-28: more checks by hand, in a WSL2 distro made for them, on the CPU with a small model. FS-012.6.8 passes on Docker Engine 29.1.3, and with it FS-012.6.6: for uid 4321, a cache and a `~/.cache` that root owned were given back and llama.cpp served as that uid. FS-012.6.9 passes on rootless Docker 29.1.3 and rootless Podman 4.9.3: no `--user`, and every file belongs to the user. On Podman 4 a second setup failed, because its `ps` has no `.Label`; fixed. Open: vLLM with a uid its image does not know, FS-012.6.7, FS-012.6.11 and FS-012.6.12.

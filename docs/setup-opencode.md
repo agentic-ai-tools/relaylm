@@ -98,7 +98,7 @@ The router reports its decision in response headers:
 | | `x-litellm-complexity-router-tier` | `x-litellm-model-name` |
 |---|---|---|
 | Simple prompt | `SIMPLE` or `MEDIUM` | `hosted_vllm/<your local model>` |
-| Complex prompt | `COMPLEX` | `openai/google/gemma-4-31b-it:free` |
+| Complex prompt | The lowest tier that goes to the cloud: `MEDIUM` with a small local model, `COMPLEX` or `REASONING` with a larger one | `openai/google/gemma-4-31b-it:free` |
 
 The response body's `model` field always says `relaylm-auto`, so do not use
 it to tell where a prompt went. If you get a line with `"error"` instead,

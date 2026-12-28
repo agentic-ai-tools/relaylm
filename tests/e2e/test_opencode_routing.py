@@ -45,6 +45,8 @@ CONTEXT = 16384
 LONG_SIMPLE = "Reply with the single word hello. " + "The sky is blue today. " * 3000
 
 SIMPLE = "Reply with the single word hello."
+# A keyword prompt takes the lowest tier that goes to the cloud (FS-001.3.5).
+CLOUD_TIER = "MEDIUM"
 CUSTOM_WORD = "flibbertigibbet"  # user-added keyword, not in the defaults
 COMPLEX = (
     "Design a lock-free concurrent hash map in Rust. Prove step by step that "
@@ -172,7 +174,7 @@ def test_router_rejects_requests_without_key(router_key: str) -> None:
     ("prompt", "model_name", "tier"),
     [
         (SIMPLE, "hosted_vllm/stub-local", "SIMPLE"),
-        (COMPLEX, "openai/stub-cloud", "COMPLEX"),
+        (COMPLEX, "openai/stub-cloud", CLOUD_TIER),
     ],
 )
 def test_response_headers_show_route(
@@ -217,7 +219,7 @@ def test_anthropic_messages_endpoint_routes_and_reports(router_key: str) -> None
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         body = json.loads(resp.read())
-        assert resp.headers["x-litellm-complexity-router-tier"] == "COMPLEX"
+        assert resp.headers["x-litellm-complexity-router-tier"] == CLOUD_TIER
         assert resp.headers["x-litellm-model-name"] == "openai/stub-cloud"
     assert "ROUTED-CLOUD" in json.dumps(body)
 

@@ -80,7 +80,7 @@ The router reports its decision in response headers:
 | | `x-litellm-complexity-router-tier` | `x-litellm-model-name` |
 |---|---|---|
 | Simple prompt | `SIMPLE` or `MEDIUM` | `hosted_vllm/<your local model>` |
-| Complex prompt | `COMPLEX` | `anthropic/claude-sonnet-5-5` |
+| Complex prompt | The lowest tier that goes to the cloud: `MEDIUM` with a small local model, `COMPLEX` or `REASONING` with a larger one | `anthropic/claude-sonnet-5-5` |
 
 The response body's `model` field always says `relaylm-auto`, so do not use
 it to tell where a prompt went. A line with `"error"` means the router chose
