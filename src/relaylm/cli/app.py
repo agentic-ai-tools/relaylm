@@ -664,6 +664,12 @@ def setup(
         "--runtime",
         help="podman, docker, or none: Windows processes (default: the last setup's)",
     ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help="Model server for this run: vllm or llamacpp (default: vllm on "
+        "GPUs with 24 GB of VRAM or more, else llamacpp)",
+    ),
     port: int | None = typer.Option(
         None,
         "--port",
@@ -718,6 +724,7 @@ def setup(
         models=models,
         yes=yes,
         runtime=runtime,
+        engine=backend,
         port=port,
         router=router,
         router_port=router_port,
@@ -816,7 +823,13 @@ def _our_server(
     # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
     # can't move to llama.cpp: pick afresh, reconcile replaces the container.
     saved_ok = bool(saved) and not (
-        backend == "llamacpp" and saved_specs[0].gguf is None
+        backend == "llamacpp"
+        and saved_specs[0].gguf is None
+        # Nor can a 4-bit GGUF that fits say the same model fits vLLM.
+        or backend == "vllm"
+        and running
+        and bool(managers)
+        and manager.serves_gguf()
     )
     current = saved_specs[0] if running and saved_ok else None
     if not managers:
@@ -1101,6 +1114,7 @@ def _run_setup(
     models: str | None = None,
     yes: bool = False,
     runtime: str | None = None,
+    engine: str | None = None,
     port: int | None = None,
     router: str = "litellm",
     router_port: int | None = None,
@@ -1147,6 +1161,14 @@ def _run_setup(
             f"Error: --router must be one of {', '.join(ROUTERS)}, got '{router}'",
             err=True,
         )
+        raise typer.Exit(code=2)
+    if engine not in (None, "vllm", "llamacpp"):
+        typer.echo(
+            f"Error: --backend must be vllm or llamacpp, got '{engine}'", err=True
+        )
+        raise typer.Exit(code=2)
+    if team and engine == "llamacpp":
+        typer.echo("Error: --team serves with vLLM, not llama.cpp.", err=True)
         raise typer.Exit(code=2)
     if native and not team:
         typer.echo("Error: --native is only supported with --team.", err=True)
@@ -1204,6 +1226,9 @@ def _run_setup(
             "Error: --team serves with vLLM, which needs an NVIDIA GPU.", err=True
         )
         raise typer.Exit(code=1)
+    if engine == "vllm" and not hardware.has_nvidia_gpu:
+        typer.echo("Error: --backend vllm needs an NVIDIA GPU.", err=True)
+        raise typer.Exit(code=2)
     tp = tensor_parallel_size(hardware) if team else 1
     workers = num_workers(hardware.cpu_cores) if team else None
 
@@ -1224,6 +1249,9 @@ def _run_setup(
             err=True,
         )
         raise typer.Exit(code=1)
+    if engine == "vllm" and rt == PROCESS:
+        typer.echo("Error: --backend vllm needs Docker or Podman on Windows.", err=True)
+        raise typer.Exit(code=2)
     # The mode of the last setup, whose servers this one takes over.
     before = runtime_of(last) if last_router and rt else rt
     new_mode = before != rt and PROCESS in (before, rt)
@@ -1246,12 +1274,16 @@ def _run_setup(
 
     # Team mode is vLLM only: it batches many users, llama.cpp serves one.
     backend: Backend = "vllm" if team else pick_backend(hardware)
+    if engine:
+        backend = "vllm" if engine == "vllm" else "llamacpp"
     if rt == PROCESS and backend == "vllm":
         typer.echo("vLLM needs Docker or Podman on Windows, so llama.cpp serves here.")
         backend = "llamacpp"
     llamacpp = backend == "llamacpp"
     if team:
         why = f"team mode, tensor parallel across {tp} GPU(s)"
+    elif engine:
+        why = "--backend, for this run"
     elif not hardware.has_nvidia_gpu:
         why = "no NVIDIA GPU"
     elif llamacpp and rt == PROCESS:

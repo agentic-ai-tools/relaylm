@@ -262,6 +262,7 @@ relaylm setup [OPTIONS]
 | `--models TEXT` | Model to serve, as a Hugging Face id (overrides auto-detection). One model per setup |
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
 | `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman). `none`, on Windows only: run the servers as Windows processes, without containers |
+| `--backend TEXT` | Model server for this run: `vllm` or `llamacpp`, whatever the GPU's size. Not remembered. See [Backends](#backends) |
 | `--port INTEGER` | vLLM port (default: the last setup's, else 8000) |
 | `--router TEXT` | Prompt router: `litellm` (default) or `none` |
 | `--router-port INTEGER` | Prompt router port (default: the last setup's, else 4000) |
@@ -332,6 +333,11 @@ RelayLM picks the model server from **total** VRAM on GPU 0:
 | NVIDIA, 24 GB VRAM or more | vLLM | `vllm/vllm-openai` | fp16 or 4-bit AWQ (AWQ needs an Ampere or newer GPU), from the registry |
 | NVIDIA, under 24 GB | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server-cuda` | Qwen3 GGUF, all layers on GPU 0 |
 | No NVIDIA GPU | llama.cpp | `ghcr.io/ggml-org/llama.cpp:server` | Qwen3 GGUF, on the CPU |
+
+`relaylm setup --backend vllm` or `--backend llamacpp` overrides this for one
+run; the next setup without it follows the table again. vLLM needs an NVIDIA
+GPU and a container runtime, and on a small card it runs a smaller model than
+llama.cpp does: 8 GB fits Qwen3-4B-AWQ when little else uses the GPU.
 
 Each RelayLM release uses one tested version of these images, and of the
 vLLM package that `--native` installs. After an upgrade that raises it, the
@@ -1466,20 +1472,17 @@ run `relaylm fit --start` again to bring it back.
 **Error**: `hf download` fails with `Permission denied` under
 `~/.cache/huggingface`.
 
-**Cause**: RelayLM's model containers run as root and share that folder.
-With Docker running containers as root (Docker Engine on Linux or in WSL2),
-the folder and the models the container downloads belong to root. Rootless
-Podman is not affected.
+**Cause**: before this was fixed, RelayLM's model containers ran as root. With
+Docker Engine on Linux, and with any Docker used from WSL2, Docker Desktop
+included, the folder and the models they downloaded then belonged to root.
 
-**Solution**: give the folder back to your user. The containers can still
-write to it:
+**Solution**: run `relaylm setup`. It gives the folder back to your user,
+without `sudo`, and starts the model server as your user. Without RelayLM's
+containers, do it yourself:
 
 ```bash
 sudo chown -R "$USER": ~/.cache/huggingface
 ```
-
-A model a container downloads later is root's again, so run it again if
-`hf download` fails on that model.
 
 ### Container Runtime Not Found
 
