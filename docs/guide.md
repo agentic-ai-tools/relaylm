@@ -1109,6 +1109,10 @@ the project's folders are not locked. The sandbox shares the Windows kernel.
 
 - Git Bash and shell hooks do not start before Git for Windows 2.98.0.
 - `python` from the Microsoft Store does not start; use another Python.
+- PowerShell prints "InitializeDefaultDrives ... failed" each time it starts. The
+  command still runs, but a small model can take this for a failure.
+- `taskkill` is RelayLM's own there, since Windows' does not work. It has `/PID`,
+  `/IM`, `/T` and `/F`, and always ends by force.
 - A tool installed in a folder that is not on `PATH`, such as one from
   `uv tool install`, needs `--read` for that folder.
 - Networks where the internet needs a corporate proxy are not supported yet.
