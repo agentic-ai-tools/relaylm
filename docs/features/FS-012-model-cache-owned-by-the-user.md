@@ -33,7 +33,7 @@ Checked on 2026-12-28 against `main` at `6de32a2`, on Windows 11 with WSL2 Ubunt
 | `--user` with the mount under `/root` | Fails: `/root` has mode 700 in the images. The mount has to move. |
 | `--user` on a cache that is root-owned | Fails with `Permission denied`, so an existing cache must be repaired first. |
 | llama.cpp `b13043` with `--user 1000:1000`, cache at `/hf` | Works: downloaded a GGUF, answered a chat with the GPU passed in. Every file belongs to the user. |
-| vLLM 0.34.0 with `--user` | CUDA is available, a Hub download to `/hf` belongs to the user, and the API server imports. Serving a model was **not** tested: other programs held the GPU. |
+| vLLM 0.34.0 with `--user` | CUDA is available, a Hub download to `/hf` belongs to the user, and the API server imports. Serving a model was tested after the build (see the changelog). |
 | vLLM's image, uid without an account in it (4321) | `getpass.getuser()` raises `KeyError`. Setting `USER` fixes it. Uid 1000 has an account (`ubuntu`), so a test with 1000 alone hides this. |
 | `chown` in a container of the server's own image | **Changes ownership without sudo**, in about 0.4 s for a small folder. With `-hR --from=0` it leaves other users' files and the targets of links alone. Works in both images. |
 | An old-style root container on a user-owned cache | Reads and writes it, so going back to an older RelayLM works. |
@@ -155,7 +155,6 @@ None. User decisions of 2026-12-28:
 
 To confirm during the build, since it was not tested for this spec:
 
-- vLLM serving a model as the user.
 - Rootless Docker, `userns-remap` and Docker Desktop on Linux: the table in FS-012.3.1 rests on how they are known to work.
 - Linux machines whose `/dev/nvidia*` files are not open to every user. There, a container without root may lose the GPU.
 
@@ -166,4 +165,5 @@ None.
 ## 10. Changelog
 
 - 2026-12-28: created as a draft, with the decisions above.
-- 2026-12-28: built. Checked in WSL2 with Docker Desktop, through `VLLMManager` in a scratch home and on the CPU: a cache and a `~/.cache` that root owned were given back in about a second, and llama.cpp then downloaded a small model and answered as uid 1000. Open: FS-012.6.5 to FS-012.6.12. FS-012.6.10 must pass before this merges.
+- 2026-12-28: built. Checked in WSL2 with Docker Desktop, through `VLLMManager` in a scratch home and on the CPU: a cache and a `~/.cache` that root owned were given back in about a second, and llama.cpp then downloaded a small model and answered as uid 1000. The checks by hand followed.
+- 2026-12-28: checks by hand on the RTX 3060 Ti, in WSL2 with Docker Desktop. FS-012.6.10 passes, so this can merge: `setup --backend vllm --yes` gave back the real cache (199 entries of root, 38 GB), and vLLM served as uid 1000. With 5.8 GB free it picked Qwen3-0.6B; Qwen3-4B-AWQ served with `--models` and an 8k context. The same command again reused the server, and `hf download` wrote to a model folder that root had owned. A plain `setup` went back to llama.cpp, which served Qwen3-4B on the GPU as uid 1000. That also covers FS-012.6.5, except that the repair ran before vLLM instead of llama.cpp and the second run was vLLM's. Open: FS-012.6.6 to FS-012.6.9, FS-012.6.11 and FS-012.6.12.
