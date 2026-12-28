@@ -115,6 +115,26 @@ def _within_runtime(hardware: "HardwareProfile", rt: str) -> "HardwareProfile":
     return out
 
 
+def _with_held(
+    hardware: "HardwareProfile", held: float | None, tp: int
+) -> "HardwareProfile":
+    """The hardware with the memory our own server `held` counted as free."""
+    if held is None:
+        return hardware
+    freed = copy.copy(hardware)
+    if hardware.has_nvidia_gpu:
+        # On every GPU the server is split across.
+        freed.gpu_vram_free_gb = [
+            min(total, free + held) if i < tp else free
+            for i, (total, free) in enumerate(
+                zip(hardware.gpu_vram_gb, hardware.gpu_vram_free_gb)
+            )
+        ]
+    else:
+        freed.ram_available_gb = min(hardware.ram_gb, hardware.ram_available_gb + held)
+    return freed
+
+
 def _pick_model(
     hardware: "HardwareProfile",
     *,
@@ -143,22 +163,7 @@ def _pick_model(
         # Our server holds memory we can't measure, so a fresh selection
         # would see too little room. Keep the model it is serving.
         return current, hardware, keep
-    select_hw = hardware
-    if held is not None:
-        # What our own server holds is ours to reuse.
-        select_hw = copy.copy(hardware)
-        if hardware.has_nvidia_gpu:
-            # On every GPU the server is split across.
-            select_hw.gpu_vram_free_gb = [
-                min(total, free + held) if i < tp else free
-                for i, (total, free) in enumerate(
-                    zip(hardware.gpu_vram_gb, hardware.gpu_vram_free_gb)
-                )
-            ]
-        else:
-            select_hw.ram_available_gb = min(
-                hardware.ram_gb, hardware.ram_available_gb + held
-            )
+    select_hw = _with_held(hardware, held, tp)
     chosen = None
     for ctx in contexts:
         # The bigger context only for a model agents can use.
@@ -769,33 +774,34 @@ def _named_model(
     return spec
 
 
-def _auto_model(
+def _our_server(
     hardware: "HardwareProfile",
-    manager: "VLLMManager | None",
+    managers: "list[VLLMManager]",
     *,
     backend: "Backend",
-    contexts: list[int],
-    tp: int,
     held_share: float,
-    probe: "Callable[[ModelSpec], tuple[str, str]]",
-    label: str,
-) -> "tuple[ModelSpec, HardwareProfile]":
-    """The model to serve on this hardware, and the hardware it was sized for;
-    an error exit when none fits. `manager` is None for a native install, whose
-    vLLM holds `held_share` of each GPU."""
+) -> "tuple[ModelSpec | None, float | None]":
+    """(model, GB held) of the server this setup replaces, None when unknown.
+
+    `managers` has the one of the last setup's mode first when the mode changes.
+    It is empty for a native install, whose vLLM holds `held_share` of each GPU.
+    """
     from relaylm.config.loader import load_config
     from relaylm.models.selector import resolve_specs
     from relaylm.native import vllm_active
 
     saved = [m["name"] for m in load_config().get("models", []) if m.get("name")]
-    if manager is None:
-        running = vllm_active()
-    else:
+    running = not managers and vllm_active()
+    for manager in managers:
         try:
             existing = manager.find_existing()
         except RuntimeError as exc:
-            raise _error_exit(exc) from exc
+            if len(managers) == 1:
+                raise _error_exit(exc) from exc
+            continue  # reconcile reports it if this setup needs that runtime
         running = any(c.status == "running" for c in existing)
+        if running:
+            break
     saved_specs = resolve_specs(saved[:1])
     # A saved model without a GGUF build (e.g. from an earlier vLLM setup)
     # can't move to llama.cpp: pick afresh, reconcile replaces the container.
@@ -803,7 +809,7 @@ def _auto_model(
         backend == "llamacpp" and saved_specs[0].gguf is None
     )
     current = saved_specs[0] if running and saved_ok else None
-    if manager is None:
+    if not managers:
         # Team mode always gives vLLM this share of each GPU, so it is
         # ours to reuse, even when this run can't find the saved model.
         held = held_share * hardware.primary_gpu_vram_gb if running else None
@@ -815,6 +821,22 @@ def _auto_model(
             if (saved and running) or (manager.replace and not running)
             else None
         )
+    return current, held
+
+
+def _auto_model(
+    hardware: "HardwareProfile",
+    *,
+    backend: "Backend",
+    contexts: list[int],
+    tp: int,
+    current: "ModelSpec | None",
+    held: float | None,
+    probe: "Callable[[ModelSpec], tuple[str, str]]",
+    label: str,
+) -> "tuple[ModelSpec, HardwareProfile]":
+    """The model to serve on this hardware, and the hardware it was sized for;
+    an error exit when none fits."""
     skipped: list[str] = []
 
     def _available(spec: "ModelSpec") -> bool:
@@ -1286,17 +1308,27 @@ def _run_setup(
             "Set HF_TOKEN in your environment to authenticate."
         )
 
-    select_hw = hardware
+    managers = [manager] if manager else []
+    if manager and new_mode:
+        gpu = hardware.has_nvidia_gpu
+        managers.insert(0, VLLMManager(before, port=port, backend=backend, gpu=gpu))
+    current, held = _our_server(
+        hardware,
+        managers,
+        backend=backend,
+        held_share=gpu_memory_util or TEAM_GPU_UTIL,
+    )
     if models:
         primary = _named_model(models, label, llamacpp, _probe, bool(hf_token))
+        select_hw = _with_held(hardware, held, tp)
     else:
         primary, select_hw = _auto_model(
             hardware,
-            manager,
             backend=backend,
             contexts=contexts,
             tp=tp,
-            held_share=gpu_memory_util or TEAM_GPU_UTIL,
+            current=current,
+            held=held,
             probe=_probe,
             label=label,
         )

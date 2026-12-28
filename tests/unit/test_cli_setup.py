@@ -447,6 +447,17 @@ def test_rerun_keeps_model_when_nothing_bigger_fits() -> None:
     assert "keeping the configured model" in result.output
 
 
+def test_a_named_model_keeps_its_context() -> None:
+    """What our own server holds is free for the one that replaces it."""
+    save_config({"models": [{"name": "Qwen/Qwen3-4B"}]})
+    manager = _manager([ManagedContainer("cid", "running", "sig")])
+    manager.held_memory_gb.return_value = 5.2
+    result, _ = _run(["--models", "Qwen/Qwen3-4B"], manager, hw=_card_8gb(0.8))
+    assert result.exit_code == 0, result.output
+    overrides = manager.reconcile.call_args.kwargs["overrides"]
+    assert overrides.max_model_len == 32768
+
+
 def test_rerun_on_cpu_counts_container_ram() -> None:
     # 1.7B saved on a 4-core laptop; its RAM back makes 4B fit.
     save_config({"models": [{"name": "Qwen/Qwen3-1.7B"}]})

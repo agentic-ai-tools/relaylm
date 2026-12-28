@@ -27,7 +27,7 @@ from relaylm.engines import PROCESS
 from relaylm.models.registry import find
 from relaylm.router import litellm
 
-from .test_cli_setup import HW, TEAM_HW, _manager, _router, _run
+from .test_cli_setup import HW, TEAM_HW, _card_8gb, _manager, _router, _run
 from .test_endpoints import ep as endpoint
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="native Windows")
@@ -347,6 +347,27 @@ def test_process_mode_serves_with_llamacpp(monkeypatch):
     saved = load_config()
     assert (saved["install"], saved["container_runtime"]) == ("process", None)
     assert runtime.runtime_of(saved) == PROCESS
+
+
+# FS-011.3.9: the old mode's server frees its memory for the new one
+@pytest.mark.parametrize("answers", [True, False])
+def test_changing_the_mode_counts_the_old_servers_memory(monkeypatch, answers):
+    save_config({
+        "models": [{"name": "Qwen/Qwen3-4B"}],
+        "container_runtime": "docker",
+        "router": {"type": "litellm"},
+    })  # fmt: skip
+    m = _manager()
+    server = vllm.ManagedContainer("cid", "running", "sig")
+    old = [server] if answers else RuntimeError("Docker is not running")
+    m.find_existing.side_effect = [old, []]
+    m.held_memory_gb.side_effect = lambda *a: 5.2 if answers else None
+    card = _card_8gb(0.8)
+    result, made = _setup(monkeypatch, ["--models", "Qwen/Qwen3-4B"], m, hw=card)
+    assert result.exit_code == 0, result.output
+    assert "docker" in str(made.call_args_list)
+    overrides = m.reconcile.call_args.kwargs["overrides"]
+    assert overrides.max_model_len == (32768 if answers else None)
 
 
 # FS-011.6.7: the router is a process, so it uses the address this machine uses
