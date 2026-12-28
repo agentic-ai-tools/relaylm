@@ -711,7 +711,7 @@ class TestLlamaCpp:
             mgr.start_container([QWEN4B], gpu=gpu, **_hw_inputs())  # type: ignore[list-item]
         kw = rc.call_args.kwargs
         assert kw["image"] == image and kw["gpu"] is gpu
-        assert kw["env"]["LLAMA_CACHE"].startswith("/root/.cache/huggingface")
+        assert kw["env"]["LLAMA_CACHE"].startswith("/hf")
         assert kw["env"]["LLAMA_ARG_REASONING"] == "off"
         assert ("CUDA_VISIBLE_DEVICES" in kw["env"]) is gpu
         assert "--hf-repo" in kw["extra_args"]

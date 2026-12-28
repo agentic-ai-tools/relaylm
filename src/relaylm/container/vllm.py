@@ -4,12 +4,14 @@ import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from relaylm import netproxy
 from relaylm.config.loader import owner_id
 from relaylm.container.runtime import (
+    CACHE_MOUNT,
     CONFIG_LABEL,
     MANAGED_LABEL,
     OWNER_LABEL,
@@ -21,7 +23,9 @@ from relaylm.container.runtime import (
     ensure_image,
     ensure_network,
     gpu_help,
+    host_user,
     list_managed_containers,
+    own_cache,
     remove_container,
     run_container,
     stop_container,
@@ -316,6 +320,11 @@ class VLLMManager:
         # Ends this install's servers of the other mode, once downloads are done.
         self.retire: Callable[[], None] | None = None
 
+    @cached_property
+    def user(self) -> str | None:
+        """The `uid:gid` the container runs as; None for the image's root."""
+        return host_user(self.runtime)
+
     def _backend_args(self, specs: list[ModelSpec], gpu: bool) -> list[str]:
         if self.backend == "llamacpp":
             # The env is in the signature so older containers get replaced.
@@ -324,15 +333,22 @@ class VLLMManager:
         return _tool_args(specs[0].name)
 
     def _signature(
-        self, specs: list[ModelSpec], gpu: bool, overrides: VLLMOverrides | None
+        self,
+        specs: list[ModelSpec],
+        gpu: bool,
+        overrides: VLLMOverrides | None,
+        *,
+        as_root: bool = False,
     ) -> str:
         # Built from inputs only, never from flags derived from free VRAM:
         # free VRAM drops while our own container runs, which would make a
         # healthy container look stale on every re-run.
-        user = asdict(overrides or VLLMOverrides())
-        if self.backend == "llamacpp" and user["max_model_len"] == MIN_CONTEXT_TOKENS:
-            user["max_model_len"] = None  # what llama.cpp gets anyway
-        user_args = [f"{k}={v}" for k, v in user.items() if v is not None]
+        given = asdict(overrides or VLLMOverrides())
+        if self.backend == "llamacpp" and given["max_model_len"] == MIN_CONTEXT_TOKENS:
+            given["max_model_len"] = None  # what llama.cpp gets anyway
+        if not as_root:
+            given["user"] = self.user  # None leaves older signatures as they are
+        user_args = [f"{k}={v}" for k, v in given.items() if v is not None]
         return compute_config_signature(
             model_names=[s.name for s in specs],
             gpu=gpu,
@@ -368,8 +384,7 @@ class VLLMManager:
         memory breakdown the CLI may want to echo.
         """
         cache = Path.home() / ".cache" / "huggingface"
-        mounted = Path("/root/.cache/huggingface")
-        inside = str(cache) if self.runtime == PROCESS else mounted.as_posix()
+        inside = str(cache) if self.runtime == PROCESS else CACHE_MOUNT
         env = {"HF_HOME": inside}
         if gpu:
             # Make CUDA device 0 the same GPU as nvidia-smi index 0, which
@@ -377,7 +392,6 @@ class VLLMManager:
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if hf_token:
             env["HF_TOKEN"] = hf_token
-        volume = f"{cache}:{mounted.as_posix()}"
         if self.backend == "llamacpp":
             # Same host cache folder as vLLM, so no new mount to create.
             env["LLAMA_CACHE"] = f"{inside}/llama.cpp"
@@ -413,13 +427,16 @@ class VLLMManager:
         # Joined at start: rootless Podman's default "pasta" network can't be
         # connected to another network after the container runs.
         ensure_network(self.runtime, NETWORK)
+        if self.runtime != PROCESS:
+            own_cache(self.runtime, self.image, self.user, cache)
         result = run_container(
             runtime=self.runtime,
             image=self.image,
             network=NETWORK,
             network_alias=VLLM_ALIAS,
             ports={self.port: CONTAINER_PORT},
-            volumes=[volume],
+            volumes=[f"{cache}:{CACHE_MOUNT}"],
+            user=self.user,
             gpu=gpu,
             env=env,
             extra_args=resolved.args,
@@ -436,6 +453,13 @@ class VLLMManager:
     def find_existing(self) -> list[ManagedContainer]:
         rows = list_managed_containers(self.runtime)
         return [ManagedContainer(id=i, status=s, signature=g) for i, s, g in rows]
+
+    def serves_gguf(self) -> bool:
+        """Whether our running server is llama.cpp."""
+        return any(
+            c.status == "running" and "--hf-file" in container_args(self.runtime, c.id)
+            for c in self.find_existing()
+        )
 
     def held_memory_gb(
         self, spec: ModelSpec | None, total_vram_gb: float
@@ -510,9 +534,15 @@ class VLLMManager:
             c for c in existing if c.status == "running" and c.signature != desired_sig
         ]
         if running_mismatch and not assume_yes:
+            old = self._signature(specs, gpu, overrides, as_root=True)
+            why = (
+                "The model server runs as root and makes your model cache root-owned.\n"
+                if any(c.signature == old for c in running_mismatch)
+                else ""
+            )
             allowed = (
                 confirm(
-                    "Existing model server container has different config "
+                    f"{why}Existing model server container has different config "
                     "(models / gpu / port / tuning). Recreate? [y/N]"
                 )
                 if confirm is not None

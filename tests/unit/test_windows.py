@@ -194,12 +194,13 @@ def test_windows_cache_folder_with_a_space_is_one_argument() -> None:
         patch.object(vllm.Path, "home", return_value=home),
         patch("subprocess.run", return_value=done) as run,
         patch.object(vllm, "owner_id", return_value="me"),
+        patch.object(vllm, "own_cache"),
     ):
         vllm.VLLMManager("docker", backend="llamacpp", gpu=True).start_container(
             [spec], gpu=True, total_vram_gb=8, free_vram_gb=8
         )
     cmd = run.call_args.args[0]
-    mount = r"C:\Users\A B\.cache\huggingface:/root/.cache/huggingface"
+    mount = r"C:\Users\A B\.cache\huggingface:/hf"
     assert cmd[cmd.index("-v") + 1] == mount
     assert "relaylm.owner=me" in cmd
 

@@ -15,12 +15,15 @@ from relaylm import engines
 from relaylm.config.loader import owner_id
 from relaylm.engines import PROCESS
 from relaylm.netproxy import proxy_env
+from relaylm.platform import is_wsl2
 
 PullProgress = Callable[[int, int, float], None]
 
 MANAGED_LABEL = "relaylm.managed"
 CONFIG_LABEL = "relaylm.config"
 OWNER_LABEL = "relaylm.owner"
+# Where containers see the model cache. Not under /root: only root can enter it.
+CACHE_MOUNT = "/hf"
 # This machine, as a container on Windows names it: Docker, then Podman.
 _HOST_NAMES = ("host.docker.internal", "host.containers.internal")
 
@@ -103,6 +106,74 @@ def runtime_limits(runtime: str) -> tuple[float | None, int | None]:
         return None, None
 
 
+def host_user(runtime: str) -> str | None:
+    """The `uid:gid` a container must run as so that its files are the user's;
+    None where its root already is the user, or a VM handles ownership.
+    RuntimeError when Docker does not say: a guess could restart a good server."""
+    if sys.platform != "linux":
+        return None
+    if Path(runtime).stem != "docker" or os.getuid() == 0:
+        return None  # Podman run by a user is rootless
+    fmt = "{{.OperatingSystem}}|{{json .SecurityOptions}}"
+    result = _call([runtime, "info", "--format", fmt], 30)
+    if result.returncode != 0:
+        raise RuntimeError(f"`{runtime} info` failed: {result.stderr.strip()}")
+    system, _, options = result.stdout.strip().partition("|")
+    if "name=rootless" in options or "name=userns" in options:
+        return None
+    # In WSL2, Docker Desktop's containers write to the distro as they are.
+    if system == "Docker Desktop" and not is_wsl2():
+        return None
+    return f"{os.getuid()}:{os.getgid()}"
+
+
+def _is_roots(path: str | Path) -> bool:
+    try:
+        return os.lstat(path).st_uid == 0
+    except FileNotFoundError:
+        return False  # a download just renamed it
+
+
+def _holds_roots(folder: Path) -> bool:
+    return _is_roots(folder) or any(
+        _is_roots(os.path.join(at, name))
+        for at, folders, files in os.walk(folder)
+        for name in (*folders, *files)
+    )
+
+
+def own_cache(runtime: str, image: str, user: str | None, cache: Path) -> None:
+    """Create the model cache as this user, before Docker creates it as root.
+    With `user`, first give back what earlier root containers made theirs:
+    root in a container of `image` can, so it takes no sudo."""
+
+    def give_back(folder: Path, flags: str) -> None:
+        print(
+            f"Giving {folder} back to your user (it belonged to root)...",
+            file=sys.stderr,
+        )
+        cmd = [runtime, "run", "--rm", "--network", "none", "--entrypoint", "chown"]
+        cmd += ["-v", f"{folder}:{CACHE_MOUNT}", image]
+        # Root's entries only, and links themselves, never what they point to.
+        cmd += [flags, "--from=0", str(user), CACHE_MOUNT]
+        result = _call(cmd, 300)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip())
+
+    try:
+        if user and _is_roots(cache.parent):
+            give_back(cache.parent, "-h")
+        cache.mkdir(parents=True, exist_ok=True)
+        if user and _holds_roots(cache):
+            give_back(cache, "-hR")
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(
+            f"The model cache {cache} is not writable by your user: {exc}\n"
+            f'Fix it with: sudo mkdir -p "{cache}" && '
+            f'sudo chown -R "$USER": "{cache}"'
+        ) from exc
+
+
 def image_exists(runtime: str, image: str) -> bool:
     """Return True if the image is already present in the local store."""
     try:
@@ -148,6 +219,7 @@ def run_container(
     network: str | None = None,
     network_alias: str | None = None,
     host: str = "127.0.0.1",
+    user: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if runtime == PROCESS:
         signature = (labels or {}).get(CONFIG_LABEL, "")
@@ -164,6 +236,10 @@ def run_container(
             # the LAN. Only team mode's LiteLLM (master key) passes another host.
             h = f"[{host}]" if ":" in host else host  # IPv6, as Docker wants
             cmd.extend(["-p", f"{h}:{host_port}:{container_port}"])
+    if user:
+        # The image may know no such user, so no home or name either. Values
+        # here, not by name below: the Docker CLI itself needs the real HOME.
+        cmd.extend(["--user", user, "-e", "HOME=/tmp", "-e", "USER=relaylm"])
     if volumes:
         for v in volumes:
             cmd.extend(["-v", v])

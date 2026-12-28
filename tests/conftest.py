@@ -49,6 +49,13 @@ def _no_other_install(request):
 
 
 @pytest.fixture(autouse=True)
+def _container_root_is_the_user():
+    """No test asks the machine's Docker whether its root is the host's."""
+    with patch("relaylm.container.vllm.host_user", return_value=None):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _empty_endpoint_registry():
     """endpoints.json lives in the shared temp home: no test sees another's."""
     (CONFIG_DIR / "endpoints.json").unlink(missing_ok=True)

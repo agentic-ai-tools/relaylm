@@ -34,6 +34,7 @@ def _manager(existing: list[ManagedContainer] | None = None) -> MagicMock:
     m = MagicMock()
     m.find_existing.return_value = existing or []
     m.held_memory_gb.return_value = None
+    m.serves_gguf.return_value = False
     m.reconcile.return_value = (
         "cid",
         False,
@@ -1036,3 +1037,72 @@ def test_a_router_rebuild_touches_only_agents_set_up_before(
     ):
         assert cli._refresh_router(config, None)
     assert autoconfig.called == bool(agents)
+
+
+# FS-012.6.13
+@pytest.mark.parametrize(
+    ("free", "total", "args", "backend"),
+    [
+        (7.5, 8.0, [], "llamacpp"),
+        (7.5, 8.0, ["--backend", "vllm"], "vllm"),
+        (22.0, 24.0, [], "vllm"),
+        (22.0, 24.0, ["--backend", "llamacpp"], "llamacpp"),
+    ],
+)
+def test_backend_overrides_the_vram_rule_for_one_run(
+    fresh_config: None, free: float, total: float, args: list[str], backend: str
+) -> None:
+    hw = HardwareProfile(32.0, 8, True, [total], [free], gpu_compute_cap=8.6)
+    result, ctor = _run(args, _manager(), hw=hw, cloud=True)
+    assert result.exit_code == 0, result.output
+    assert ctor.call_args.kwargs["backend"] == backend
+    assert ("--backend" in result.output) is bool(args)
+    result, ctor = _run([], _manager(), hw=hw, cloud=True)
+    rule = "vllm" if total >= 24 else "llamacpp"
+    assert ctor.call_args.kwargs["backend"] == rule
+
+
+# FS-012.6.13
+@pytest.mark.parametrize(
+    ("args", "gpu", "message"),
+    [
+        (["--backend", "ollama"], True, "--backend must be"),
+        (["--backend", "llamacpp", "--team"], True, "--team serves with vLLM"),
+        (["--backend", "vllm"], False, "needs an NVIDIA GPU"),
+    ],
+)
+def test_backend_that_cannot_serve_is_refused(
+    args: list[str], gpu: bool, message: str
+) -> None:
+    hw = HW if gpu else HardwareProfile(ram_gb=32.0, cpu_cores=8)
+    manager = _manager()
+    result, _ = _run(args, manager, hw=hw)
+    assert result.exit_code == 2, result.output
+    assert message in result.output
+    manager.reconcile.assert_not_called()
+
+
+# FS-012.6.13
+def test_backend_vllm_is_refused_without_containers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", "win32")
+    manager = _manager()
+    result, _ = _run(["--backend", "vllm", "--runtime", "none"], manager)
+    assert result.exit_code == 2, result.output
+    assert "needs Docker or Podman" in result.output
+    manager.reconcile.assert_not_called()
+
+
+# FS-012.6.14
+def test_vllm_does_not_keep_a_model_that_only_fits_as_gguf(
+    fresh_config: None,
+) -> None:
+    hw = HardwareProfile(32.0, 8, True, [8.0], [7.5], gpu_compute_cap=8.6)
+    save_config({**load_config(), "models": [{"name": "Qwen/Qwen3-8B"}]})
+    manager = _manager([ManagedContainer("c1", "running", "sig")])
+    manager.held_memory_gb.return_value = 6.0
+    manager.serves_gguf.return_value = True
+    result, _ = _run(["--backend", "vllm"], manager, hw=hw, cloud=True)
+    assert result.exit_code == 0, result.output
+    assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B-AWQ"
