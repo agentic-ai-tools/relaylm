@@ -96,6 +96,24 @@ def _archive(srv, path, data, sha=None):
     return engines.Archive(url, len(data), sha or hashlib.sha256(data).hexdigest())
 
 
+# FS-011.6.30
+def test_a_download_is_announced_before_the_first_try(home, monkeypatch):
+    events = []
+
+    def offline(*args, **kwargs):
+        events.append("try")
+        raise OSError("no internet")
+
+    monkeypatch.setattr(engines.urllib.request, "urlopen", offline)
+    monkeypatch.setattr(engines.time, "sleep", lambda s: None)
+    archive = engines.Archive("http://127.0.0.1/a.zip", 9, "")
+    with pytest.raises(RuntimeError, match="no internet"):
+        engines.install(
+            (archive,), home / "x", lambda *a: events.append("told"), tries=2
+        )
+    assert events == ["told", "try", "try"]
+
+
 # FS-011.6.9
 def test_two_archives_land_in_one_folder(server, home):
     srv, files, cut, asked = server

@@ -60,6 +60,13 @@ def _container_root_is_the_user():
 
 
 @pytest.fixture(autouse=True)
+def _no_colibri_download():
+    """No setup in these tests downloads the real Colibrì release."""
+    with patch("relaylm.ami.backends.colibri.install_release", return_value=False):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _empty_endpoint_registry():
     """endpoints.json lives in the shared temp home: no test sees another's."""
     (CONFIG_DIR / "endpoints.json").unlink(missing_ok=True)

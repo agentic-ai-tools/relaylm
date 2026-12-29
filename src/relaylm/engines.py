@@ -158,6 +158,7 @@ def install(
     archives: tuple[Archive, ...],
     target: Path,
     progress: Callable[[int, int, float], None] | None = None,
+    tries: int = 6,
 ) -> None:
     """Download, check and unpack `archives` into `target`, which appears only
     when it is complete."""
@@ -169,12 +170,13 @@ def install(
         if progress is not None:
             progress((before + done) // _MB, total, time.monotonic() - start)
 
+    tell(0)  # before the first try, which can take long without internet
     downloads = target.parent / "download"
     downloads.mkdir(parents=True, exist_ok=True)
     files = []
     for archive in archives:
         file = downloads / archive.url.rsplit("/", 1)[1]
-        download(archive, file, tell)
+        download(archive, file, tell, tries)
         before += archive.size
         files.append(file)
     partial = target.with_name(target.name + ".partial")
@@ -192,12 +194,15 @@ def install(
 
 
 def download(
-    archive: Archive, file: Path, tell: Callable[[int], None] = lambda done: None
+    archive: Archive,
+    file: Path,
+    tell: Callable[[int], None] = lambda done: None,
+    tries: int = 6,
 ) -> None:
     """Get `archive`, going on where a broken download stopped; RuntimeError
     unless the file is exactly the pinned one."""
     problem = ""
-    for attempt in range(6):
+    for attempt in range(tries):
         if attempt:
             time.sleep(min(2**attempt, 20) + random.random())
         have = file.stat().st_size if file.exists() else 0

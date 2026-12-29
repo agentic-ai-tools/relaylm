@@ -1,6 +1,6 @@
 """Colibrì (github.com/JustVugg/colibri): out-of-core MoE engine, run as a
-host process. RelayLM finds an installed `coli` and models already on disk;
-it never installs Colibrì or downloads models."""
+host process. On Windows `relaylm setup` installs its release; elsewhere RelayLM
+finds an installed `coli`. Models must be on disk: it never downloads them."""
 
 import contextlib
 import hashlib
@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from relaylm import process
+from relaylm import engines, process
 from relaylm.ami import artifacts
 from relaylm.ami.analyzer import ModelArchitecture
 from relaylm.ami.backends.base import (
@@ -33,6 +33,7 @@ from relaylm.ami.planner import Plan
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.container.runtime import host_name, host_url, network_gateway
 from relaylm.container.vllm import NETWORK
+from relaylm.hardware.detector import gpu_query
 
 # The oldest release whose `coli serve` flags this adapter follows (FS-006.3.21).
 MIN_VERSION = (2, 4, 0)
@@ -65,6 +66,10 @@ _BUILD_TIMEOUT_S = 1800.0
 _STOP_WAIT_S = 10.0
 
 
+def _dotted(version: tuple[int, int, int]) -> str:
+    return ".".join(map(str, version))
+
+
 def _archive(version: tuple[int, int, int], cuda: bool = False) -> str:
     """The URL of a release's Windows archive. The CUDA one holds only the CUDA
     engines and their DLLs, to unpack over the other."""
@@ -73,26 +78,64 @@ def _archive(version: tuple[int, int, int], cuda: bool = False) -> str:
     return f"{_RELEASES}/{tag}/colibri-{tag}-windows-x86_64{variant}.zip"
 
 
+# What `setup` installs on Windows: the newest release in MODEL_TYPES.
+RELEASE = (2, 4, 0)
+_PLAIN = engines.Archive(
+    _archive(RELEASE),
+    23516233,
+    "7ca472458bb8770c10f3cc6aebda528a9af97e92fc5dcce2c547a831612a5bd0",
+)
+_CUDA = engines.Archive(
+    _archive(RELEASE, cuda=True),
+    93451261,
+    "1bb0f3ace32143b065bd07184d8a32d958c401c075325916d49ba791053454b3",
+)
+_CUDA_MIN_CAP = 8.0  # RTX 30 series; what `coli_cuda.dll` runs on
+
+
+def _release_folder(kind: str) -> Path:
+    return engines.ENGINES / "colibri" / f"{_dotted(RELEASE)}-{kind}"
+
+
+def _installed_release() -> Path | None:
+    """The `coli` that `setup` installed, the one with CUDA first."""
+    scripts = (_release_folder(kind) / "coli" for kind in ("cuda", "cpu"))
+    return next((s for s in scripts if s.is_file()), None)
+
+
+def install_release(progress: Callable[[int, int, float], None] | None) -> bool:
+    """Install the Windows release that fits the GPU; False when it, or a Colibrì
+    of the user's own, was there. RuntimeError when that fails, or when RelayLM
+    cannot use the user's own."""
+    from relaylm.config.loader import load_config
+
+    config = load_config()
+    own = find_coli(config)
+    if own not in (None, _installed_release()):
+        if why := ColibriBackend(config)._installed()[1]:
+            raise RuntimeError(f"{why}. Or remove {own}, and setup installs its own.")
+        return False
+    cuda = (gpu_query("compute_cap") or 0) >= _CUDA_MIN_CAP
+    target = _release_folder("cuda" if cuda else "cpu")
+    if (target / "coli").is_file():
+        return False
+    # In this order: the CUDA engines replace the plain ones.
+    # Few tries: nothing waits for it, and the next setup goes on from there.
+    archives = (_PLAIN, _CUDA) if cuda else (_PLAIN,)
+    engines.install(archives, target, progress, tries=2)
+    return True
+
+
 def install_help() -> str:
-    """How to get Colibrì, which RelayLM never downloads."""
+    """How to get Colibrì."""
     if sys.platform != "win32":
         return f"Install Colibrì with: {INSTALL_COMMAND}"
-    plain = _archive(MIN_VERSION)
-    return (
-        f"To install Colibrì:\n"
-        f"  1. Download {plain}\n"
-        f"     and, for an NVIDIA RTX 30 series card or newer,\n"
-        f"     {_archive(MIN_VERSION, cuda=True)}\n"
-        f"  2. Compare `Get-FileHash <file>` with "
-        f"{plain.rsplit('/', 1)[0]}/SHA256SUMS.txt\n"
-        f"  3. Unpack both into one folder, and name that folder in "
-        f"{CONFIG_DIR / 'config.yml'}:\n"
-        f"     ami:\n       colibri:\n         path: C:\\colibri"
-    )
+    return "`relaylm setup` installs Colibrì."
 
 
 def find_coli(config: Mapping[str, Any]) -> Path | None:
-    """`ami.colibri.path`, then PATH, then a clone in ~/colibri."""
+    """`ami.colibri.path`, then PATH, then a clone in ~/colibri, then the release
+    `setup` installed."""
     configured = ((config.get("ami") or {}).get("colibri") or {}).get("path")
     if configured:
         path = Path(os.path.expanduser(configured))
@@ -103,7 +146,7 @@ def find_coli(config: Mapping[str, Any]) -> Path | None:
     if found := shutil.which("coli"):
         return _script(Path(found))
     cloned = Path.home() / "colibri" / "c" / "coli"
-    return cloned if cloned.is_file() else None
+    return cloned if cloned.is_file() else _installed_release()
 
 
 def _script(path: Path) -> Path:
@@ -170,10 +213,6 @@ def _format_reason(model_dir: Path, model_type: str) -> str | None:
 def _parse_version(line: str | None) -> tuple[int, int, int] | None:
     found = _VERSION.fullmatch((line or "").strip())
     return (int(found[1]), int(found[2]), int(found[3])) if found else None
-
-
-def _dotted(version: tuple[int, int, int]) -> str:
-    return ".".join(map(str, version))
 
 
 def _download_hint(name: str) -> str:
@@ -314,7 +353,7 @@ class ColibriBackend:
         if (
             sys.platform != "win32"
             or self.coli is None
-            or (compute_cap or 0) < 8.0
+            or (compute_cap or 0) < _CUDA_MIN_CAP
             or (self.coli.parent / "coli_cuda.dll").exists()
         ):
             return None
@@ -512,9 +551,11 @@ class ColibriBackend:
         if sys.platform == "win32" and self.coli is not None:
             folder = self.coli.parent
             if not (folder / "Makefile").exists():  # a release: nothing to build
+                fix = f"unpack {_archive(self._installed()[0])} into it again"
+                if self.coli == _installed_release():
+                    fix = "delete that folder and run `relaylm setup`"
                 raise RuntimeError(
-                    f"Colibrì's engine for {name} is missing from {folder}; "
-                    f"unpack {_archive(self._installed()[0])} into it again"
+                    f"Colibrì's engine for {name} is missing from {folder}; {fix}"
                 )
         # shortcut: plain `make`, so a CPU engine; build for CUDA when Colibrì's
         # own backend choice (coli setup --backend) is reachable without setup.

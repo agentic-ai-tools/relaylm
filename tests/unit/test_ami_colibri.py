@@ -10,8 +10,9 @@ import time
 
 import pytest
 
-from relaylm import process
+from relaylm import engines, process
 from relaylm.ami.backends import base, colibri
+from relaylm.ami.backends.colibri import install_release  # before conftest's patch
 from relaylm.ami.planner import Plan
 
 from .test_ami_artifacts import safetensors
@@ -751,18 +752,67 @@ def test_cuda_note(monkeypatch, tmp_path):
 # FS-011.6.13
 @windows_only
 def test_release_without_the_engine_names_its_archive(monkeypatch, tmp_path):
+    model = arch(str(_model_dir(tmp_path)))
     b = _backend(monkeypatch, tmp_path)
     monkeypatch.setenv("DOCTOR_JSON", _doctor_report("pass", "Qwen", engine="fail"))
     with pytest.raises(RuntimeError, match="v2.4.0-windows-x86_64.zip"):
-        b.configure(arch(str(_model_dir(tmp_path))), STREAM)
+        b.configure(model, STREAM)
+    # The copy that setup installed: setup gets it again.
+    monkeypatch.setattr(engines, "ENGINES", tmp_path / "engines")
+    ours = _executable(colibri._release_folder("cpu") / "coli", FAKE_IMPORT)
+    b = _backend(monkeypatch, tmp_path, ours)
+    with pytest.raises(RuntimeError, match="delete that folder.*relaylm setup"):
+        b.configure(model, STREAM)
 
 
 # FS-011.6.13
 @windows_only
-def test_install_help_names_the_release_files():
-    text = colibri.install_help()
-    for part in ("windows-x86_64.zip", "-cuda.zip", "SHA256SUMS.txt", "config.yml"):
-        assert part in text
+def test_install_help_names_setup():
+    assert "relaylm setup" in colibri.install_help()
+
+
+# FS-011.6.30
+def test_setup_installs_the_newest_tested_release():
+    assert colibri.RELEASE == max(colibri.MODEL_TYPES)
+
+
+# FS-011.6.30
+@windows_only
+def test_setup_installs_the_release_that_fits_the_gpu(monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "ENGINES", tmp_path / "engines")
+    monkeypatch.setattr(colibri.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setattr("relaylm.config.loader.load_config", dict)
+    got = []
+
+    def install(archives, target, progress, tries):
+        got.append([a.url.rsplit("/", 1)[1] for a in archives])
+        _executable(target / "coli")
+
+    monkeypatch.setattr(engines, "install", install)
+    plain, cuda = (
+        "colibri-v2.4.0-windows-x86_64.zip",
+        "colibri-v2.4.0-windows-x86_64-cuda.zip",
+    )
+    monkeypatch.setattr(colibri, "gpu_query", lambda field: 7.5)
+    assert install_release(None) and not install_release(None)
+    assert got == [[plain]]
+    without = colibri.find_coli({})
+    # A newer card since: its engines go over the plain ones, in a new folder.
+    monkeypatch.setattr(colibri, "gpu_query", lambda field: 8.6)
+    assert install_release(None) and not install_release(None)
+    assert got[1:] == [[plain, cuda]]
+    assert colibri.find_coli({}) not in (None, without)
+    # The user's own Colibrì goes first, and then nothing is downloaded.
+    monkeypatch.setattr(engines, "ENGINES", tmp_path / "other")
+    own = _executable(tmp_path / "bin" / "coli", FAKE_COLI)
+    _executable(tmp_path / "bin" / "coli.cmd")
+    assert not install_release(None) and colibri.find_coli({}) == own
+    # One RelayLM cannot use is named, not passed over in silence.
+    own.write_text(FAKE_COLI.replace("2.4.0", "2.3.0"))
+    with pytest.raises(RuntimeError, match="2.3.0 is older than 2.4.0"):
+        install_release(None)
+    assert len(got) == 2
 
 
 # FS-011.6.10

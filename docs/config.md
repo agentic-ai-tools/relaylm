@@ -70,7 +70,7 @@ providers:
 | `ami.model_dir` | string | no | Folder `relaylm fit` measures the disk of, and the first place `fit --start` looks for a Colibrì model's files before the Hugging Face caches. Default `~/.cache/huggingface`, where the model servers download models. A folder you set must already exist |
 | `ami.min_tokens_per_s` | number | no | Slowest predicted decode speed, at the start of a conversation, `relaylm fit` still counts as useful. Default `2.0` |
 | `ami.blocked_models` | list of strings | no | Models `relaylm fit` never recommends or starts, whatever their speed, named as `fit` prints them (case is ignored). Default none |
-| `ami.colibri.path` | string | no | Path of Colibrì's `coli` for `relaylm fit --start`. Default: `coli` on `PATH`, then `~/colibri/c/coli` |
+| `ami.colibri.path` | string | no | Path of Colibrì's `coli` for `relaylm fit --start`. Default: `coli` on `PATH`, then `~/colibri/c/coli`, then the one `relaylm setup` installed on Windows |
 
 ### Routing Keywords
 

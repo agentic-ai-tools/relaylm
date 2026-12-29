@@ -735,6 +735,40 @@ def setup(
         native=native,
         bind=bind,
     )
+    if sys.platform == "win32" and not team:
+        _install_colibri()
+
+
+def _install_colibri() -> None:
+    """Get Colibrì for `relaylm fit`. Last, and only a warning when it fails:
+    what setup started does not need it."""
+    from relaylm.ami.backends import colibri
+
+    tty = sys.stdout.isatty()
+    announced = False
+
+    def progress(done: int, total: int, elapsed: float) -> None:
+        nonlocal announced
+        if not announced:
+            announced = True
+            typer.echo(f"Downloading Colibrì for Windows ({total} MB)...")
+        if tty:
+            typer.echo(f"\r\033[K  MB: {done}/{total}", nl=False)
+
+    try:
+        installed = colibri.install_release(progress)
+    except (RuntimeError, OSError) as exc:
+        typer.echo(
+            f"\nWarning: Colibrì was not installed: {exc}\n"
+            "`relaylm fit` works without it, on the other engines. "
+            "Run `relaylm setup` to try again.",
+            err=True,
+        )
+        return
+    if tty and announced:
+        typer.echo("")
+    if installed:
+        typer.echo("Installed Colibrì. `relaylm fit` can now use it.")
 
 
 def _named_model(
