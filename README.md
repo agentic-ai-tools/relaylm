@@ -103,7 +103,10 @@ relaylm stop colibri
 - `fit --start` measures the real speed and tries the next plan when a start
   fails or is too slow.
 - The prompt router sends `relaylm-auto`'s local prompts to the started model,
-  so coding agents use it without new settings.
+  so chat works without new settings.
+- Coding agents also need tool calls, and not every model can make them on
+  Colibrì: the one above cannot. `fit --start` checks, and warns when an agent
+  can't use the model. `relaylm stop colibri` goes back to setup's model.
 
 Streaming from disk is slow, often under 1 token per second for the largest
 models, so keep them on a local NVMe or SSD drive.
