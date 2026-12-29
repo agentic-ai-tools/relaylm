@@ -718,6 +718,12 @@ def setup(
         help="With --team: address LiteLLM listens on (default: the last team "
         "setup's, else 0.0.0.0). vLLM stays on localhost.",
     ),
+    no_colibri: bool = typer.Option(
+        False,
+        "--no-colibri",
+        help="On Windows: don't download, check or repair Colibrì in this run. "
+        "One that is already here stays, and `relaylm fit` can use it.",
+    ),
 ) -> None:
     """Bootstrap the local AI routing environment."""
     _run_setup(
@@ -735,7 +741,11 @@ def setup(
         native=native,
         bind=bind,
     )
-    if sys.platform == "win32" and not team:
+    if sys.platform != "win32" or team:
+        return
+    if no_colibri:
+        typer.echo("Skipped installing Colibrì (--no-colibri).")
+    else:
         _install_colibri()
 
 
@@ -770,7 +780,7 @@ def _install_colibri() -> None:
         typer.echo(
             f"\nWarning: Colibrì was not installed: {exc}\n"
             "`relaylm fit` works without it, on the other engines. "
-            "Run `relaylm setup` to try again.",
+            "Run `relaylm setup` to try again, or add `--no-colibri` to skip it.",
             err=True,
         )
         return

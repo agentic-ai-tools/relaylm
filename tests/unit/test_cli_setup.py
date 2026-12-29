@@ -137,6 +137,33 @@ def test_setup_installs_colibri_on_windows(
     assert ("Installed Colibrì" in result.output) is installs
 
 
+# FS-011.6.34: a choice for one run, which the other setups take and ignore
+@pytest.mark.parametrize(
+    ("platform", "args", "says"),
+    [
+        ("win32", ["--yes"], True),
+        ("win32", ["--non-interactive"], True),
+        ("win32", ["--yes", "--team"], False),  # installs none anyway
+        ("linux", ["--yes"], False),  # WSL2 too
+    ],
+)
+def test_no_colibri_skips_the_install(
+    monkeypatch: pytest.MonkeyPatch, platform: str, args: list[str], says: bool
+) -> None:
+    save_config({"version": 1})
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", platform)
+    install = "relaylm.ami.backends.colibri.install_release"
+    with patch(install, return_value=Installed("2.4.0", None)) as installed:
+        result, _ = _run([*args, "--no-colibri"], _manager(), cmd=("setup",))
+        assert result.exit_code == 0, result.output
+        assert not installed.called
+        assert ("Skipped installing Colibrì (--no-colibri)" in result.output) is says
+        assert "Setup complete!" in result.output
+        assert "colibri" not in str(load_config()).lower()
+        _run([], _manager())  # without it, all is as before
+        assert installed.called is (platform == "win32")
+
+
 # FS-011.6.30
 def test_setup_succeeds_without_colibri(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("relaylm.cli.app.sys.platform", "win32")
@@ -146,6 +173,7 @@ def test_setup_succeeds_without_colibri(monkeypatch: pytest.MonkeyPatch) -> None
     assert result.exit_code == 0, result.output
     assert "Setup complete!" in result.output
     assert "Colibrì was not installed: no internet" in result.stderr
+    assert "--no-colibri" in result.stderr
 
 
 # FS-011.6.31

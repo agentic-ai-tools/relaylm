@@ -96,12 +96,12 @@ class Machine:
         reply.status = 200
         return reply
 
-    def setup(self, cap=0.0):
-        """`relaylm setup` with that GPU; whatever Colibrì does, it succeeds and
-        the model server and the config are set up."""
+    def setup(self, cap=0.0, *args):
+        """`relaylm setup` with that GPU and those options; whatever Colibrì does,
+        it succeeds and the model server and the config are set up."""
         self._patch.setattr(colibri, "cuda_capability", lambda: cap)
         manager = _manager()
-        result, _ = _run([], manager)
+        result, _ = _run([*args], manager)
         assert result.exit_code == 0, result.output
         assert "Setup complete!" in result.output
         assert manager.reconcile.called and load_config()["router"]
@@ -284,6 +284,24 @@ def test_the_users_own_old_colibri_is_named_and_kept(machine, tmp_path):
     assert "2.3.0 is older than 2.4.0" in output and str(own) in output
     assert own.read_text() == "print('colibri 2.3.0')"
     assert not machine.asked and not machine.installed()
+
+
+# FS-011.6.34
+def test_no_colibri_leaves_everything_as_it_is(machine, tmp_path):
+    output = machine.setup(8.6, "--no-colibri")
+    assert "Skipped installing Colibrì" in output
+    assert not machine.asked and not machine.installed()
+    # Not even a release that needs a repair, or that the GPU no longer fits.
+    machine.setup(8.6)
+    (machine.folder("cuda") / "qwen36.exe").unlink()
+    own = tmp_path / "home" / "colibri" / "c" / "coli"
+    own.parent.mkdir(parents=True)
+    own.write_text("theirs")
+    before, asked = _tree(tmp_path), list(machine.asked)
+    for cap in (8.6, 0.0):
+        assert "Warning: Colibrì" not in machine.setup(cap, "--no-colibri")
+    assert _tree(tmp_path) == before and machine.asked == asked
+    assert colibri.find_coli({}) == own  # what `fit` uses does not change
 
 
 # --- the check the end-to-end job in CI makes ---------------------------------

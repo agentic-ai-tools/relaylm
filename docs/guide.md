@@ -288,6 +288,18 @@ RelayLM plans GPU memory for NVIDIA cards only. With an AMD or Intel GPU, Colibr
 runs on the CPU. Vulkan on an older NVIDIA card is Colibrì's own feature, which
 RelayLM doesn't test.
 
+To leave Colibrì out, for example where its download is blocked or not approved,
+add `--no-colibri`:
+
+```powershell
+relaylm setup --yes --no-colibri
+```
+
+Setup then downloads, checks and repairs no Colibrì, and says that it skipped it.
+It still downloads the model and the servers that run it.
+It applies to that run only, so add it each time you run `relaylm setup`, also after
+a reboot. A Colibrì that is already there stays, and `relaylm fit` can still use it.
+
 After you change the GPU, run `relaylm setup` again. It installs the release that
 fits, if it isn't there yet, and keeps the other one.
 
@@ -322,6 +334,7 @@ relaylm setup [OPTIONS]
 | `--team` | Shared server: LiteLLM listens on the network and vLLM is sized for many users and all GPUs. See [Team Mode](#team-mode) |
 | `--native` | With `--team`, on Linux: install vLLM and LiteLLM as systemd services instead of containers (run with `sudo`) |
 | `--bind TEXT` | With `--team`: the address LiteLLM listens on (default: the last team setup's, else `0.0.0.0`). vLLM always stays on localhost |
+| `--no-colibri` | On Windows: don't install Colibrì in this run. Not remembered, and without effect where setup never installs it. See [Colibrì on Windows](#colibrì-on-windows) |
 
 The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
