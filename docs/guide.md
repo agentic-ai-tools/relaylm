@@ -678,7 +678,8 @@ knows the model's family, and tries the next plan when it does not.
 After it starts, RelayLM sends one request with a tool to check that the model
 can make tool calls; if it cannot, `fit` warns that coding agents cannot use
 it. Qwen3-30B-A3B is one that cannot: Colibrì 2.4.0 asks it for tool calls in
-Qwen3.6's format, not its own, and returns the call as plain text. Chat works.
+Qwen3.6's format, not its own, and returns the call as plain text
+([Colibrì issue 3654](https://github.com/JustVugg/colibri/issues/3654)). Chat works.
 The server's output goes to `~/.config/relaylm/colibri.log`.
 
 Colibrì keeps running after `fit` ends. Stop it, and take it out of the
