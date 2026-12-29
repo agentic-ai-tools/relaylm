@@ -70,7 +70,7 @@ providers:
 | `ami.model_dir` | string | no | Folder `relaylm fit` measures the disk of, and the first place `fit --start` looks for a Colibrì model's files before the Hugging Face caches. Default `~/.cache/huggingface`, where the model servers download models. A folder you set must already exist |
 | `ami.min_tokens_per_s` | number | no | Slowest predicted decode speed, at the start of a conversation, `relaylm fit` still counts as useful. Default `2.0` |
 | `ami.blocked_models` | list of strings | no | Models `relaylm fit` never recommends or starts, whatever their speed, named as `fit` prints them (case is ignored). Default none |
-| `ami.colibri.path` | string | no | Path of Colibrì's `coli` for `relaylm fit --start`. Default: `coli` on `PATH`, then `~/colibri/c/coli`, then the one `relaylm setup` installed on Windows |
+| `ami.colibri.path` | string | no | Path of Colibrì's `coli` for `relaylm fit`; on Windows also the folder of an unpacked release. Unset, or when no `coli` is there: `coli` on `PATH`, then `~/colibri/c/coli`, then the release `relaylm setup` installed on Windows that fits the GPU. See [Colibrì](guide.md#colibrì) |
 
 ### Routing Keywords
 
@@ -158,6 +158,7 @@ holds a key, prompt or reply.
 | `telemetry.jsonl` | `fit --start`, `bench` | Measured speeds; `relaylm telemetry clear` deletes it. See [Measured speed](guide.md#measured-speed) |
 | `colibri.log` | `fit --start` | Colibrì's server output |
 | `colibri/` | `fit` | Colibrì folders that `coli import` made from GGUF files |
+| `engines/colibri/` | `setup` (Windows) | The Colibrì releases that setup installed. See [Colibrì on Windows](guide.md#colibrì-on-windows) |
 | `sandbox.yml` | `relaylm sandbox` (Windows) | Hosts that sandboxed programs may reach. Yours to edit |
 | `sandbox/`, `sandbox.log` | `relaylm sandbox` (Windows) | A private home for each project, and the refused hosts |
 | `backups/` | `setup`, `providers`, `autoconfig` | Copies of `config.yml` and agent config files from before RelayLM changed them |

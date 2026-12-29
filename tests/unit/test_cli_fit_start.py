@@ -686,6 +686,7 @@ def test_no_profile_figures_still_starts(machine, monkeypatch, before, after):
 def test_untested_colibri_version_warns(machine, monkeypatch):
     good = Stub("colibri", ["ram-resident"], "http://good/v1")
     good.version_warning = lambda: "Colibrì 3.0.0 is newer than 2.4.0"
+    good.chosen = lambda: "Using Colibrì at /opt/coli: it is on PATH."
     monkeypatch.setattr(base, "answers", lambda url: True)
     _use(monkeypatch, good)
     _fixed_estimate(monkeypatch, 20.0)
@@ -693,6 +694,7 @@ def test_untested_colibri_version_warns(machine, monkeypatch):
     result = _fit_start(machine)
     assert result.exit_code == 0, result.output
     assert "Warning: Colibrì 3.0.0 is newer than 2.4.0" in result.output
+    assert "Using Colibrì at /opt/coli: it is on PATH." in result.output
 
 
 NO_RAM_SPEED = topo(vram=0, ram=64, ram_bw=None)

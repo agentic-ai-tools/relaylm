@@ -152,6 +152,58 @@ def test_a_bad_archive_installs_nothing(server, home, name, sha, why):
     assert not list(home.rglob("evil.dll"))
 
 
+@pytest.fixture
+def replacing(server, home):
+    """A release in place, and an install of a newer one over it."""
+    srv, files, *_ = server
+    files["/a.zip"] = _zip(**{"new.txt": b"new"})
+    target = home / "engines" / "x"
+    target.mkdir(parents=True)
+    for name in ("old.txt", "other.txt"):
+        (target / name).write_text("old")
+    archive = _archive(srv, "/a.zip", files["/a.zip"])
+    return target, lambda: engines.install((archive,), target)
+
+
+# FS-011.6.9
+def test_a_failed_replacement_puts_the_old_release_back(replacing, monkeypatch):
+    target, install = replacing
+    rename = engines._rename
+
+    def refuse(source, to):
+        if source.name.endswith(".partial"):
+            raise PermissionError("in use")
+        rename(source, to)
+
+    monkeypatch.setattr(engines, "_rename", refuse)
+    with pytest.raises(RuntimeError, match="in use"):
+        install()
+    assert {f.name for f in target.iterdir()} == {"old.txt", "other.txt"}
+    assert [f.name for f in target.parent.iterdir() if f != target] == ["download"]
+
+
+# FS-011.6.9
+@windows_only
+def test_a_release_with_an_open_file_stays_whole(replacing):
+    target, install = replacing
+    with (target / "old.txt").open(), pytest.raises(RuntimeError, match="WinError 5"):
+        install()
+    assert {f.name for f in target.iterdir()} == {"old.txt", "other.txt"}
+
+
+# FS-011.6.9
+def test_a_replaced_release_leaves_nothing_behind(server, home):
+    srv, files, *_ = server
+    files["/a.zip"] = _zip(**{"new.txt": b"new"})
+    target = home / "engines" / "x"
+    for folder in (target, target.with_name("x.1.old")):  # one a program had locked
+        folder.mkdir(parents=True)
+        (folder / "old.txt").write_text("old")
+    engines.install((_archive(srv, "/a.zip", files["/a.zip"]),), target)
+    assert [f.name for f in target.iterdir()] == ["new.txt"]
+    assert [f.name for f in target.parent.iterdir()] == ["x"]
+
+
 # FS-011.6.9
 @pytest.mark.parametrize(
     ("driver", "cap", "want"),

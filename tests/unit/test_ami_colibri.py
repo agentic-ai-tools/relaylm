@@ -776,43 +776,268 @@ def test_setup_installs_the_newest_tested_release():
     assert colibri.RELEASE == max(colibri.MODEL_TYPES)
 
 
-# FS-011.6.30
-@windows_only
-def test_setup_installs_the_release_that_fits_the_gpu(monkeypatch, tmp_path):
+def _unpacked(target, without=()):
+    """The files of a release that the check after an install looks for."""
+    for name in {*colibri._RELEASE_FILES, "coli_cuda.dll"} - {*without}:
+        _executable(target / name)
+
+
+def _fake_runs(monkeypatch, **answers):
+    """Stand in for every program the check runs: `version`, `engine` and `cuda`
+    are an (exit code, output) or an exception; returns the calls."""
+    answers = {
+        "version": (0, "colibri 2.4.0\n"),
+        "engine": (1, "started without a model"),
+        "cuda": (0, ""),
+        **answers,
+    }
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        kind = "version" if "--version" in cmd else "cuda" if "-c" in cmd else "engine"
+        answer = answers[kind]
+        if isinstance(answer, Exception):
+            raise answer
+        return subprocess.CompletedProcess(cmd, answer[0], answer[1], "")
+
+    monkeypatch.setattr(colibri.subprocess, "run", run)
+    return calls
+
+
+@pytest.fixture
+def setup_release(monkeypatch, tmp_path):
+    """`install_release` with the download, and the machine's own, replaced:
+    call it with the GPU's compute capability and the files that go missing."""
     monkeypatch.setattr(engines, "ENGINES", tmp_path / "engines")
     monkeypatch.setattr(colibri.Path, "home", lambda: tmp_path / "home")
-    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setattr(colibri.shutil, "which", lambda name: None)
     monkeypatch.setattr("relaylm.config.loader.load_config", dict)
-    got = []
+    downloads = []
 
-    def install(archives, target, progress, tries):
-        got.append([a.url.rsplit("/", 1)[1] for a in archives])
-        _executable(target / "coli")
+    def go(cap=0.0, without=()):
+        def install(archives, target, progress, tries):
+            downloads.append(target)
+            _unpacked(target, without)
 
-    monkeypatch.setattr(engines, "install", install)
-    plain, cuda = (
-        "colibri-v2.4.0-windows-x86_64.zip",
-        "colibri-v2.4.0-windows-x86_64-cuda.zip",
-    )
-    monkeypatch.setattr(colibri, "gpu_query", lambda field: 7.5)
-    assert install_release(None) and not install_release(None)
-    assert got == [[plain]]
-    without = colibri.find_coli({})
-    # A newer card since: its engines go over the plain ones, in a new folder.
-    monkeypatch.setattr(colibri, "gpu_query", lambda field: 8.6)
-    assert install_release(None) and not install_release(None)
-    assert got[1:] == [[plain, cuda]]
-    assert colibri.find_coli({}) not in (None, without)
-    # The user's own Colibrì goes first, and then nothing is downloaded.
-    monkeypatch.setattr(engines, "ENGINES", tmp_path / "other")
-    own = _executable(tmp_path / "bin" / "coli", FAKE_COLI)
-    _executable(tmp_path / "bin" / "coli.cmd")
-    assert not install_release(None) and colibri.find_coli({}) == own
-    # One RelayLM cannot use is named, not passed over in silence.
-    own.write_text(FAKE_COLI.replace("2.4.0", "2.3.0"))
-    with pytest.raises(RuntimeError, match="2.3.0 is older than 2.4.0"):
-        install_release(None)
-    assert len(got) == 2
+        monkeypatch.setattr(engines, "install", install)
+        monkeypatch.setattr(colibri, "cuda_capability", lambda: cap)
+        return install_release(None)
+
+    go.downloads = downloads
+    return go
+
+
+# FS-011.6.31
+def test_an_install_is_run_before_it_counts(monkeypatch, setup_release):
+    monkeypatch.setenv("SNAP", "a model the engine would load")
+    calls = _fake_runs(monkeypatch)
+    assert setup_release(cap=8.6) == colibri.Installed("2.4.0", None)
+    folder = colibri._release_folder("cuda")
+    commands = [cmd for cmd, _ in calls]
+    assert commands.count([*colibri.ColibriBackend({})._cmd, "--version"]) == 1
+    engine = next(kw for cmd, kw in calls if cmd == [str(folder / "colibri.exe")])
+    assert "SNAP" not in engine["env"]
+    # The next setup checks it again, and downloads nothing.
+    calls.clear()
+    assert setup_release(cap=8.6) is None
+    assert calls and setup_release.downloads == [folder]
+
+
+# FS-011.6.31
+@pytest.mark.parametrize("gone", ["coli", "colibri.exe", "qwen36.exe"])
+def test_a_missing_file_is_named_and_installed_again(monkeypatch, setup_release, gone):
+    calls = _fake_runs(monkeypatch)
+    with pytest.raises(colibri.UnusableError, match=f"{gone} is missing.*[Aa]ntivirus"):
+        setup_release(without=[gone])
+    assert not calls
+    assert setup_release() is not None  # the next setup repairs it
+    assert len(setup_release.downloads) == 2
+
+
+# FS-011.6.31: without it the GPU is not used, so the next setup gets it again
+def test_a_lost_cuda_engine_is_installed_again(monkeypatch, setup_release):
+    _fake_runs(monkeypatch)
+    lost = setup_release(8.6, without=["coli_cuda.dll"])
+    assert "coli_cuda.dll is missing" in lost.no_cuda
+    assert setup_release(8.6) == colibri.Installed("2.4.0", None)
+    assert setup_release(8.6) is None
+    assert len(setup_release.downloads) == 2
+
+
+# FS-011.6.31: the check itself, on a file that is no DLL
+@windows_only
+def test_the_cuda_check_runs(tmp_path):
+    (tmp_path / "coli_cuda.dll").write_text("junk")
+    assert "WinError 193" in colibri._no_cuda(tmp_path)
+
+
+# FS-011.6.31
+@pytest.mark.parametrize(
+    "answers, why",
+    [
+        ({"version": OSError("no such program")}, "no such program"),
+        ({"version": subprocess.TimeoutExpired("coli", 30)}, "no result after 30 s"),
+        ({"version": (1, "ImportError: boom")}, "ImportError: boom"),
+        ({"version": (0, "hello")}, "could not read Colibrì's version.*hello"),
+        ({"version": (0, "")}, "could not read Colibrì's version"),
+        ({"version": (0, "colibri 2.3.9")}, "2.3.9 is older than 2.4.0"),
+        ({"engine": OSError("not a program")}, "colibri.exe.*not a program"),
+        ({"engine": subprocess.TimeoutExpired("x", 30)}, "colibri.exe.*30"),
+        ({"engine": (0xC0000135, "")}, "DLL.*0xC0000135"),
+        ({"engine": (0xC000001D, "")}, "CPU.*0xC000001D"),
+        ({"engine": (0xC0000005, "")}, "0xC0000005"),
+    ],
+)
+def test_a_release_that_does_not_run_is_unusable(
+    monkeypatch, setup_release, answers, why
+):
+    _fake_runs(monkeypatch, **answers)
+    for _ in range(2):  # the next setup says so again, without a download
+        with pytest.raises(colibri.UnusableError, match=why) as failed:
+            setup_release()
+        assert str(colibri._release_folder("cpu")) in str(failed.value)
+    assert len(setup_release.downloads) == 1
+
+
+# FS-011.6.31
+def test_a_blocked_engine_names_application_control(monkeypatch, setup_release):
+    blocked = OSError("blocked")
+    blocked.winerror = 4551
+    _fake_runs(monkeypatch, engine=blocked)
+    with pytest.raises(colibri.UnusableError, match="application control"):
+        setup_release()
+
+
+# FS-011.6.31: no GPU, or one that does not work, leaves a good install
+@pytest.mark.parametrize(
+    "cap, without, answers, why",
+    [
+        (0.0, [], {}, "no NVIDIA GPU"),
+        (None, [], {}, "does not say"),
+        (7.5, [], {}, "no NVIDIA GPU"),
+        (8.6, ["coli_cuda.dll"], {}, "coli_cuda.dll is missing"),
+        (8.6, [], {"cuda": (1, "cuInit: 100")}, "cuInit: 100"),
+        (8.6, [], {"cuda": subprocess.TimeoutExpired("x", 30)}, "no result after"),
+    ],
+)
+def test_an_install_without_a_gpu_is_valid(
+    monkeypatch, setup_release, cap, without, answers, why
+):
+    calls = _fake_runs(monkeypatch, **answers)
+    installed = setup_release(cap, without)
+    assert installed.version == "2.4.0" and why in installed.no_cuda
+    if not answers:
+        assert not any("-c" in cmd for cmd, _ in calls)
+
+
+# FS-011.6.31
+def test_the_users_own_colibri_is_not_touched(monkeypatch, setup_release, tmp_path):
+    own = _executable(tmp_path / "home" / "colibri" / "c" / "coli", "theirs")
+    calls = _fake_runs(monkeypatch)
+    assert setup_release() is None
+    assert not setup_release.downloads
+    assert own.read_text() == "theirs" and list(own.parent.iterdir()) == [own]
+    assert all(cmd[-1] == "--version" for cmd, _ in calls)
+
+
+# FS-011.6.32: the hardware picks the release, whatever else is installed
+@pytest.mark.parametrize(
+    "cap, there, picked, why",
+    [
+        (8.6, ("cpu", "cuda"), "cuda", "compute capability 8.6"),
+        (8.0, ("cpu", "cuda"), "cuda", "compute capability 8.0"),
+        (7.5, ("cpu", "cuda"), "cpu", "no NVIDIA GPU of compute capability 8.0"),
+        (0.0, ("cpu", "cuda"), "cpu", "no NVIDIA GPU"),  # CPU-only, or no driver
+        (None, ("cpu", "cuda"), "cpu", "does not say"),  # the one that runs anywhere
+        (8.6, ("cuda",), "cuda", "compute capability 8.6"),
+        (0.0, ("cuda",), None, "no NVIDIA GPU"),
+        (None, ("cuda",), "cuda", "does not say"),
+        (8.6, ("cpu",), "cpu", "`relaylm setup` installs the CUDA release"),
+        (0.0, ("cpu",), "cpu", "no NVIDIA GPU"),
+        (None, ("cpu",), "cpu", "does not say"),
+        (8.6, (), None, "none is installed"),
+    ],
+)
+def test_the_gpu_picks_the_release(monkeypatch, setup_release, cap, there, picked, why):
+    monkeypatch.setattr(colibri, "cuda_capability", lambda: cap)
+    for kind in there:
+        _unpacked(colibri._release_folder(kind))
+    coli, reason = colibri.select({})
+    assert coli == (picked and colibri._release_folder(picked) / "coli")
+    assert colibri.find_coli({}) == coli and why in reason
+    # Setup agrees: it downloads only when the release that fits is not there.
+    _fake_runs(monkeypatch)
+    setup_release(cap)
+    if picked and "setup" not in reason:
+        assert not setup_release.downloads
+        assert colibri.find_coli({}) == coli
+    else:
+        fits = colibri._release_folder("cuda" if cap == 8.6 else "cpu")
+        assert setup_release.downloads == [fits]
+        assert colibri.find_coli({}) == fits / "coli"
+
+
+# FS-011.6.32: another card between two setups; nothing is deleted or got twice
+def test_a_changed_gpu_changes_the_release(monkeypatch, setup_release):
+    _fake_runs(monkeypatch)
+    cuda, cpu = (colibri._release_folder(k) for k in ("cuda", "cpu"))
+    for cap, picked, downloads in (
+        (8.6, cuda, [cuda]),
+        (7.5, cpu, [cuda, cpu]),
+        (None, cpu, [cuda, cpu]),
+        (8.6, cuda, [cuda, cpu]),
+        (0.0, cpu, [cuda, cpu]),
+    ):
+        setup_release(cap)
+        assert setup_release.downloads == downloads
+        assert colibri.find_coli({}) == picked / "coli"
+        assert colibri.ColibriBackend({}).coli == picked / "coli"
+    assert (cuda / "coli").is_file()
+
+
+# FS-011.6.32: the user's own goes first, whatever the hardware and the releases
+@pytest.mark.parametrize("cap", [8.6, 0.0, None])
+def test_the_users_own_goes_before_any_release(
+    monkeypatch, setup_release, tmp_path, cap
+):
+    for kind in ("cpu", "cuda"):
+        _unpacked(colibri._release_folder(kind))
+    on_path = _executable(tmp_path / "bin" / "coli", "theirs")
+    monkeypatch.setattr(colibri.shutil, "which", lambda name: str(on_path))
+    calls = _fake_runs(monkeypatch)
+    assert setup_release(cap) is None
+    assert colibri.select({}) == (on_path, "it is on PATH")
+    configured = _executable(tmp_path / "opt" / "coli", "theirs")
+    config = {"ami": {"colibri": {"path": str(configured)}}}
+    monkeypatch.setattr("relaylm.config.loader.load_config", lambda: config)
+    assert setup_release(cap) is None
+    assert colibri.select(config) == (configured, "ami.colibri.path names it")
+    # A path to a release that does not fit is the user's choice too.
+    config["ami"]["colibri"]["path"] = str(colibri._release_folder("cuda") / "coli")
+    assert setup_release(cap) is None
+    assert colibri.find_coli(config).parent == colibri._release_folder("cuda")
+    assert not setup_release.downloads
+    assert all(cmd[-1] == "--version" for cmd, _ in calls)
+
+
+# FS-011.6.32
+@pytest.mark.parametrize("cuda", [True, False])
+def test_help_names_a_release_that_does_not_fit(monkeypatch, setup_release, cuda):
+    monkeypatch.setattr(colibri.sys, "platform", "win32")
+    if cuda:
+        _unpacked(colibri._release_folder("cuda"))
+    assert ("CUDA release, which" in colibri.install_help()) is cuda
+    assert "`relaylm setup` installs" in colibri.install_help()
+
+
+# FS-011.6.32: unpacking CUDA by hand is for the user's own copy
+def test_the_cuda_note_sends_a_release_to_setup(monkeypatch, setup_release):
+    _unpacked(colibri._release_folder("cpu"), ["coli_cuda.dll"])
+    _fake_runs(monkeypatch)
+    monkeypatch.setattr(colibri.sys, "platform", "win32")
+    note = colibri.ColibriBackend({}).gpu_note(8.6)
+    assert "relaylm setup" in note and ".zip" not in note
 
 
 # FS-011.6.10

@@ -1,3 +1,4 @@
+import functools
 import os
 import shutil
 import subprocess
@@ -6,6 +7,8 @@ from pathlib import Path
 from relaylm import platform
 
 _WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
+# nvidia-smi's exit codes for: no such device, no driver, no driver library.
+_NO_GPU = (6, 9, 12)
 
 
 def _nvidia_smi_path() -> str | None:
@@ -155,9 +158,14 @@ def _gpu_compute_cap() -> float | None:
 
 def gpu_query(field: str) -> float | None:
     """A number `nvidia-smi` knows about GPU 0; None when it does not say."""
+    return _ask_gpu(field)[0]
+
+
+def _ask_gpu(field: str) -> tuple[float | None, bool]:
+    """(the number, or None; whether it is certain that no NVIDIA GPU works)."""
     binary = _nvidia_smi_path()
     if binary is None:
-        return None
+        return None, True
     try:
         result = subprocess.run(
             [binary, f"--query-gpu={field}", "--format=csv,noheader"],
@@ -166,11 +174,19 @@ def gpu_query(field: str) -> float | None:
             errors="replace",
             timeout=10,
         )
-        if result.returncode == 0 and result.stdout.strip():
-            return float(result.stdout.strip().splitlines()[0])
-    except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
-        pass
-    return None
+        if result.returncode == 0:
+            return float(result.stdout.strip().splitlines()[0]), False
+        return None, result.returncode in _NO_GPU
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return None, False
+
+
+@functools.cache
+def cuda_capability() -> float | None:
+    """GPU 0's compute capability; 0.0 when no NVIDIA GPU works here, and None
+    when that cannot be told. Asked once, so one command has one answer."""
+    cap, no_gpu = _ask_gpu("compute_cap")
+    return 0.0 if no_gpu else cap
 
 
 def detect() -> HardwareProfile:

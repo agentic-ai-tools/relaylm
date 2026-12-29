@@ -106,7 +106,8 @@ relaylm setup
 ```
 
 For a GPU, install the current
-[NVIDIA driver](https://www.nvidia.com/drivers); no CUDA toolkit is needed.
+[NVIDIA driver](https://www.nvidia.com/drivers); no CUDA toolkit is needed. Setup
+also tries to install [Colibrì](#colibrì-on-windows), which is optional.
 
 | You have | What runs |
 |---|---|
@@ -243,6 +244,7 @@ This runs in non-interactive mode and:
 4. Starts the model server container with the selected model
 5. Starts the prompt router (LiteLLM) in front of it
 6. Saves configuration to `~/.config/relaylm/config.yml`
+7. On Windows, tries to install Colibrì (see [Colibrì on Windows](#colibrì-on-windows))
 
 After completion, your router is available at `http://127.0.0.1:4000/v1`
 (or vLLM directly at `http://127.0.0.1:8000/v1` with `--router none`).
@@ -250,6 +252,66 @@ After completion, your router is available at `http://127.0.0.1:4000/v1`
 RelayLM does not start again by itself after a reboot or crash: run
 `relaylm setup --yes` again. See
 [After a Reboot or Crash](#after-a-reboot-or-crash).
+
+### Colibrì on Windows
+
+As its last step on native Windows, `relaylm setup` tries to install
+[Colibrì](#colibrì), which `relaylm fit` uses for models larger than your memory.
+Your model server and router don't need it: if the install fails, setup prints a
+warning and still succeeds. `relaylm setup --team`, `relaylm cloud setup` and
+RelayLM inside WSL2 don't install it.
+
+If you have a Colibrì of your own, RelayLM uses that, downloads nothing and
+doesn't change it (see [where it looks](#colibrì)). Otherwise the first NVIDIA
+GPU, as `nvidia-smi` lists them, decides:
+
+| `nvidia-smi` reports | Release | Download |
+|---|---|---|
+| Compute capability 8.0 or higher (RTX 30 series and newer) | CUDA | 111 MB |
+| A lower one, or no working NVIDIA GPU | CPU/Vulkan | 23 MB |
+| No clear answer | The one already installed (CPU/Vulkan if both are), else CPU/Vulkan | 23 MB at most |
+
+The releases go into `~/.config/relaylm/engines/colibri`, in the folders
+`2.4.0-cuda` and `2.4.0-cpu`. RelayLM checks their SHA-256, then starts Colibrì
+once to see that it runs. An installed release is not yet a working GPU:
+
+- **Installed** means that Colibrì starts. It needs no GPU for that.
+- **`Colibrì can use the GPU`** means that its CUDA library and your NVIDIA driver
+  loaded too. The CUDA release needs a driver that supports CUDA 12, but no CUDA
+  toolkit. Without a working driver, setup prints
+  `Colibrì runs without CUDA here:` and the reason. Setup checks this only when it
+  installs a release, not on later runs.
+- **Whether a model uses the GPU** is decided when `relaylm fit` plans it. While the
+  model answers, `nvidia-smi` shows whether it does.
+
+RelayLM plans GPU memory for NVIDIA cards only. With an AMD or Intel GPU, Colibrì
+runs on the CPU. Vulkan on an older NVIDIA card is Colibrì's own feature, which
+RelayLM doesn't test.
+
+To leave Colibrì out, for example where its download is blocked or not approved,
+add `--no-colibri`:
+
+```powershell
+relaylm setup --yes --no-colibri
+```
+
+Setup then downloads, checks and repairs no Colibrì, and says that it skipped it.
+It still downloads the model and the servers that run it.
+It applies to that run only, so add it each time you run `relaylm setup`, also after
+a reboot. A Colibrì that is already there stays, and `relaylm fit` can still use it.
+
+After you change the GPU, run `relaylm setup` again. It installs the release that
+fits, if it isn't there yet, and keeps the other one.
+
+To see which Colibrì is used, look for this line from `relaylm setup`, or from
+`relaylm fit --start` when it starts a model on Colibrì:
+
+```text
+Using Colibrì at C:\Users\you\.config\relaylm\engines\colibri\2.4.0-cuda\coli: the GPU has compute capability 8.6.
+```
+
+If something goes wrong, see [Colibrì Doesn't Work on
+Windows](#colibrì-doesnt-work-on-windows).
 
 ### Setup Options
 
@@ -272,6 +334,7 @@ relaylm setup [OPTIONS]
 | `--team` | Shared server: LiteLLM listens on the network and vLLM is sized for many users and all GPUs. See [Team Mode](#team-mode) |
 | `--native` | With `--team`, on Linux: install vLLM and LiteLLM as systemd services instead of containers (run with `sudo`) |
 | `--bind TEXT` | With `--team`: the address LiteLLM listens on (default: the last team setup's, else `0.0.0.0`). vLLM always stays on localhost |
+| `--no-colibri` | On Windows: don't install Colibrì in this run. Not remembered, and without effect where setup never installs it. See [Colibrì on Windows](#colibrì-on-windows) |
 
 The three "advanced" options are explained in
 [Advanced Tuning](#advanced-tuning). Most users should not need them —
@@ -607,13 +670,21 @@ CPU only; to use the GPU, build Colibrì for CUDA yourself.
 `coli` runs on the first `python3` on `PATH`, so activate that venv in the
 shell where you run `relaylm fit` and `fit --start` too.
 
-On Windows there is nothing to do: `relaylm setup` downloads Colibrì 2.4.0 into
-`~/.config/relaylm/engines` as its last step (23 MB, or 111 MB with the CUDA
-engines for an NVIDIA RTX 30 series card or newer) and checks its SHA-256. If
-that fails, setup warns and everything else works; run `relaylm setup` again to
-retry. It also warns about a Colibrì of your own that is too old. `relaylm setup --team` and `relaylm cloud setup` don't install it. To use
-a Colibrì of your own instead, put `coli` on `PATH` or name its folder in
-`config.yml`, and setup downloads nothing:
+On Windows, `relaylm setup` installs it: see
+[Colibrì on Windows](#colibrì-on-windows). There Colibrì always listens on
+`127.0.0.1`, and a container router reaches it as `host.docker.internal`
+(Podman: `host.containers.internal`). `fit --start` asks for its model list
+from inside the router's container first, and says when that fails.
+
+RelayLM uses the first `coli` it finds:
+
+1. `ami.colibri.path` in `~/.config/relaylm/config.yml`
+2. `coli` on `PATH`
+3. `~/colibri/c/coli`, a clone in your home folder
+4. On Windows, the release `relaylm setup` installed that fits the GPU
+
+To name your own copy, set its path. On Windows this can also be the folder of
+an unpacked release:
 
 ```yaml
 ami:
@@ -621,15 +692,12 @@ ami:
     path: C:\colibri
 ```
 
-RelayLM runs it with its own Python. There Colibrì always listens on
-`127.0.0.1`, and a container router reaches it as `host.docker.internal`
-(Podman: `host.containers.internal`). `fit --start` asks for its model list
-from inside the router's container first, and says when that fails.
+If there is no `coli` at that path, RelayLM goes on to the next place without a
+warning, so check the `Using Colibrì at` line that `fit --start` prints.
 
 It runs on Linux, in WSL2 and on Windows, not on macOS. Keep its models on a local
 NVMe or SSD drive, not a network drive or `/mnt/c` in WSL2: Colibrì reads
-experts from disk on every token. RelayLM finds `coli` at `ami.colibri.path`,
-then on `PATH`, then in `~/colibri/c/coli`, then where `setup` installed it.
+experts from disk on every token.
 
 Colibrì runs model files already on your disk; RelayLM never downloads them.
 `fit --start` finds them in this order:
@@ -1509,6 +1577,47 @@ nvidia-smi
 ```
 
 If `nvidia-smi` is not found, install NVIDIA drivers and the CUDA toolkit.
+
+### Colibrì Doesn't Work on Windows
+
+**Symptom**: `relaylm setup` warns about Colibrì, or `relaylm fit` says
+`coli was not found` or doesn't use your GPU. The rest of RelayLM works
+without it.
+
+**Solution**: run `relaylm setup --yes` again. It tries a failed download again,
+replaces a release with missing files, and checks one that is already there. If
+the message stays:
+
+| Message | What to do |
+|---|---|
+| `Colibrì was not installed: Downloading ... failed` | Check the connection, and your [proxy](#behind-a-proxy) if you have one |
+| `... (its SHA-256 differs)` | Nothing was installed. Try again; if it stays, something changes the download, such as a proxy |
+| `... is older than 2.4.0` | Your own Colibrì is too old. Update it, or remove it and run setup again |
+| `... is missing from ...` | Antivirus software may have removed the file. Allow that folder, then run setup again |
+| `Windows application control does not allow ...` | A policy blocks Colibrì. Ask whoever manages the PC |
+| `coli --version failed`, or `... did not run` | Stop Colibrì with `relaylm stop colibri`, delete the folder that the message names, and run setup again |
+| `Colibrì runs without CUDA here: ...` | Colibrì works, on the CPU. For the GPU, install the current [NVIDIA driver](https://www.nvidia.com/drivers), then check the GPU as below |
+| `coli was not found` | Run `relaylm setup`. After a change of GPU, the installed release may be the one that doesn't fit |
+
+What RelayLM knows about the GPU (`compute_cap` must be 8.0 or higher for CUDA):
+
+```powershell
+nvidia-smi --query-gpu=index,name,compute_cap,driver_version --format=csv
+```
+
+Which releases are installed, and whether one starts (use the folder you have):
+
+```powershell
+dir ~\.config\relaylm\engines\colibri
+uv run --no-project python "$HOME\.config\relaylm\engines\colibri\2.4.0-cpu\coli" --version
+```
+
+If the wrong Colibrì is used, one that comes first in [the order](#colibrì) is
+in the way: check `ami.colibri.path` with `relaylm config show`, and `PATH` with
+`Get-Command coli`.
+
+If a model doesn't start on Colibrì, read `~/.config/relaylm/colibri.log`.
+`relaylm fit --start` then tries the next plan by itself.
 
 ### API Key Errors
 
