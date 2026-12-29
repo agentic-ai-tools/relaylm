@@ -86,9 +86,13 @@ models by reading their experts from disk, so they need far less RAM than their
 size. `relaylm fit` plans for it next to vLLM and llama.cpp:
 
 ```bash
-relaylm fit                                                 # the largest useful model here, and how fast
-hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*" # Colibrì runs models already on disk
-relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M" --start     # start it on the fastest engine
+# The largest useful model here, and how fast
+relaylm fit
+# Colibrì runs models already on disk (this one is about 19 GB)
+uvx --from huggingface_hub hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*"
+# Start it on the fastest engine
+relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M" --start
+# When Colibrì runs it, stop it with
 relaylm stop colibri
 ```
 

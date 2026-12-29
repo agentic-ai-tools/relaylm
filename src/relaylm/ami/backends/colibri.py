@@ -105,17 +105,24 @@ def _installed_release() -> Path | None:
 
 def install_release(progress: Callable[[int, int, float], None] | None) -> bool:
     """Install the Windows release that fits the GPU; False when it, or a Colibrì
-    of the user's own, was there. RuntimeError when that fails."""
+    of the user's own, was there. RuntimeError when that fails, or when RelayLM
+    cannot use the user's own."""
     from relaylm.config.loader import load_config
 
-    if find_coli(load_config()) not in (None, _installed_release()):
+    config = load_config()
+    own = find_coli(config)
+    if own not in (None, _installed_release()):
+        if why := ColibriBackend(config)._installed()[1]:
+            raise RuntimeError(f"{why}. Or remove {own}, and setup installs its own.")
         return False
     cuda = (gpu_query("compute_cap") or 0) >= _CUDA_MIN_CAP
     target = _release_folder("cuda" if cuda else "cpu")
     if (target / "coli").is_file():
         return False
     # In this order: the CUDA engines replace the plain ones.
-    engines.install((_PLAIN, _CUDA) if cuda else (_PLAIN,), target, progress)
+    # Few tries: nothing waits for it, and the next setup goes on from there.
+    archives = (_PLAIN, _CUDA) if cuda else (_PLAIN,)
+    engines.install(archives, target, progress, tries=2)
     return True
 
 
@@ -544,9 +551,11 @@ class ColibriBackend:
         if sys.platform == "win32" and self.coli is not None:
             folder = self.coli.parent
             if not (folder / "Makefile").exists():  # a release: nothing to build
+                fix = f"unpack {_archive(self._installed()[0])} into it again"
+                if self.coli == _installed_release():
+                    fix = "delete that folder and run `relaylm setup`"
                 raise RuntimeError(
-                    f"Colibrì's engine for {name} is missing from {folder}; "
-                    f"unpack {_archive(self._installed()[0])} into it again"
+                    f"Colibrì's engine for {name} is missing from {folder}; {fix}"
                 )
         # shortcut: plain `make`, so a CPU engine; build for CUDA when Colibrì's
         # own backend choice (coli setup --backend) is reachable without setup.
