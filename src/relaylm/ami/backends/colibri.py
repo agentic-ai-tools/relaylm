@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,7 @@ from relaylm.ami.planner import Plan
 from relaylm.config.loader import CONFIG_DIR
 from relaylm.container.runtime import host_name, host_url, network_gateway
 from relaylm.container.vllm import NETWORK
-from relaylm.hardware.detector import gpu_query
+from relaylm.hardware.detector import cuda_capability
 
 # The oldest release whose `coli serve` flags this adapter follows (FS-006.3.21).
 MIN_VERSION = (2, 4, 0)
@@ -61,6 +62,7 @@ MODEL_TYPES: dict[tuple[int, int, int], frozenset[str]] = {(2, 4, 0): frozenset(
 _VERSION = re.compile(r"colibri v?(\d+)\.(\d+)\.(\d+)\S*")
 _READY_TIMEOUT_S = 600.0
 _DOCTOR_TIMEOUT_S = 30.0
+_CHECK_TIMEOUT_S = 30.0  # a virus scanner reads a new program before it starts
 _IMPORT_TIMEOUT_S = 600.0
 _BUILD_TIMEOUT_S = 1800.0
 _STOP_WAIT_S = 10.0
@@ -91,62 +93,237 @@ _CUDA = engines.Archive(
     "1bb0f3ace32143b065bd07184d8a32d958c401c075325916d49ba791053454b3",
 )
 _CUDA_MIN_CAP = 8.0  # RTX 30 series; what `coli_cuda.dll` runs on
+# The launcher and the engines of the text models, in both archives.
+_RELEASE_FILES = ("coli", "family_registry.py", "openai_server.py", *(
+    f"{engine}.exe" for engine in (
+        "colibri", "deepseek_v4", "deepseek_v41", "glm53", "inkling", "kimi_k3",
+        "mimo", "olmoe", "qwen36", "qwen38",
+    )
+))  # fmt: skip
+# Windows gives these exit codes to a program it could not run.
+_CRASHED = 0xC0000000
+_CRASHES = {
+    0xC0000135: "a DLL it needs is missing",
+    0xC000001D: "this CPU lacks an instruction it uses",
+}
+# Loads Colibrì's CUDA engine and starts the NVIDIA driver, or says why not.
+_CUDA_CHECK = (
+    "import ctypes, sys\n"
+    "ctypes.WinDLL(sys.argv[1])\n"
+    "error = ctypes.WinDLL('nvcuda.dll').cuInit(0)\n"
+    "sys.exit(f'the NVIDIA driver gives error {error}' if error else 0)"
+)
+
+
+@dataclass(frozen=True)
+class Installed:
+    """A release that `setup` installed and that runs."""
+
+    version: str
+    no_cuda: str | None  # why it cannot use the GPU through CUDA
+
+
+class UnusableError(RuntimeError):
+    """The release is downloaded and unpacked, but does not work."""
 
 
 def _release_folder(kind: str) -> Path:
     return engines.ENGINES / "colibri" / f"{_dotted(RELEASE)}-{kind}"
 
 
-def _installed_release() -> Path | None:
-    """The `coli` that `setup` installed, the one with CUDA first."""
-    scripts = (_release_folder(kind) / "coli" for kind in ("cuda", "cpu"))
-    return next((s for s in scripts if s.is_file()), None)
+def _is_release(coli: Path | None) -> bool:
+    """Whether `setup` installed this `coli`."""
+    return coli in [_release_folder(kind) / "coli" for kind in ("cuda", "cpu")]
 
 
-def install_release(progress: Callable[[int, int, float], None] | None) -> bool:
-    """Install the Windows release that fits the GPU; False when it, or a Colibrì
-    of the user's own, was there. RuntimeError when that fails, or when RelayLM
-    cannot use the user's own."""
+def _fitting() -> tuple[str, str]:
+    """The kind of release that fits this machine's GPU, and why."""
+    cap = cuda_capability()
+    if cap is None:
+        # The plain one runs anywhere; a CUDA one alone is no reason to download.
+        there = [k for k in ("cpu", "cuda") if (_release_folder(k) / "coli").is_file()]
+        return (there or ["cpu"])[0], "nvidia-smi does not say which GPU this is"
+    if cap >= _CUDA_MIN_CAP:
+        return "cuda", f"the GPU has compute capability {cap}"
+    return "cpu", f"no NVIDIA GPU of compute capability {_CUDA_MIN_CAP} or higher found"
+
+
+def _pick_release() -> tuple[Path | None, str]:
+    """The `coli` that `setup` installed and that fits the GPU, and why that one.
+    The plain release runs on any GPU, the CUDA one only where it fits."""
+    if not any((_release_folder(k) / "coli").is_file() for k in ("cpu", "cuda")):
+        return None, "none is installed"
+    kind, why = _fitting()
+    coli = _release_folder(kind) / "coli"
+    if coli.is_file():
+        return coli, why
+    plain = _release_folder("cpu") / "coli"
+    if plain.is_file():
+        return plain, f"{why}, but `relaylm setup` installs the CUDA release for it"
+    return None, why
+
+
+def install_release(
+    progress: Callable[[int, int, float], None] | None,
+) -> Installed | None:
+    """Install the Windows release that fits the GPU and check that it runs; None
+    when it, or a Colibrì of the user's own, was there. RuntimeError when that
+    fails, or when RelayLM cannot use the user's own; UnusableError when the installed
+    release does not work."""
     from relaylm.config.loader import load_config
 
     config = load_config()
-    own = find_coli(config)
-    if own not in (None, _installed_release()):
+    if own := _own_coli(config)[0]:
         if why := ColibriBackend(config)._installed()[1]:
             raise RuntimeError(f"{why}. Or remove {own}, and setup installs its own.")
-        return False
-    cuda = (gpu_query("compute_cap") or 0) >= _CUDA_MIN_CAP
-    target = _release_folder("cuda" if cuda else "cpu")
-    if (target / "coli").is_file():
-        return False
+        return None
+    kind, why = _fitting()
+    target = _release_folder(kind)
+    no_dll = kind == "cuda" and not (target / "coli_cuda.dll").is_file()
+    if not _missing(target) and not no_dll:
+        _check_release(target)
+        return None
     # In this order: the CUDA engines replace the plain ones.
     # Few tries: nothing waits for it, and the next setup goes on from there.
-    archives = (_PLAIN, _CUDA) if cuda else (_PLAIN,)
+    archives = (_PLAIN, _CUDA) if kind == "cuda" else (_PLAIN,)
     engines.install(archives, target, progress, tries=2)
-    return True
+    version = _check_release(target)
+    return Installed(version, _no_cuda(target) if kind == "cuda" else why)
+
+
+def _missing(folder: Path) -> list[str]:
+    return [name for name in _RELEASE_FILES if not (folder / name).is_file()]
+
+
+def _check_release(folder: Path) -> str:
+    """The version of the release in `folder`; UnusableError when it does not work.
+    `coli` is a Python script, so an engine is started too."""
+    if missing := _missing(folder):
+        raise UnusableError(
+            f"{', '.join(missing)} is missing from {folder}. Antivirus software may "
+            "have removed it: allow that folder, then run `relaylm setup`."
+        )
+    again = f"delete {folder} and run `relaylm setup`"
+    coli = ColibriBackend({"ami": {"colibri": {"path": str(folder / "coli")}}})
+    try:
+        ran, why, output = coli._run_coli(_CHECK_TIMEOUT_S, "--version")
+    except OSError as exc:
+        ran, why, output = False, str(exc), ""
+    if not ran:
+        raise UnusableError(f"`coli --version` failed: {why}. To replace it, {again}.")
+    coli._version_out = ((output.splitlines() or [""])[0],)  # not a second run
+    version, problem = coli._installed()
+    if problem:
+        raise UnusableError(f"{problem}. To replace it, {again}.")
+    if problem := _engine_problem(folder / "colibri.exe"):
+        raise UnusableError(f"{problem}. If antivirus software blocks it, allow it; "
+                       f"to replace it, {again}.")  # fmt: skip
+    return _dotted(version)
+
+
+def _engine_problem(engine: Path) -> str | None:
+    """Why Windows cannot run `engine`. Without a model it ends at once, with an
+    error of its own, which is fine here."""
+    # Only these variables: SNAP, for one, would make it load a model.
+    kept = (*engines._KEPT_ENV, "PATH")
+    try:
+        done = subprocess.run(
+            [str(engine)],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env={k: os.environ[k] for k in kept if k in os.environ},
+            timeout=_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if getattr(exc, "winerror", None) in engines._BLOCKED:
+            return f"Windows application control does not allow {engine}"
+        return f"{engine} did not run: {exc}"
+    if done.returncode < _CRASHED:
+        return None
+    why = _CRASHES.get(done.returncode, "it crashed")
+    return f"{engine} did not run: {why} (exit code 0x{done.returncode:08X})"
+
+
+def _no_cuda(folder: Path) -> str | None:
+    """Why the CUDA release in `folder` cannot use the GPU, or None."""
+    dll = folder / "coli_cuda.dll"
+    if not dll.is_file():
+        return (
+            f"{dll} is missing. Antivirus software may have removed it: allow that "
+            "folder, then run `relaylm setup`"
+        )
+    try:  # in a process of its own, which a broken driver may take down
+        works, why, _ = _run(
+            [sys.executable, "-I", "-c", _CUDA_CHECK, str(dll)], _CHECK_TIMEOUT_S
+        )
+    except OSError as exc:
+        works, why = False, str(exc)
+    return None if works else f"{why}. Updating the NVIDIA driver may help"
+
+
+def _run(cmd: list[str], timeout: float) -> tuple[bool, str, str]:
+    """Run a command: (exited 0, its last line, all output)."""
+    try:
+        done = subprocess.run(
+            cmd,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"no result after {timeout:.0f} s", ""
+    output = done.stdout + done.stderr
+    lines = output.strip().splitlines()
+    why = lines[-1] if lines else f"exit code {done.returncode}"
+    return done.returncode == 0, why, output
 
 
 def install_help() -> str:
     """How to get Colibrì."""
     if sys.platform != "win32":
         return f"Install Colibrì with: {INSTALL_COMMAND}"
+    if (_release_folder("cuda") / "coli").is_file():  # and yet not picked
+        return (
+            "The Colibrì installed here is the CUDA release, which this machine's "
+            "GPU cannot use. `relaylm setup` installs the one that fits."
+        )
     return "`relaylm setup` installs Colibrì."
 
 
 def find_coli(config: Mapping[str, Any]) -> Path | None:
-    """`ami.colibri.path`, then PATH, then a clone in ~/colibri, then the release
-    `setup` installed."""
+    return select(config)[0]
+
+
+def select(config: Mapping[str, Any]) -> tuple[Path | None, str]:
+    """The `coli` to use, and why: the user's own, then the release `setup`
+    installed that fits the GPU."""
+    own, why = _own_coli(config)
+    return (own, why) if own else _pick_release()
+
+
+def chosen(config: Mapping[str, Any]) -> str | None:
+    """One line on which `coli` is used, and why; None without one."""
+    coli, why = select(config)
+    return f"Using Colibrì at {coli}: {why}." if coli else None
+
+
+def _own_coli(config: Mapping[str, Any]) -> tuple[Path | None, str]:
+    """`ami.colibri.path`, then PATH, then a clone in ~/colibri."""
     configured = ((config.get("ami") or {}).get("colibri") or {}).get("path")
     if configured:
         path = Path(os.path.expanduser(configured))
         if sys.platform == "win32" and path.is_dir():
             path /= "coli"  # an unpacked release
         if path.is_file():
-            return _script(path)
+            return _script(path), "ami.colibri.path names it"
     if found := shutil.which("coli"):
-        return _script(Path(found))
+        return _script(Path(found)), "it is on PATH"
     cloned = Path.home() / "colibri" / "c" / "coli"
-    return cloned if cloned.is_file() else _installed_release()
+    return (cloned, "it is in ~/colibri") if cloned.is_file() else (None, "")
 
 
 def _script(path: Path) -> Path:
@@ -360,6 +537,11 @@ class ColibriBackend:
         found, why = self._installed()
         if why:
             return None  # `can_run` reports it
+        if _is_release(self.coli):
+            return (
+                "Colibrì runs without CUDA here. `relaylm setup` installs what it "
+                "needs to use the GPU"
+            )
         return (
             "Colibrì runs without CUDA here. To use the GPU, unpack "
             f"{_archive(found, cuda=True)} into {self.coli.parent}"
@@ -392,6 +574,10 @@ class ColibriBackend:
         return (
             f"Colibrì {_dotted(found)} does not run model type {model_type!r} ({name})"
         )
+
+    def chosen(self) -> str | None:
+        """Which `coli` runs, and why that one (FS-011.3.52)."""
+        return chosen(self.config)
 
     def version_warning(self) -> str | None:
         """Once per backend: the installed release is newer than any tested."""
@@ -460,22 +646,7 @@ class ColibriBackend:
 
     def _run_coli(self, timeout: float, *args: str) -> tuple[bool, str, str]:
         """Run a long `coli` command: (exited 0, its last line, all output)."""
-        try:
-            done = subprocess.run(
-                [*self._cmd, *args],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=subprocess.DEVNULL,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return False, f"no result after {timeout:.0f} s", ""
-        output = done.stdout + done.stderr
-        lines = output.strip().splitlines()
-        why = lines[-1] if lines else f"exit code {done.returncode}"
-        return done.returncode == 0, why, output
+        return _run([*self._cmd, *args], timeout)
 
     def _import(self, gguf: Path) -> Path:
         """`coli import` the GGUF into our folder; the weights stay in the GGUF."""
@@ -552,7 +723,7 @@ class ColibriBackend:
             folder = self.coli.parent
             if not (folder / "Makefile").exists():  # a release: nothing to build
                 fix = f"unpack {_archive(self._installed()[0])} into it again"
-                if self.coli == _installed_release():
+                if _is_release(self.coli):
                     fix = "delete that folder and run `relaylm setup`"
                 raise RuntimeError(
                     f"Colibrì's engine for {name} is missing from {folder}; {fix}"

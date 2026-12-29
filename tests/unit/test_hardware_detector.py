@@ -2,6 +2,8 @@ import io
 import subprocess
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from relaylm.hardware import detector
 from relaylm.hardware.detector import HardwareProfile, _read_cpu_cores, _read_meminfo
 
@@ -166,6 +168,49 @@ class TestGpuComputeCap:
         ):
             assert detector._gpu_compute_cap() == 8.6
         assert "--query-gpu=compute_cap" in run.call_args.args[0]
+
+    # FS-011.6.32: "no GPU" and "no answer" are not the same
+    @pytest.mark.parametrize(
+        "answer, cap",
+        [
+            ((0, "8.6\n"), 8.6),
+            ((0, "7.5\n8.6\n"), 7.5),  # GPU 0, the one Colibrì is given
+            ((6, "No devices were found"), 0.0),
+            ((9, "NVIDIA-SMI has failed"), 0.0),  # the card and driver are gone
+            ((12, ""), 0.0),
+            ((2, "Field is not a valid field to query."), None),  # an old driver
+            ((0, "[N/A]\n"), None),
+            ((0, ""), None),
+            ((255, ""), None),
+            (subprocess.TimeoutExpired("nvidia-smi", 10), None),
+            (PermissionError("denied"), None),
+        ],
+    )
+    def test_cuda_capability(
+        self, answer: tuple[int, str] | Exception, cap: float | None
+    ) -> None:
+        run = MagicMock(side_effect=[answer])
+        if isinstance(answer, tuple):
+            done = subprocess.CompletedProcess([], answer[0], answer[1], "")
+            run = MagicMock(return_value=done)
+        with (
+            patch("relaylm.hardware.detector._nvidia_smi_path", return_value="smi"),
+            patch("relaylm.hardware.detector.subprocess.run", run),
+        ):
+            assert detector.cuda_capability.__wrapped__() == cap
+
+    def test_a_blocked_nvidia_smi_is_no_crash(self) -> None:
+        with (
+            patch("relaylm.hardware.detector._nvidia_smi_path", return_value="smi"),
+            patch(
+                "relaylm.hardware.detector.subprocess.run", side_effect=PermissionError
+            ),
+        ):
+            assert detector.gpu_query("compute_cap") is None
+
+    def test_cuda_capability_without_a_driver(self) -> None:
+        with patch("relaylm.hardware.detector._nvidia_smi_path", return_value=None):
+            assert detector.cuda_capability.__wrapped__() == 0.0
 
     def test_compute_cap_none_on_old_driver(self) -> None:
         completed = MagicMock(returncode=2, stdout="", stderr="not a valid field")

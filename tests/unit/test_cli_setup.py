@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner, Result
 
+from relaylm.ami.backends.colibri import Installed, UnusableError
 from relaylm.cli.app import app
 from relaylm.config.loader import load_config, save_config
 from relaylm.container.vllm import ManagedContainer, ResolvedVLLMArgs
@@ -129,7 +130,7 @@ def test_setup_installs_colibri_on_windows(
     save_config({"version": 1})  # not the team setup of the case before
     monkeypatch.setattr("relaylm.cli.app.sys.platform", platform)
     install = "relaylm.ami.backends.colibri.install_release"
-    with patch(install, return_value=True) as installed:
+    with patch(install, return_value=Installed("2.4.0", None)) as installed:
         result, _ = _run(args, _manager(), cmd=cmd)
     assert result.exit_code == 0, result.output
     assert installed.called is installs
@@ -144,7 +145,52 @@ def test_setup_succeeds_without_colibri(monkeypatch: pytest.MonkeyPatch) -> None
         result, _ = _run([], _manager())
     assert result.exit_code == 0, result.output
     assert "Setup complete!" in result.output
-    assert "no internet" in result.stderr
+    assert "Colibrì was not installed: no internet" in result.stderr
+
+
+# FS-011.6.31
+def test_setup_succeeds_when_colibri_does_not_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", "win32")
+    install = "relaylm.ami.backends.colibri.install_release"
+    with patch(install, side_effect=UnusableError("the engine is blocked")):
+        result, _ = _run([], _manager())
+    assert result.exit_code == 0, result.output
+    assert "Setup complete!" in result.output
+    assert "unpacked, but it does not work: the engine is blocked" in result.stderr
+    assert "Installed Colibrì" not in result.output
+
+
+# FS-011.6.31
+@pytest.mark.parametrize(
+    "no_cuda, says",
+    [(None, "can use the GPU"), ("no driver", "runs without CUDA here: no driver")],
+)
+def test_setup_says_whether_colibri_can_use_the_gpu(
+    monkeypatch: pytest.MonkeyPatch, no_cuda: str | None, says: str
+) -> None:
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", "win32")
+    install = "relaylm.ami.backends.colibri.install_release"
+    with patch(install, return_value=Installed("2.4.0", no_cuda)):
+        result, _ = _run([], _manager())
+    assert "Installed Colibrì 2.4.0" in result.output
+    assert says in result.output
+
+
+# FS-011.6.32
+@pytest.mark.parametrize("new", [Installed("2.4.0", "no GPU"), None])
+def test_setup_names_the_colibri_in_use(
+    monkeypatch: pytest.MonkeyPatch, new: Installed | None
+) -> None:
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", "win32")
+    colibri = "relaylm.ami.backends.colibri"
+    with (
+        patch(f"{colibri}.install_release", return_value=new),
+        patch(f"{colibri}.select", return_value=(Path("some/coli"), "no GPU")),
+    ):
+        result, _ = _run([], _manager())
+    assert f"Using Colibrì at {Path('some/coli')}: no GPU." in result.output
 
 
 def test_setup_warns_loudly_about_plaintext_keys() -> None:

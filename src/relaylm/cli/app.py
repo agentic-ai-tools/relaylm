@@ -743,6 +743,7 @@ def _install_colibri() -> None:
     """Get Colibrì for `relaylm fit`. Last, and only a warning when it fails:
     what setup started does not need it."""
     from relaylm.ami.backends import colibri
+    from relaylm.config.loader import load_config
 
     tty = sys.stdout.isatty()
     announced = False
@@ -757,6 +758,14 @@ def _install_colibri() -> None:
 
     try:
         installed = colibri.install_release(progress)
+    except colibri.UnusableError as exc:
+        typer.echo(
+            f"\nWarning: Colibrì was downloaded and unpacked, but it does not work: "
+            f"{exc}\nWhat setup started does not need it. "
+            "`relaylm setup` checks it again.",
+            err=True,
+        )
+        return
     except (RuntimeError, OSError) as exc:
         typer.echo(
             f"\nWarning: Colibrì was not installed: {exc}\n"
@@ -768,7 +777,19 @@ def _install_colibri() -> None:
     if tty and announced:
         typer.echo("")
     if installed:
-        typer.echo("Installed Colibrì. `relaylm fit` can now use it.")
+        typer.echo(
+            f"Installed Colibrì {installed.version} and checked that it runs. "
+            "`relaylm fit` can now use it."
+        )
+    using = colibri.chosen(load_config()) or ""
+    if using:
+        typer.echo(using)
+    if installed is None:
+        return
+    if installed.no_cuda is None:
+        typer.echo("Colibrì can use the GPU.")
+    elif installed.no_cuda not in using:  # not just said
+        typer.echo(f"Colibrì runs without CUDA here: {installed.no_cuda}.")
 
 
 def _named_model(
@@ -2327,6 +2348,9 @@ def _start_on_best_backend(
         # Nor does a speed counted from events set a bar (FS-007.3.37).
         expected = (est.full_context_tps or est.trusted_tps or 0.0) if est else 0.0
         typer.echo(f"Starting {arch.name} on {backend.name} ({plan.policy})...")
+        chosen = getattr(backend, "chosen", None)
+        if chosen and (using := chosen()):
+            typer.echo(using)
         warning = getattr(backend, "version_warning", None)
         if warning and (note := warning()):
             typer.echo(f"Warning: {note}.")

@@ -62,7 +62,14 @@ def _container_root_is_the_user():
 @pytest.fixture(autouse=True)
 def _no_colibri_download():
     """No setup in these tests downloads the real Colibrì release."""
-    with patch("relaylm.ami.backends.colibri.install_release", return_value=False):
+    with patch("relaylm.ami.backends.colibri.install_release", return_value=None):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gpu_picks_a_colibri():
+    """Which release of Colibrì fits never depends on this machine's GPU."""
+    with patch("relaylm.ami.backends.colibri.cuda_capability", return_value=0.0):
         yield
 
 

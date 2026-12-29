@@ -161,7 +161,7 @@ def install(
     tries: int = 6,
 ) -> None:
     """Download, check and unpack `archives` into `target`, which appears only
-    when it is complete."""
+    when it is complete; until then a release already there stays whole."""
     total = sum(a.size for a in archives) // _MB
     start = time.monotonic()
     before = 0
@@ -184,12 +184,23 @@ def install(
     try:
         for file in files:
             _unpack(file, partial)
-        shutil.rmtree(target, ignore_errors=True)
-        _rename(partial, target)
+        # Aside, not deleted: that would spare only the files of a running program.
+        old = target.with_name(f"{target.name}.{time.time_ns()}.old")
+        if target.exists():
+            _rename(target, old)
+        try:
+            _rename(partial, target)
+        except OSError:
+            if old.exists():
+                _rename(old, target)
+            raise
     except (OSError, zipfile.BadZipFile) as exc:
         raise RuntimeError(f"Unpacking into {target} failed: {exc}") from exc
     finally:
         shutil.rmtree(partial, ignore_errors=True)
+    # What a running program holds stays until the next install.
+    for old in target.parent.glob(f"{target.name}.*.old"):
+        shutil.rmtree(old, ignore_errors=True)
     shutil.rmtree(downloads, ignore_errors=True)
 
 

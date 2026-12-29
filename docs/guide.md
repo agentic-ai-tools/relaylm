@@ -609,9 +609,13 @@ shell where you run `relaylm fit` and `fit --start` too.
 
 On Windows there is nothing to do: `relaylm setup` downloads Colibrì 2.4.0 into
 `~/.config/relaylm/engines` as its last step (23 MB, or 111 MB with the CUDA
-engines for an NVIDIA RTX 30 series card or newer) and checks its SHA-256. If
-that fails, setup warns and everything else works; run `relaylm setup` again to
-retry. It also warns about a Colibrì of your own that is too old. `relaylm setup --team` and `relaylm cloud setup` don't install it. To use
+engines for an NVIDIA RTX 30 series card or newer) and checks its SHA-256. It
+then checks that Colibrì runs, and says whether it can use the GPU; without one
+it runs on the CPU. If any of this fails, setup says why and everything else
+works; run `relaylm setup` again to retry. After you change the GPU, run
+`relaylm setup` once more: it installs the release that fits, if it isn't there
+yet, and keeps the other. `setup` and `fit --start` print which Colibrì they use
+and why. Setup also warns about a Colibrì of your own that is too old. `relaylm setup --team` and `relaylm cloud setup` don't install it. To use
 a Colibrì of your own instead, put `coli` on `PATH` or name its folder in
 `config.yml`, and setup downloads nothing:
 
