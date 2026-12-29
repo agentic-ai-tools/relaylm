@@ -64,7 +64,9 @@ This will:
 3. Pull and start a vLLM or llama.cpp container with the selected model
 4. Start a prompt router (LiteLLM) in front of it
 5. Save configuration to `~/.config/relaylm/config.yml`
-6. On Windows, install [Colibrì](#models-larger-than-your-memory), for models larger than your memory
+6. On Windows, try to install [Colibrì](docs/guide.md#colibrì-on-windows), for
+   [models larger than your memory](#models-larger-than-your-memory). It is
+   optional: if that fails, setup warns and the rest still works
 
 After setup, your router is available at `http://127.0.0.1:4000/v1`. Send
 model `relaylm-auto`: simple prompts go to the local model, complex ones to
@@ -96,8 +98,8 @@ relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M" --start
 relaylm stop colibri
 ```
 
-- **Windows**: `relaylm setup` installs Colibrì, with its CUDA engines for an
-  NVIDIA RTX 30 series card or newer. If you have your own copy, it uses that.
+- **Windows**: `relaylm setup` installs the Colibrì release that fits your GPU,
+  or uses your own copy. See [Colibrì on Windows](docs/guide.md#colibrì-on-windows).
 - **Linux and WSL2**: [install it yourself](docs/guide.md#colibrì). It doesn't
   run on macOS.
 - `fit --start` measures the real speed and tries the next plan when a start
