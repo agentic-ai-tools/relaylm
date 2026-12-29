@@ -64,6 +64,7 @@ This will:
 3. Pull and start a vLLM or llama.cpp container with the selected model
 4. Start a prompt router (LiteLLM) in front of it
 5. Save configuration to `~/.config/relaylm/config.yml`
+6. On Windows, install [Colibrì](#models-larger-than-your-memory), for models larger than your memory
 
 After setup, your router is available at `http://127.0.0.1:4000/v1`. Send
 model `relaylm-auto`: simple prompts go to the local model, complex ones to
@@ -78,6 +79,31 @@ RelayLM doesn't start again by itself after a reboot or crash. Run
 `relaylm setup --yes` again: it reuses your settings, downloaded models and
 router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)).
 
+## Models Larger Than Your Memory
+
+[Colibrì](https://github.com/JustVugg/colibri) runs large mixture-of-experts
+models by reading their experts from disk, so they need far less RAM than their
+size. `relaylm fit` plans for it next to vLLM and llama.cpp:
+
+```bash
+relaylm fit                                                 # the largest useful model here, and how fast
+hf download unsloth/Qwen3-30B-A3B-GGUF --include "*Q4_K_M*" # Colibrì runs models already on disk
+relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M" --start     # start it on the fastest engine
+relaylm stop colibri
+```
+
+- **Windows**: `relaylm setup` installs Colibrì, with its CUDA engines for an
+  NVIDIA RTX 30 series card or newer. If you have your own copy, it uses that.
+- **Linux and WSL2**: [install it yourself](docs/guide.md#colibrì). It doesn't
+  run on macOS.
+- `fit --start` measures the real speed and tries the next plan when a start
+  fails or is too slow.
+- The prompt router sends `relaylm-auto`'s local prompts to the started model,
+  so coding agents use it without new settings.
+
+Streaming from disk is slow, often under 1 token per second for the largest
+models, so keep them on a local NVMe or SSD drive.
+
 ## Next Steps
 
 - [User Guide](docs/guide.md) — Detailed installation and configuration instructions
@@ -85,6 +111,7 @@ router key (see [After a Reboot or Crash](docs/guide.md#after-a-reboot-or-crash)
 - [Claude Code setup](docs/setup-claude-code.md) — Claude Code with the Anthropic API
 - [Provider Configuration](docs/guide.md#provider-configuration) — Add Anthropic or OpenAI as cloud fallback
 - [Agent Setup](docs/guide.md#agent-configuration) — Auto-configure Claude Code and OpenCode
+- [Colibrì](docs/guide.md#colibrì) — Which models it runs, where RelayLM looks for them, and how to install it on Linux
 - [Local Cloud Stack](docs/guide.md#local-cloud-stack) — Answer an app's Bedrock calls with the local model in development and tests
 - [Sandbox](docs/guide.md#sandbox-windows) — Run agents, tests and evals on Windows with little of the PC in reach
 - [Contributing](CONTRIBUTING.md) — Development workflow and how to contribute
