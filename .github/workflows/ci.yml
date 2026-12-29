@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           relaylm() { uv run --no-sync relaylm "$@"; }
-          relaylm setup --runtime none --models Qwen/Qwen3-0.6B --yes
+          relaylm setup --runtime none --models Qwen/Qwen3-0.6B --yes 2>&1 | tee setup.log
           key=$(uv run --no-sync python -c \
             "from relaylm.router.litellm import master_key; print(master_key())")
           echo "::add-mask::$key"
@@ -145,11 +145,18 @@ jobs:
             -d '{"model": "local", "max_tokens": 8,
                  "messages": [{"role": "user", "content": "Say hi"}]}' \
             | grep '"choices"'
-          relaylm setup --router none --yes
+          relaylm setup --router none --yes 2>&1 | tee again.log
           ! curl -s --max-time 5 http://127.0.0.1:4000/health/liveliness
           curl -sS --fail --max-time 5 http://127.0.0.1:8000/health
           relaylm stop
           ! curl -s --max-time 5 http://127.0.0.1:8000/health
+      # Setup succeeds without Colibrì, so look at what it left on disk. Only a
+      # failed download passes, with a warning: that is not this change's fault.
+      - name: Check the Colibrì install
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: uv run --no-sync python tests/e2e/check_colibri_install.py setup.log again.log
       - name: Show the server logs
         if: failure()
         shell: bash

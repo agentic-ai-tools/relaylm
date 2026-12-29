@@ -127,7 +127,10 @@ relaylm fit "unsloth/Qwen3-30B-A3B-GGUF Q4_K_M"   # a colibri row, or why not
 ```
 
 The unit tests never run the real `coli`: `tests/unit/test_ami_colibri.py`
-puts a fake `coli` script on `PATH`, and is skipped on native Windows. See
+puts a fake `coli` script on `PATH`. `tests/unit/test_colibri_installer.py` runs
+`relaylm setup` against made-up release archives; it needs no internet and no GPU,
+and on Windows it starts real programs. The Windows end-to-end job in CI installs
+the real release and checks it with `tests/e2e/check_colibri_install.py`. See
 [Colibrì](docs/guide.md#colibrì) in the user guide for how RelayLM runs it.
 
 ## Running Tests

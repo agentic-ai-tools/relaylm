@@ -1040,51 +1040,6 @@ def test_the_cuda_note_sends_a_release_to_setup(monkeypatch, setup_release):
     assert "relaylm setup" in note and ".zip" not in note
 
 
-# FS-011.6.30
-@windows_only
-def test_setup_installs_the_release_that_fits_the_gpu(monkeypatch, tmp_path):
-    monkeypatch.setattr(engines, "ENGINES", tmp_path / "engines")
-    monkeypatch.setattr(colibri.Path, "home", lambda: tmp_path / "home")
-    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
-    monkeypatch.setattr("relaylm.config.loader.load_config", dict)
-    got = []
-
-    def install(archives, target, progress, tries):
-        got.append([a.url.rsplit("/", 1)[1] for a in archives])
-        _unpacked(target)
-
-    monkeypatch.setattr(engines, "install", install)
-    _fake_runs(monkeypatch)
-    plain, cuda = (
-        "colibri-v2.4.0-windows-x86_64.zip",
-        "colibri-v2.4.0-windows-x86_64-cuda.zip",
-    )
-    monkeypatch.setattr(colibri, "cuda_capability", lambda: 7.5)
-    assert install_release(None) and not install_release(None)
-    assert got == [[plain]]
-    without = colibri.find_coli({})
-    # A newer card since: its engines go over the plain ones, in a new folder.
-    monkeypatch.setattr(colibri, "cuda_capability", lambda: 8.6)
-    assert install_release(None) and not install_release(None)
-    assert got[1:] == [[plain, cuda]]
-    assert colibri.find_coli({}) not in (None, without)
-    # The user's own Colibrì goes first, and then nothing is downloaded.
-    monkeypatch.undo()
-    monkeypatch.setattr(colibri.Path, "home", lambda: tmp_path / "home")
-    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
-    monkeypatch.setattr("relaylm.config.loader.load_config", dict)
-    monkeypatch.setattr(engines, "install", install)
-    monkeypatch.setattr(engines, "ENGINES", tmp_path / "other")
-    own = _executable(tmp_path / "bin" / "coli", FAKE_COLI)
-    _executable(tmp_path / "bin" / "coli.cmd")
-    assert not install_release(None) and colibri.find_coli({}) == own
-    # One RelayLM cannot use is named, not passed over in silence.
-    own.write_text(FAKE_COLI.replace("2.4.0", "2.3.0"))
-    with pytest.raises(RuntimeError, match="2.3.0 is older than 2.4.0"):
-        install_release(None)
-    assert len(got) == 2
-
-
 # FS-011.6.10
 def test_a_whole_process_tree_ends(tmp_path):
     """The server's own child, as coli's engine is, does not stay behind."""
