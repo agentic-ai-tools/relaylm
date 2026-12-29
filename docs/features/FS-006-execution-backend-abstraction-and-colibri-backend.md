@@ -33,7 +33,7 @@ The earlier backend work is in `specs/011-backend-merge` and `specs/010-cpu-back
 ### Out of scope
 
 - Rewriting `VLLMManager` or the systemd path.
-- Installing Colibrì from source, and downloading model files. RelayLM finds an installed `coli`, and otherwise prints the install command. It never runs Colibrì's installer. It finds model files already on disk (FS-006.3.11) and imports a GGUF with `coli import` (FS-006.3.13), but never downloads one.
+- Installing Colibrì from source, and downloading model files. RelayLM finds an installed `coli`, and otherwise prints the install command. It never runs Colibrì's installer. (On Windows, `relaylm setup` installs its release: [FS-011.3.29](FS-011-native-windows-support.md).) It finds model files already on disk (FS-006.3.11) and imports a GGUF with `coli import` (FS-006.3.13), but never downloads one.
 - Making Colibrì the default backend in `relaylm setup`. A later spec decides that once the plan and estimate are trusted.
 - Changes to Colibrì: spec in `colibri`.
 

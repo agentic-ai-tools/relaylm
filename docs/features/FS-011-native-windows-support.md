@@ -78,7 +78,7 @@ Two results shaped the design. MXC's own proxy setting also blocks the container
 - vLLM as a Windows process, including community forks.
 - Process mode on Linux or macOS.
 - Windows on Arm, Windows 10, and AMD or Intel GPUs.
-- Installing Docker, Podman, the NVIDIA driver or Colibrì.
+- Installing Docker, Podman or the NVIDIA driver.
 - The sandbox on Linux, WSL2 and macOS, and sandboxing a program that was not started through RelayLM.
 - Putting RelayLM's own servers of process mode in the sandbox. Whether CUDA works there is not tested.
 - Docker Sandboxes and other virtual machines as a second sandbox.
@@ -153,7 +153,7 @@ Two results shaped the design. MXC's own proxy setting also blocks the container
 
 - **FS-011.3.27** `ColibriBackend.can_run` accepts Windows. The reason elsewhere becomes `Colibrì runs on Linux, WSL2 and Windows only`.
 - **FS-011.3.28** `find_coli` keeps its order (FS-006.3.4). On Windows, `ami.colibri.path` may also name the unpacked release folder, and a `coli.cmd` that is found stands for the `coli` script beside it. RelayLM runs that script with its own Python (`sys.executable`) and never through `coli.cmd`, because `cmd.exe` would interpret characters in model paths.
-- **FS-011.3.29** RelayLM does not download Colibrì. On Windows a missing `coli` prints the release archive to download, `SHA256SUMS.txt` to check it against, and the `ami.colibri.path` setting.
+- **FS-011.3.29** On Windows, `relaylm setup` installs Colibrì as its last step, in both modes, but not with `--team`, and not in `cloud setup`. It downloads the newest release in `MODEL_TYPES` under the rules of FS-011.3.15 into `engines\colibri\`, with the CUDA archive over the plain one for a GPU of compute capability 8.0 or higher. When `find_coli` finds a Colibrì of the user's own, nothing is downloaded; the installed release comes last in its order. A failure is a warning and setup still succeeds, since its servers do not need Colibrì. A missing `coli` prints that `relaylm setup` installs it.
 - **FS-011.3.30** With a GPU of compute capability 8.0 or higher and no `coli_cuda.dll` beside `coli`, `fit` and `fit --start` print one note naming the CUDA archive of the installed release and the folder to unpack it into. It is a note, not a refusal: the engine still runs on Vulkan or the CPU, and its speed is measured (FS-007).
 - **FS-011.3.31** When the engine of a model's family is not built and the installed Colibrì is a release archive, which has no `Makefile`, `configure` refuses with a message naming the archive that has it. `coli build` runs only in a source checkout.
 - **FS-011.3.32** On Windows Colibrì always binds `127.0.0.1`. Its `router_url` is:
@@ -271,6 +271,7 @@ Automated, on the Windows CI job unless noted:
 - **FS-011.6.11** Verifies FS-011.3.20, FS-011.3.21, FS-011.3.24, FS-011.3.25. A fake server with a child process outlives the command that started it, is reused by a second setup, and is stopped together with its child. With another creation time recorded, `stop` ends nothing.
 - **FS-011.6.12** Verifies FS-011.3.26. A program that prints bytes missing from the ANSI code page is read without an error. A test finds no captured-text call without an encoding in `src/`.
 - **FS-011.6.13** Verifies FS-011.3.27 to FS-011.3.32. `test_ami_colibri.py` runs on Windows with a fake `coli`. A model path containing `&` and `%` arrives unchanged. The CUDA note appears only for compute capability 8.0 or higher with the DLL missing. A failed check from the router container gives `router_url` `None` and the reason.
+- **FS-011.6.30** Verifies FS-011.3.29. `setup` on Windows installs the plain release, and the CUDA one as well for compute capability 8.0 or higher; it does so once, and not at all next to the user's own `coli`, with `--team`, in `cloud setup` or on Linux. A failed download leaves exit code 0 and a warning.
 - **FS-011.6.14** Verifies FS-011.3.22, FS-011.3.33, FS-011.3.34, FS-011.3.36. The CI job is required, and each remaining Windows skip states what does not exist there.
 - **FS-011.6.15** Verifies FS-011.3.14 to FS-011.3.22 end to end on the runner's CPU, with no container runtime: `relaylm setup --runtime none --models Qwen/Qwen3-0.6B --yes`, a chat through the router with model `local`, `relaylm setup --router none --yes`, and the router is gone.
 - **FS-011.6.21** Verifies FS-011.3.23. A server start that fails with Windows' application control error gives the message that offers container mode, and no text about turning protection off.
@@ -345,3 +346,4 @@ Those items have a note that points here.
 - 2026-12-26: while building the sandbox: more of the Git folder is locked (FS-011.3.41), model calls may not name a URL (FS-011.3.45), and agents get variables instead of files (FS-011.3.48).
 - 2026-12-26: documentation written. Open: the manual checks FS-011.6.16 to 6.20 and 6.29, of which vLLM needs a GPU of 24 GB or more.
 - 2026-12-28: manual checks on an RTX 3060 Ti. FS-011.6.16, 6.19, 6.20 and 6.23 pass: Qwen3-4B with a 32k context gives about 113 tok/s in both modes, and loads in 3 s in process mode against 61 s in Docker. A model downloaded in container mode could not be used in process mode; fixed (FS-011.3.17). In the sandbox, OpenCode's screen did not start next to an OpenCode service outside, and did not quit; fixed (FS-011.3.48, 3.50). FS-011.6.29 passes with OpenCode, Claude Code and Inspect AI. RelayLM expanded variables and wildcards in the arguments of the command it runs, so a private variable could reach the sandbox; fixed (FS-011.3.37).
+- 2026-12-28: `relaylm setup` installs Colibrì on Windows, at the user's request (FS-011.3.29). Before, RelayLM only printed what to download.

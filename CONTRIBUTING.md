@@ -76,9 +76,8 @@ the code you changed uses:
 ### Colibrì
 
 [Colibrì](https://github.com/JustVugg/colibri) is the out-of-core engine
-behind `relaylm fit`'s disk-streaming plans. RelayLM never installs it, so
-install it yourself, on Linux or in WSL2. For native Windows, see the
-[guide](docs/guide.md#colibrì).
+behind `relaylm fit`'s disk-streaming plans. On native Windows `relaylm setup`
+installs it. On Linux or in WSL2, install it yourself:
 
 Colibrì needs Python 3.10 or newer, because `coli` runs the first `python3`
 on `PATH` and many distros ship an older one, and a C compiler, because

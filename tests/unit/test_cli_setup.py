@@ -109,6 +109,44 @@ def test_setup_starts_router_by_default() -> None:
     assert "Router ready at http://127.0.0.1:4000/v1" in result.output
 
 
+# FS-011.6.30
+@pytest.mark.parametrize(
+    ("platform", "args", "cmd", "installs"),
+    [
+        ("win32", [], ("setup", "--yes"), True),
+        ("win32", ["--team"], ("setup", "--yes"), False),
+        ("win32", [], ("cloud", "setup", "--yes"), False),
+        ("linux", [], ("setup", "--yes"), False),
+    ],
+)
+def test_setup_installs_colibri_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    args: list[str],
+    cmd: tuple[str, ...],
+    installs: bool,
+) -> None:
+    save_config({"version": 1})  # not the team setup of the case before
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", platform)
+    install = "relaylm.ami.backends.colibri.install_release"
+    with patch(install, return_value=True) as installed:
+        result, _ = _run(args, _manager(), cmd=cmd)
+    assert result.exit_code == 0, result.output
+    assert installed.called is installs
+    assert ("Installed Colibrì" in result.output) is installs
+
+
+# FS-011.6.30
+def test_setup_succeeds_without_colibri(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("relaylm.cli.app.sys.platform", "win32")
+    install = "relaylm.ami.backends.colibri.install_release"
+    with patch(install, side_effect=RuntimeError("no internet")):
+        result, _ = _run([], _manager())
+    assert result.exit_code == 0, result.output
+    assert "Setup complete!" in result.output
+    assert "no internet" in result.stderr
+
+
 def test_setup_warns_loudly_about_plaintext_keys() -> None:
     # The tests run with no credential manager, as on headless Linux or WSL2.
     result, _ = _run([], _manager())
