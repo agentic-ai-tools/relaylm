@@ -175,7 +175,7 @@ This shapes the design:
 
 - **FS-013.3.35** A registry model lists all its GGUF files of 4 bits and more that llama.cpp can use, with their sizes. `setup` without a profile keeps using the file it uses today.
 - **FS-013.3.36** `Qwen/Qwen3-Coder-30B-A3B-Instruct` and `Qwen/Qwen3-30B-A3B` are added, with the GGUF files that `unsloth` publishes, for llama.cpp only. `setup` never picks them by itself, so its choices do not change. The first is marked as a coding model. The SHA-256 of each `unsloth` file is pinned in the registry, and a file that does not match is not loaded (user decision). If Qwen3-Coder fails the tool-call probe on the pinned llama.cpp, the pin moves to a build where it passes, and the registry's other GGUF models are tested again on that build (user decision). If no build passes, the user decides again.
-- **FS-013.3.37** `gguf_gb` holds decimal GB, as its comment says. Today all five values are GiB (Qwen3-4B is entered as 2.33, and its file has 2.50 GB), and `gguf_weights_gb` converts them again, so weights are taken 7% too small. This is fixed first, in a pull request of its own (user decision), since choosing between quantizations rests on these sizes.
+- **FS-013.3.37** `gguf_gb` holds decimal GB, as its comment says. Today all five values are GiB (Qwen3-4B is entered as 2.33, and its file has 2.50 GB), and `gguf_weights_gb` converts them again, so weights are taken 7% too small. llama.cpp's overhead of 0.6 GiB was measured against those sizes and hides most of the error for the files used today, but not for larger ones, so it is set again from the same measurements (0.3 GiB). This is fixed first, in a pull request of its own (user decision), since choosing between quantizations rests on these sizes.
 
 ## 4. Design
 
