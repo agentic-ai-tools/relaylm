@@ -148,9 +148,11 @@ class TestSelectGguf:
         assert chosen is not None and chosen.name == "Qwen/Qwen3-8B"
 
     def test_14b_on_12gb_card(self) -> None:
-        hp = _hardware(free_vram=11.0, total_vram=12.0)
-        chosen = select_model(hp, backend="llamacpp")
-        assert chosen is not None and chosen.name == "Qwen/Qwen3-14B"
+        # 10.0 GiB with a 16k context, and the 10% margin: 11.1 GiB free.
+        for free, name in ((11.2, "Qwen/Qwen3-14B"), (11.0, "Qwen/Qwen3-8B")):
+            hp = _hardware(free_vram=free, total_vram=12.0)
+            chosen = select_model(hp, backend="llamacpp")
+            assert chosen is not None and chosen.name == name
 
     def test_only_gguf_models(self) -> None:
         seen: list[str] = []

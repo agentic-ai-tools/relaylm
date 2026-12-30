@@ -126,4 +126,20 @@ class TestGgufSizing:
     def test_gguf_size_is_converted_to_gib(self) -> None:
         spec = find("Qwen/Qwen3-8B")
         assert spec is not None
-        assert spec.gguf_weights_gb < spec.gguf_gb  # 4.68 GB = 4.36 GiB
+        assert spec.gguf_weights_gb < spec.gguf_gb  # 5.03 GB = 4.68 GiB
+
+    # File sizes in bytes on Hugging Face, 2026-12-29 (FS-013.3.37).
+    FILE_BYTES = {
+        "Qwen/Qwen3-0.6B": 639_446_688,
+        "Qwen/Qwen3-1.7B": 1_834_426_016,
+        "Qwen/Qwen3-4B": 2_497_280_256,
+        "Qwen/Qwen3-8B": 5_027_783_488,
+        "Qwen/Qwen3-14B": 9_001_752_960,
+    }
+
+    def test_gguf_gb_is_the_file_size_in_decimal_gb(self) -> None:
+        assert {s.name for s in REGISTRY if s.gguf} == set(self.FILE_BYTES)
+        for name, size in self.FILE_BYTES.items():
+            spec = find(name)
+            assert spec is not None
+            assert spec.gguf_gb == round(size / 1e9, 2), name

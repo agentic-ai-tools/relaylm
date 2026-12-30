@@ -152,7 +152,7 @@ def test_catalog_works_offline(monkeypatch):
     assert any(m.name == "Qwen/Qwen3-14B-AWQ" for m in models)
     # Registry models with a GGUF build are judged at the size setup runs.
     q8b = next(m for m in models if m.name.startswith("Qwen/Qwen3-8B "))
-    assert q8b.name == "Qwen/Qwen3-8B Q4_K_M" and q8b.weights_gb == 4.68
+    assert q8b.name == "Qwen/Qwen3-8B Q4_K_M" and q8b.weights_gb == 5.03
     for m in models:
         assert m.expert_params_b + m.resident_params_b == pytest.approx(
             m.total_params_b, abs=0.2

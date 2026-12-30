@@ -684,8 +684,8 @@ class TestLlamaCpp:
         assert "--jinja" in a and "-ngl" not in a
         assert a[a.index("-ctk") + 1] == a[a.index("-ctv") + 1] == "q8_0"
         assert r.max_model_len == 16384
-        # 2.33 GB on Hugging Face is 2.17 GiB.
-        assert r.weights_gb == pytest.approx(2.17, abs=0.01)
+        # 2.5 GB on Hugging Face is 2.33 GiB.
+        assert r.weights_gb == pytest.approx(2.33, abs=0.01)
 
     def test_args_on_gpu_and_context_override(self) -> None:
         assert QWEN4B is not None

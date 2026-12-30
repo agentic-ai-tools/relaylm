@@ -422,13 +422,14 @@ only those Qwen3 models on llama.cpp. `--gpu-memory-util` and
 
 | Free VRAM | Model |
 |---|---|
-| ~4.4–6.8 GB | Qwen3-4B |
-| ~6.8–10.8 GB | Qwen3-8B |
-| ~10.8 GB+ | Qwen3-14B |
+| ~4.3–6.9 GB | Qwen3-4B |
+| ~6.9–11.1 GB | Qwen3-8B |
+| ~11.1 GB+ | Qwen3-14B |
 
 An 8 GB card gets 8B when the desktop uses little VRAM (about 1.1 GB or
 less), otherwise 4B: close other GPU apps before setup for the bigger model.
-A 12 GB or 16 GB card gets 14B. On an RTX 3060 Ti 8 GB, 8B writes about 70
+A 16 GB card gets 14B, and so does a 12 GB card when other apps use about 0.9 GB
+or less. On an RTX 3060 Ti 8 GB, 8B writes about 70
 tokens/s and reads a 14k-token agent prompt in about 7 s.
 
 **Upgrading with a card under 24 GB:** re-running `relaylm setup` replaces
