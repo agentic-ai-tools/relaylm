@@ -25,8 +25,8 @@ _CUDA_CONTEXT_GB = 0.5
 # Empirical activation/scratch overhead during a profile pass.
 _ACTIVATION_OVERHEAD_FRACTION = 0.15
 # llama.cpp compute buffers + CUDA context, on top of the GGUF file and KV
-# cache, in GiB. Measured 0.2-0.6 on an RTX 3060 Ti (0.6B to 8B, 16k context).
-_LLAMACPP_OVERHEAD_GB = 0.6
+# cache, in GiB. Measured 0.1-0.3 on an RTX 3060 Ti (0.6B to 8B, 16k context).
+_LLAMACPP_OVERHEAD_GB = 0.3
 
 
 @dataclass(frozen=True)
@@ -118,7 +118,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         num_layers=28,
         min_ram_gb=4.0,
         gguf="Qwen/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf",
-        gguf_gb=0.6,
+        gguf_gb=0.64,
         kv_dim=1024,
     ),
     ModelSpec(
@@ -128,7 +128,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         num_layers=28,
         min_ram_gb=6.0,
         gguf="Qwen/Qwen3-1.7B-GGUF/Qwen3-1.7B-Q8_0.gguf",
-        gguf_gb=1.71,
+        gguf_gb=1.83,
         kv_dim=1024,
     ),
     ModelSpec(
@@ -138,7 +138,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         num_layers=36,
         min_ram_gb=8.0,
         gguf="Qwen/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf",
-        gguf_gb=2.33,
+        gguf_gb=2.5,
         kv_dim=1024,
     ),
     ModelSpec(
@@ -148,7 +148,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         num_layers=36,
         min_ram_gb=16.0,
         gguf="Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
-        gguf_gb=4.68,
+        gguf_gb=5.03,
         kv_dim=1024,
     ),
     ModelSpec(
@@ -158,7 +158,7 @@ REGISTRY: tuple[ModelSpec, ...] = (
         num_layers=40,
         min_ram_gb=28.0,
         gguf="Qwen/Qwen3-14B-GGUF/Qwen3-14B-Q4_K_M.gguf",
-        gguf_gb=8.38,
+        gguf_gb=9.0,
         kv_dim=1024,
     ),
     ModelSpec(
