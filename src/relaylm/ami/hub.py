@@ -23,6 +23,7 @@ from http.client import HTTPException
 from typing import Any
 
 from relaylm.ami.analyzer import ModelArchitecture, _from_gguf, read_gguf
+from relaylm.ami.optimize import WORKLOADS
 from relaylm.engines import LLAMACPP_ARCHITECTURES
 from relaylm.models.registry import (
     REGISTRY,
@@ -181,6 +182,8 @@ def _refusal(model: dict[str, Any], workload: str, context: int) -> str | None:
         return "it needs a license step"
     if not gguf.get("chat_template"):
         return "it has no chat template"
+    if WORKLOADS[workload].tools and "tools" not in str(gguf["chat_template"]):
+        return "its chat template knows no tools"
     if gguf.get("architecture") not in LLAMACPP_ARCHITECTURES:
         return "llama.cpp does not know its architecture"
     if not _number(gguf.get("total")):

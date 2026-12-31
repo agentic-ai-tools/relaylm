@@ -245,6 +245,30 @@ class TestSearch:
         _, tested = self._search([vllm], lambda c, s: _res(c, settings=s))
         assert tested == [(vllm.label, opt.Settings())]
 
+    def test_fewer_threads_first_where_the_processor_takes_part(self) -> None:
+        order = [replace(self.one, fewer_threads=True)]
+        _, tested = self._search(order, lambda c, s: _res(c, settings=s))
+        assert [s.threads for _, s in tested] == [None, 8, None]
+
+        def answer(c, s):  # a virtual machine: 26 threads get in each other's way
+            return _res(c, tps=60 if s.threads else 3, settings=s)
+
+        found, tested = self._search(order, answer)
+        assert tested[2][1] == opt.Settings(ubatch=2048, threads=8)
+        assert opt.choose(found.results, W["coding"], "balanced").settings.threads == 8
+
+    @pytest.mark.parametrize(
+        ("gpu", "cores", "fewer"),
+        [(SMALL, 16, True), (SMALL, 8, False), (BIG, 16, False), (None, 16, True)],
+    )
+    def test_who_gets_fewer_threads(self, gpu, cores: int, fewer: bool) -> None:
+        topo = replace(_topo(gpu), cpu_cores=cores)
+        spec = find("Qwen/Qwen3-14B")
+        found = opt.candidates(
+            [spec], topo, W["chat"], ["llamacpp"], on_disk=lambda c: False, named=True
+        )
+        assert found and {c.fewer_threads for c in found} == {fewer}
+
     def test_a_failed_start_goes_on_to_the_next(self) -> None:
         bad = _cand("Qwen/Qwen3-14B", on_disk=True)
 

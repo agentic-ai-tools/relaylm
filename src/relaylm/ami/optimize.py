@@ -34,6 +34,9 @@ MAX_TEST_S = 15 * 60.0
 MAX_DOWNLOADS = 2
 KEEP_BELOW = 0.95  # a step is kept when it leaves less of the turn time
 UBATCH = 2048
+# Enough to use a desktop's memory. In a virtual machine, Docker Desktop's too,
+# llama.cpp starts one per core and they wait for each other: 3 tokens/s, not 60.
+THREADS = 8
 _LOOSER = 4  # how much looser `quality` takes the goals
 _MADE_FOR = 1.25
 _FIT_MARGIN_GB = 1.0  # what llama.cpp's --fit leaves free on the GPU
@@ -87,6 +90,7 @@ class Settings:
 
     ubatch: int | None = None
     kv_cache: str | None = None
+    threads: int | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,7 @@ class Candidate:
     on_disk: bool = False
     made_for: bool = False
     f16_fits: bool = False  # with an f16 KV cache, in the same place
+    fewer_threads: bool = False  # part of it runs on more cores than THREADS
 
     @property
     def placed(self) -> bool:
@@ -280,6 +285,7 @@ def _fitting(
         c = Candidate(
             spec, backend, context, plan, est.trusted_tps if est else None,
             f16_fits=f16 is not None and f16.policy == plan.policy,
+            fewer_threads=plan.policy != "all-gpu" and topo.cpu_cores > THREADS,
         )  # fmt: skip
         if c.tps is not None and c.tps >= workload.tps:
             return c
@@ -404,7 +410,8 @@ def _steps(
     best = run(c, Settings())
     if best is None or c.backend == "vllm" or (best.error and not best.too_slow):
         return
-    changes = [{"ubatch": UBATCH}] + ([{"kv_cache": "f16"}] if c.f16_fits else [])
+    changes: list[dict[str, Any]] = [{"threads": THREADS}] if c.fewer_threads else []
+    changes += [{"ubatch": UBATCH}] + ([{"kv_cache": "f16"}] if c.f16_fits else [])
     for change in changes:
         r = run(c, replace(best.settings, **change))
         if r is None:
@@ -415,5 +422,10 @@ def _steps(
 
 def logged_settings(c: Candidate, s: Settings) -> dict[str, Any]:
     """The settings that are not setup's, for the log (FS-013.3.28)."""
-    all_ = {"ubatch": s.ubatch, "kv_cache": s.kv_cache, "placed": c.placed or None}
+    all_ = {
+        "ubatch": s.ubatch,
+        "kv_cache": s.kv_cache,
+        "threads": s.threads,
+        "placed": c.placed or None,
+    }
     return {k: v for k, v in all_.items() if v is not None}
