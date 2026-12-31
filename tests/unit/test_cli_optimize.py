@@ -37,6 +37,7 @@ class World:
         self.images = {vllm.LLAMACPP_CUDA_IMAGE}
         self.speed: Callable[[list[str]], tuple[float, float]] = lambda args: (1, 50)
         self.tools = True
+        self.agents: list[Any] = []  # installed, configured or not
         self.fail: dict[str, BaseException] = {}  # by the step it breaks
         self.start("old", OLD_ARGS, "sig", "8000", vllm.VLLM_ALIAS)
 
@@ -197,6 +198,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         "relaylm.agents.detector.run_autoconfig",
         lambda **k: MagicMock(summary=f"agents {load_config()['router']['context']}"),
     )
+    monkeypatch.setattr("relaylm.agents.detector.detect_agents", lambda: w.agents)
     telemetry.clear()
     yield w
     save_config(before)
@@ -389,6 +391,18 @@ def test_no_tool_calls_asks_only_with_an_agent(
     result = _optimize("--workload", "chat", answers="y\n")
     assert result.exit_code == 0, result.output
     assert "makes no tool calls" not in result.output
+
+
+# FS-013.6.18: the first setup configures the agents only after it
+def test_no_tool_calls_warns_for_an_agent_not_configured_yet(world: World) -> None:
+    config = load_config()
+    del config["agents"]
+    save_config(config)
+    world.tools = False
+    world.agents = [MagicMock(detected=False), MagicMock(detected=True)]
+    result = _optimize("--workload", "chat")
+    assert result.exit_code == 0, result.output
+    assert "makes no tool calls" in result.output
 
 
 @pytest.mark.parametrize(
