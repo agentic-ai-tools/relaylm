@@ -32,6 +32,9 @@ _FIELDS = (
 _OPTIONAL = (
     "predicted_tps", "modeled_io_s", "active_params_b", "estimator_version",
     "io_s_per_token", "compute_s_per_token", "backend_version", "quant", "cache_gb",
+    # From `relaylm optimize`: what it measured for, and the engine settings that
+    # are not setup's, such as {"ubatch": 2048} (FS-013.3.28).
+    "workload", "settings",
 )  # fmt: skip
 # Older runs never predict a plan (FS-007.3.17); they stay in the file.
 MAX_AGE_DAYS = 90
@@ -60,7 +63,7 @@ def record(event: Mapping[str, Any]) -> None:
         "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
         **{k: event.get(k) for k in _FIELDS},
         "model": model_id(event.get("model")),
-        # No backend reports peak memory yet.
+        # Only `relaylm optimize` measures peak VRAM.
         "peak_ram_gb": event.get("peak_ram_gb"),
         "peak_vram_gb": event.get("peak_vram_gb"),
         **{k: event[k] for k in _OPTIONAL if event.get(k) is not None},
@@ -111,10 +114,12 @@ def _usable(
     version: str | None,
     fits: Callable[[dict[str, Any]], bool] = lambda e: True,
     outcomes: Collection[str] = ("ok",),
+    settings: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Runs with one of `outcomes` matching `want` and `fits`, at most
-    MAX_AGE_DAYS old, of `version` when it is known (runs that recorded none
-    only when none of `version` match) (FS-007.3.17)."""
+    """Runs with one of `outcomes` matching `want` and `fits`, with exactly
+    these engine `settings` (None: setup's own), at most MAX_AGE_DAYS old, of
+    `version` when it is known (runs that recorded none only when none of
+    `version` match) (FS-007.3.17)."""
     cutoff = datetime.now(UTC) - timedelta(days=MAX_AGE_DAYS)
     runs = [
         e
@@ -122,6 +127,7 @@ def _usable(
         if e.get("outcome") in outcomes
         and _number(e.get("decode_tps"))
         and all(e.get(k) == v for k, v in want.items())
+        and (e.get("settings") or {}) == (settings or {})
         and (at := _when(e)) is not None
         and at >= cutoff
         and fits(e)
@@ -146,17 +152,18 @@ def latest_speed(
     backend: str,
     policy: str,
     version: str | None = None,
+    settings: Mapping[str, Any] | None = None,
 ) -> float | None:
     """The newest usable decode speed (FS-007.3.21) of any of `models` run on
-    this hardware by `backend` with `policy`; bench events (no backend) never
-    match."""
+    this hardware by `backend` with `policy` and `settings`; bench events (no
+    backend) never match."""
     names = {model_id(m) for m in models}
     want = {"backend": backend, "policy": policy}
 
     def fits(e: dict[str, Any]) -> bool:
         return e.get("model") in names and _same_machine(e, hardware)
 
-    runs = _exact_first(_usable(_events(), want, version, fits))
+    runs = _exact_first(_usable(_events(), want, version, fits, settings=settings))
     return float(runs[-1]["decode_tps"]) if runs else None
 
 
@@ -168,6 +175,7 @@ def failed_last(model: str, hardware: str) -> bool:
         for e in _events()
         if e.get("model") == model_id(model)
         and e.get("backend")
+        and not e.get("settings")  # setup starts it without them
         and _same_machine(e, hardware)
         and (at := _when(e)) is not None
         and at >= cutoff

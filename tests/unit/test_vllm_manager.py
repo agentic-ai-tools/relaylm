@@ -1,4 +1,5 @@
 import urllib.error
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -694,6 +695,38 @@ class TestLlamaCpp:
         )
         assert r.args[r.args.index("-ngl") + 1] == "999"
         assert r.args[r.args.index("-c") + 1] == "8192"
+
+    # FS-013.6.4
+    def test_args_of_the_settings_optimize_tries(self) -> None:
+        assert QWEN4B is not None
+
+        def args(gpu: bool = True, **settings: Any) -> list[str]:
+            given = vllm.VLLMOverrides(**settings)
+            return vllm.build_llamacpp_args([QWEN4B], gpu=gpu, overrides=given).args
+
+        plain = args()
+        assert "-ub" not in plain
+        assert args(ubatch=2048) == [*plain[:-2], "-ub", "2048", *plain[-2:]]
+        f16 = args(kv_cache="f16")
+        assert f16[f16.index("-ctk") + 1] == f16[f16.index("-ctv") + 1] == "f16"
+        # Without -ngl, llama.cpp's own --fit applies.
+        assert args(placed=True) == plain[:-2]
+
+    # FS-013.6.4
+    def test_only_a_set_setting_changes_the_signature(self) -> None:
+        assert QWEN4B is not None
+        m = vllm.VLLMManager(runtime="docker", backend="llamacpp")
+
+        def signature(**settings: Any) -> str:
+            return m._signature([QWEN4B], True, vllm.VLLMOverrides(**settings))
+
+        plain = m._signature([QWEN4B], True, None)
+        assert signature() == plain
+        given = [
+            signature(**s)
+            for s in ({"ubatch": 2048}, {"kv_cache": "f16"}, {"placed": True})
+        ]
+        assert len({plain, *given}) == 4
 
     def test_rejects_model_without_gguf(self, primary_spec: ModelSpec) -> None:
         with pytest.raises(ValueError):

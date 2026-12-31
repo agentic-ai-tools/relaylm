@@ -211,3 +211,12 @@ class TestMixtureOfExperts:
     def test_fit_does_not_list_them_a_second_time(self) -> None:
         names = [m.name for m in catalog.candidates()]
         assert not [n for n in names if n.startswith(self.NAMES)]
+
+
+# FS-013.6.4
+def test_an_f16_cache_takes_what_it_measured() -> None:
+    # Qwen3-4B, 16k context, RTX 3060 Ti: 3.9 GB with q8_0, 4.7 GB with f16.
+    spec = find("Qwen/Qwen3-4B")
+    assert spec is not None
+    more = spec.gguf_runtime_gb(16384, "f16") - spec.gguf_runtime_gb(16384)
+    assert 0.8 <= more <= 1.1

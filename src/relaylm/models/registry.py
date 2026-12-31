@@ -27,6 +27,9 @@ _ACTIVATION_OVERHEAD_FRACTION = 0.15
 # llama.cpp compute buffers + CUDA context, on top of the GGUF file and KV
 # cache, in GiB. Measured 0.1-0.3 on an RTX 3060 Ti (0.6B to 8B, 16k context).
 _LLAMACPP_OVERHEAD_GB = 0.3
+# Bytes per value of llama.cpp's KV cache types; q8_0 packs 32 values in 34.
+_KV_BYTES = {"q8_0": 34 / 32, "f16": 2.0}
+KV_CACHE = "q8_0"  # the one setup uses
 
 
 @dataclass(frozen=True)
@@ -129,14 +132,14 @@ class ModelSpec:
         # GiB, like the VRAM and RAM figures it is compared with.
         return self.gguf_gb * 1e9 / 1024**3
 
-    def gguf_kv_gb(self, context_tokens: int) -> float:
-        # llama.cpp runs with a q8_0 KV cache: 34 bytes per 32 values.
-        return self.kv_bytes_per_token * 17 / 32 * context_tokens / 1024**3
+    def gguf_kv_gb(self, context_tokens: int, cache: str = KV_CACHE) -> float:
+        values = self.kv_bytes_per_token / 2 * context_tokens  # that one is fp16
+        return values * _KV_BYTES[cache] / 1024**3
 
-    def gguf_runtime_gb(self, context_tokens: int) -> float:
+    def gguf_runtime_gb(self, context_tokens: int, cache: str = KV_CACHE) -> float:
         return (
             self.gguf_weights_gb
-            + self.gguf_kv_gb(context_tokens)
+            + self.gguf_kv_gb(context_tokens, cache)
             + _LLAMACPP_OVERHEAD_GB
         )
 

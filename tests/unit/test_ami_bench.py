@@ -124,12 +124,12 @@ def _final(tokens=None, timings=None, hidden=None):
     return [(0, doc), (0, "[DONE]")]
 
 
-def measure(**kw):
+def measure(how=None, **kw):
     """bench.run against a fake server; one prompt keeps each test short."""
     srv = streaming_server(**kw)
     try:
         url = f"http://127.0.0.1:{srv.server_port}/v1"
-        return bench.run(url), srv.seen
+        return bench.run(url, **(how or {})), srv.seen
     finally:
         srv.shutdown()
 
@@ -364,3 +364,42 @@ def test_bench_without_a_server_fails_cleanly(log_dir):
     assert result.exit_code == 1
     assert "Traceback" not in result.output
     assert not (log_dir / "telemetry.jsonl").exists()
+
+
+# FS-013.6.7
+def test_long_prompts_have_the_length_and_differ_at_once():
+    prompts = bench.long_prompts(8000)
+    assert len(prompts) == 3
+    assert all(8000 <= len(p.split()) <= 8010 for p in prompts)
+    assert len({p.split()[0] for p in prompts}) == 3
+    assert prompts == bench.long_prompts(8000)
+
+
+# FS-013.6.7
+def test_given_prompts_are_sent_instead_of_the_fixed_ones():
+    how = {"prompts": ("one", "two")}
+    result, seen = measure(how, tokens=8, first_s=0, decode_s=0.4)
+    assert [b["messages"][0]["content"] for b in seen] == ["one", "two"]
+    assert len(result.speeds) == 2
+
+
+# FS-013.6.7
+def test_a_slow_first_token_ends_the_benchmark():
+    result, seen = measure({"give_up_s": 0.1}, tokens=8, first_s=0.3, decode_s=0.4)
+    assert len(seen) == 1 and result.confidence != "High"
+
+
+# FS-013.6.7
+@pytest.mark.parametrize(
+    ("source", "speeds", "confidence"),
+    [
+        ("server_timings", (95.0, 100.0, 109.0), "High"),
+        ("usage", (95.0, 100.0, 109.0), "High"),
+        ("server_timings", (95.0, 100.0, 112.0), "Medium"),
+        ("server_timings", (100.0,), "Medium"),
+        ("stream_events", (100.0, 100.0, 100.0), "Low"),
+    ],
+)
+def test_confidence(source, speeds, confidence):
+    result = bench.BenchResult("m", 1.0, 100.0, source, 128, speeds)
+    assert result.confidence == confidence

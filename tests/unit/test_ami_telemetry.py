@@ -409,3 +409,21 @@ def test_event_counts_do_not_push_out_a_reliable_ratio(log_dir):
     for _ in range(5):
         telemetry.record(_run(tps=1.0, token_source="stream_events"))
     assert _cal().ratio == pytest.approx(2.0)
+
+
+# FS-013.6.8
+def test_a_run_with_other_settings_predicts_nothing_for_setups(log_dir):
+    model = arch("org/M")
+    machine = replace(topo(), key="hw")
+    plan = Plan("ram-resident", CTX, (("resident", "ram", 4.0),))
+    telemetry.record(_event(10.0))  # an old line, without settings
+    tried = {**_event(30.0), "workload": "coding", "settings": {"kv_cache": "f16"}}
+    telemetry.record(tried)
+    telemetry.record({**tried, "outcome": "failed_start", "decode_tps": None})
+    history = telemetry.TelemetryHistory("llamacpp")
+    assert history.lookup(model, plan, machine) == 10
+    args = (["org/M"], "hw", "llamacpp", "ram-resident")
+    assert telemetry.latest_speed(*args) == 10
+    assert telemetry.latest_speed(*args, settings={"kv_cache": "f16"}) == 30
+    assert telemetry.latest_speed(*args, settings={"ubatch": 2048}) is None
+    assert not telemetry.failed_last("org/M", "hw")

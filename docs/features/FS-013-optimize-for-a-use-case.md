@@ -146,11 +146,11 @@ This shapes the design:
 
 ### Measuring
 
-- **FS-013.3.24** The benchmark sends three prompts of the workload's length, built from text in the source. Each begins differently, so that no server answers from its prompt cache. No user data is sent. The figures are medians, measured as FS-007.3.9 and FS-007.3.28 to FS-007.3.32 define them. `relaylm bench` keeps its own prompts.
+- **FS-013.3.24** The benchmark sends three prompts of the workload's length, built from text in the source. Each begins differently, so that no server answers from its prompt cache. No user data is sent. When the first token of the first prompt takes over twice the workload's goal, the other two are not sent, and a request that ends at the limit of 5 minutes counts as too slow: a model in RAM can need minutes to read one long prompt, and the next step often makes it much faster. The figures are medians, measured as FS-007.3.9 and FS-007.3.28 to FS-007.3.32 define them. `relaylm bench` keeps its own prompts.
 - **FS-013.3.25** The tool-call probe (`probe_tool_calls`) runs on every model tested. For `coding`, a configuration can win only when it succeeds. For the other workloads, FS-013.3.42 applies.
 - **FS-013.3.26** Peak memory is the highest GPU memory in use during the test minus what was in use before the server started. Without a GPU, the estimate is shown and marked `estimated`.
 - **FS-013.3.27** Confidence: `High` when tokens were counted exactly and the three decode speeds are within 10% of their median; `Medium` when counted exactly but further apart; `Low` when counted from stream events. A `Low` result never beats a better one of the same quality.
-- **FS-013.3.28** Each test is recorded in the telemetry log with the workload and its settings, as optional fields. Lookups that predict a plan or a route use a line only when its settings are those of the plan in question. A line without settings has setup's defaults and stays valid.
+- **FS-013.3.28** Each test is recorded in the telemetry log with the workload and the settings that are not setup's, as optional fields. Lookups that predict a plan or a route use a line only when its settings are those of the plan in question. A line without settings has setup's defaults and stays valid.
 
 ### Result and profile
 
@@ -352,3 +352,4 @@ None.
 - 2026-12-30: the first `setup` asks for workload and objective; eight more workloads; the search on Hugging Face (FS-013.3.38 to FS-013.3.41); agents and private data (FS-013.3.42 to FS-013.3.44); no default workload.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
+- 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
