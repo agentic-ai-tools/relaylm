@@ -1,3 +1,7 @@
+import re
+
+from relaylm.ami import catalog
+from relaylm.ami.analyzer import analyze
 from relaylm.models.registry import (
     REGISTRY,
     ModelSpec,
@@ -128,18 +132,82 @@ class TestGgufSizing:
         assert spec is not None
         assert spec.gguf_weights_gb < spec.gguf_gb  # 5.03 GB = 4.68 GiB
 
-    # File sizes in bytes on Hugging Face, 2026-12-29 (FS-013.3.37).
-    FILE_BYTES = {
-        "Qwen/Qwen3-0.6B": 639_446_688,
-        "Qwen/Qwen3-1.7B": 1_834_426_016,
-        "Qwen/Qwen3-4B": 2_497_280_256,
-        "Qwen/Qwen3-8B": 5_027_783_488,
-        "Qwen/Qwen3-14B": 9_001_752_960,
+
+# FS-013.6.10
+class TestGgufFiles:
+    """The GGUF files `relaylm optimize` chooses between."""
+
+    # Bytes on Hugging Face, 2026-12-30.
+    BYTES = {
+        "Qwen3-0.6B-Q8_0.gguf": 639_446_688,
+        "Qwen3-1.7B-Q8_0.gguf": 1_834_426_016,
+        "Qwen3-4B-Q4_K_M.gguf": 2_497_280_256,
+        "Qwen3-4B-Q5_K_M.gguf": 2_889_513_184,
+        "Qwen3-4B-Q6_K.gguf": 3_306_260_704,
+        "Qwen3-4B-Q8_0.gguf": 4_280_404_704,
+        "Qwen3-8B-Q4_K_M.gguf": 5_027_783_488,
+        "Qwen3-8B-Q5_K_M.gguf": 5_851_112_224,
+        "Qwen3-8B-Q6_K.gguf": 6_725_899_040,
+        "Qwen3-8B-Q8_0.gguf": 8_709_518_112,
+        "Qwen3-14B-Q4_K_M.gguf": 9_001_752_960,
+        "Qwen3-14B-Q5_K_M.gguf": 10_514_569_568,
+        "Qwen3-14B-Q6_K.gguf": 12_121_937_248,
+        "Qwen3-14B-Q8_0.gguf": 15_698_533_728,
+        "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf": 18_556_689_568,
+        "Qwen3-Coder-30B-A3B-Instruct-Q5_K_M.gguf": 21_725_584_544,
+        "Qwen3-Coder-30B-A3B-Instruct-Q6_K.gguf": 25_092_535_456,
+        "Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf": 32_483_935_392,
+        "Qwen3-30B-A3B-Q4_K_M.gguf": 18_556_686_912,
+        "Qwen3-30B-A3B-Q5_K_M.gguf": 21_725_581_888,
+        "Qwen3-30B-A3B-Q6_K.gguf": 25_092_532_800,
+        "Qwen3-30B-A3B-Q8_0.gguf": 32_483_932_736,
     }
 
-    def test_gguf_gb_is_the_file_size_in_decimal_gb(self) -> None:
-        assert {s.name for s in REGISTRY if s.gguf} == set(self.FILE_BYTES)
-        for name, size in self.FILE_BYTES.items():
-            spec = find(name)
-            assert spec is not None
-            assert spec.gguf_gb == round(size / 1e9, 2), name
+    def test_sizes_are_those_on_hugging_face(self) -> None:
+        files = {f.name: f.size for s in REGISTRY for f in s.gguf_files}
+        assert files == self.BYTES
+
+    def test_every_file_has_its_own_hash_and_a_commit(self) -> None:
+        hashes = [f.sha256 for s in REGISTRY for f in s.gguf_files]
+        assert len(set(hashes)) == len(hashes)
+        commits = [s.gguf_commit for s in REGISTRY if s.gguf]
+        assert all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
+        assert all(re.fullmatch("[0-9a-f]{40}", c) for c in commits)
+
+    def test_the_file_setup_uses_is_the_first(self) -> None:
+        for s in REGISTRY:
+            assert bool(s.gguf) == bool(s.gguf_files), s.name
+            if s.gguf:
+                assert s.gguf_repo_file[1] == s.gguf_files[0].name
+                assert s.gguf_gb == round(s.gguf_files[0].size / 1e9, 2)
+
+    def test_with_file_changes_only_the_file(self) -> None:
+        spec = find("Qwen/Qwen3-8B")
+        assert spec is not None
+        q6 = spec.with_file(spec.gguf_files[2])
+        assert q6.gguf == "Qwen/Qwen3-8B-GGUF/Qwen3-8B-Q6_K.gguf"
+        assert (q6.gguf_quant, q6.gguf_gb) == ("Q6_K", 6.73)
+        assert (q6.name, q6.kv_dim) == (spec.name, spec.kv_dim)
+
+
+# FS-013.6.10
+class TestMixtureOfExperts:
+    NAMES = ("Qwen/Qwen3-Coder-30B-A3B-Instruct", "Qwen/Qwen3-30B-A3B")
+
+    def test_only_the_coder_is_a_coding_model(self) -> None:
+        assert [s.name for s in REGISTRY if s.coding] == [self.NAMES[0]]
+
+    def test_layout_is_that_of_the_model_card(self) -> None:
+        # What `analyze` read from the Hub before they were in the registry.
+        for name, context in zip(self.NAMES, (262144, 40960), strict=True):
+            a = analyze(name, offline=True)
+            assert a.is_moe and not a.approximate
+            assert (a.num_experts, a.experts_per_token, a.moe_layers) == (128, 8, 48)
+            assert round(a.active_params_b, 2) == 3.35
+            assert round(a.resident_params_b, 2) == 1.54
+            assert a.resident_params_b + a.expert_params_b == a.total_params_b
+            assert (a.num_kv_heads, a.head_dim, a.max_context) == (4, 128, context)
+
+    def test_fit_does_not_list_them_a_second_time(self) -> None:
+        names = [m.name for m in catalog.candidates()]
+        assert not [n for n in names if n.startswith(self.NAMES)]

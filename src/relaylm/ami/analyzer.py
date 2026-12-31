@@ -98,24 +98,29 @@ class ModelArchitecture:
     ) -> "ModelArchitecture":
         kv_dim = spec.kv_dim or spec.hidden_size
         head_dim = 128 if kv_dim % 128 == 0 else kv_dim
+        moe = spec.experts
+        in_experts = moe.params_b if moe else 0.0
+        resident = spec.params_b - in_experts
+        used = in_experts * moe.per_token / moe.count if moe else 0.0
         return cls(
             name=spec.name,
-            is_moe=False,
+            is_moe=moe is not None,
             total_params_b=spec.params_b,
-            active_params_b=spec.params_b,
-            num_experts=0,
-            experts_per_token=0,
+            active_params_b=resident + used,
+            num_experts=moe.count if moe else 0,
+            experts_per_token=moe.per_token if moe else 0,
             shared_experts=0,
-            resident_params_b=spec.params_b,
-            expert_params_b=0.0,
+            resident_params_b=resident,
+            expert_params_b=in_experts,
             num_layers=spec.num_layers,
             hidden_size=spec.hidden_size,
             num_kv_heads=kv_dim // head_dim,
             head_dim=head_dim,
-            max_context=_REGISTRY_CONTEXT,
+            max_context=moe.max_context if moe else _REGISTRY_CONTEXT,
             quant=(spec.quant or spec.dtype, spec.weights_gb * 8 / spec.params_b),
             weights_gb=spec.weights_gb,
             approximate=approximate,
+            moe_layers=spec.num_layers if moe else 0,
             bits_source="derived",
         )
 
