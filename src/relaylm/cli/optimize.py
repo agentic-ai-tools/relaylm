@@ -771,13 +771,17 @@ def _pick(
     yes: bool,
 ) -> opt.Result | None:
     """The winner; for a model without tool calls, only if the user agrees or no
-    agent is configured (FS-013.3.42)."""
+    agent is configured, or will be by the first `setup` (FS-013.3.42)."""
+    from relaylm.agents.detector import detect_agents
+
     won = opt.choose(results, workload, objective)
-    if won is None or won.tools or not config.get("agents"):
+    if won is None or won.tools:
+        return won
+    if not config.get("agents") and not any(a.detected for a in detect_agents()):
         return won
     typer.echo(
         f"\n{won.candidate.spec.name} makes no tool calls, so your coding agent "
-        "will stop working with the local model."
+        "will not work with the local model."
     )
     if yes or typer.confirm("Use it anyway?", default=False):
         return won
