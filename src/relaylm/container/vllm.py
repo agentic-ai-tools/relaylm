@@ -34,7 +34,7 @@ from relaylm.container.runtime import (
 from relaylm.engines import LLAMACPP_BUILD, PROCESS
 from relaylm.httpcheck import http_ok
 from relaylm.models.access import gated_help
-from relaylm.models.registry import REGISTRY, ModelSpec, tool_parser
+from relaylm.models.registry import KV_CACHE, REGISTRY, ModelSpec, tool_parser
 from relaylm.models.selector import MIN_CONTEXT_TOKENS, Backend
 
 WaitTick = Callable[[float, str | None], None]
@@ -102,6 +102,11 @@ class VLLMOverrides:
     # None (not False/1) so single-user container signatures stay unchanged.
     team: bool | None = None
     tensor_parallel_size: int | None = None
+    # llama.cpp settings that `relaylm optimize` tries; None: as setup runs it.
+    kv_cache: str | None = None  # its type, such as "f16"
+    ubatch: int | None = None
+    # llama.cpp decides what goes on the GPU, for a model that does not fit.
+    placed: bool | None = None
 
 
 @dataclass
@@ -213,6 +218,7 @@ def build_llamacpp_args(
     primary = specs[0]
     overrides = overrides or VLLMOverrides()
     ctx = int(overrides.max_model_len or MIN_CONTEXT_TOKENS)
+    kv_cache = overrides.kv_cache or KV_CACHE
     repo, file = primary.gguf_repo_file
     args = [
         "--hf-repo", repo,
@@ -227,10 +233,12 @@ def build_llamacpp_args(
         # Qwen3 thinks before answering by default; far too slow on CPU.
         "--reasoning-budget", "0",
         # 8-bit KV cache: half the memory, so 8 GB cards fit 8B (011 plan).
-        "-ctk", "q8_0",
-        "-ctv", "q8_0",
+        "-ctk", kv_cache,
+        "-ctv", kv_cache,
     ]  # fmt: skip
-    if gpu:
+    if overrides.ubatch:
+        args += ["-ub", str(overrides.ubatch)]
+    if gpu and not overrides.placed:
         args += ["-ngl", "999"]  # every layer on the GPU
     return ResolvedVLLMArgs(
         args=args,
@@ -239,7 +247,7 @@ def build_llamacpp_args(
         max_num_seqs=1,
         weights_gb=primary.gguf_weights_gb,
         overhead_gb=primary.gguf_runtime_gb(0) - primary.gguf_weights_gb,
-        kv_budget_gb=primary.gguf_kv_gb(ctx),
+        kv_budget_gb=primary.gguf_kv_gb(ctx, kv_cache),
     )
 
 
