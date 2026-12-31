@@ -923,6 +923,7 @@ among the files of `Qwen`, `google`, `tencent`, `ibm-granite`, `ggml-org`,
 `unsloth` and `bartowski`. The list shows the model it was made from, as its page says, who published
 the files, and its license, which you should read before you use it for work. The tags
 come from the uploaders; nobody checked that a model is good at what they say.
+For `coding`, Qwen3-Coder from RelayLM's own list goes before them where it runs well.
 The search sends only the tags and those names, without your token. Without a
 connection, `optimize` goes on with the models it knows. Models whose safeguards
 were removed are offered only for `red-teaming`, marked `uncensored`, and each needs

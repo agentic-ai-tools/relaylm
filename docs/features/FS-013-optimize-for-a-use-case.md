@@ -114,7 +114,7 @@ This shapes the design:
 
   Among configurations of equal quality, the shortest turn time wins.
 - **FS-013.3.8** Models under 3B parameters (`AGENT_MIN_PARAMS_B`) are candidates only when no larger one fits or when `--model` names them. Otherwise `speed` would always pick the smallest model.
-- **FS-013.3.9** Quality is ranked by total parameters, then by bits per weight. The parameters of a model made for the workload count 1.25 times, so it ranks above a general model of similar size, whatever the workload (user decision). A model is made for a workload when the search of FS-013.3.39 finds it there or the registry marks it. No quantization under 4 bits is a candidate. The output calls this `ranked by size`, never a measured quality.
+- **FS-013.3.9** Quality is ranked by total parameters, then by bits per weight. The parameters of a model made for the workload count 1.25 times, so it ranks above a general model of similar size, whatever the workload (user decision). A model is made for a workload when the search of FS-013.3.39 finds it there or the registry marks it. One that the registry marks ranks above all others, so a larger model that strangers tagged does not take its place (user decision); today that is Qwen3-Coder, for `coding`. No quantization under 4 bits is a candidate. The output calls this `ranked by size`, never a measured quality.
 - **FS-013.3.10** When nothing meets the goals, the configuration with the shortest turn time wins, runs and is saved, and the output names the goal it misses and by how much (user decision).
 
 ### Choosing what to test
@@ -333,6 +333,8 @@ User decisions of 2026-12-30:
 - `clinical` and `financial` ask whether prompts stay on this machine, with yes as the default.
 - `red-teaming` offers uncensored models too, labeled and confirmed one by one. Other workloads never do.
 - The preference of 25% holds for every workload.
+
+User decision of 2026-12-31: a model that RelayLM's own list marks for the workload goes before those found on Hugging Face. On the RTX 4090, `coding` had chosen Salience-1.5-Pro, a 35B model of a little-known maker, over Qwen3-Coder, for its size alone.
 
 To confirm during the build:
 
