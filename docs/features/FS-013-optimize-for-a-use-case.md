@@ -102,7 +102,7 @@ This shapes the design:
   | `research` | Scientific papers and questions | 32,768 | 24,000 / 1,000 | 60 s | 10 tok/s |
   | `education` | Teaching and exercises | 16,384 | 1,000 / 512 | 3 s | 10 tok/s |
 
-  Where the table says "else 16,384", that context is used for a model only when 32,768 does not fit. No workload goes below 16,384, the least that agents configured by RelayLM need (user decision). Only `coding` requires tool calls (FS-013.3.25).
+  Where the table says "else 16,384", that context is used for a model only when it does not fit at 32,768, or misses the speed goal there by estimate. No workload goes below 16,384, the least that agents configured by RelayLM need (user decision). Only `coding` requires tool calls (FS-013.3.25).
 - **FS-013.3.6** *Turn time* is the time to first token plus the reply's tokens over the decode speed. It is what the user waits for, and it is how configurations of one model are compared.
 - **FS-013.3.7** An objective decides which configuration wins:
 
@@ -120,8 +120,8 @@ This shapes the design:
 ### Choosing what to test
 
 - **FS-013.3.11** Candidates come from FS-005's plans and estimates, at the workload's context, with the memory of the server that will be paused counted as free. A candidate that does not fit, or whose estimated decode speed is under the goal, is not tested. When that leaves none, the fitting candidate with the highest estimated speed is tested. One of unknown speed ranks below the others.
-- **FS-013.3.12** The engine is the one `setup` would use (`pick_backend`). The other one is tested as well only when it can run the model and both its image and the model's files are already on disk. A model found by the search has GGUF files only, so llama.cpp runs it on every machine; its image then counts as a download.
-- **FS-013.3.13** Of the remaining candidates, the one that the objective ranks first by estimate is tested first. The next is tested only when that one misses a goal or fails to start. Candidates whose files are on disk are tested in any case, within the limits of FS-013.3.16.
+- **FS-013.3.12** The engine is the one `setup` would use (`pick_backend`). The other one is tested as well only when it can run the model and both its image and the model's files are already on disk. A model with GGUF files only, from the search or the registry (FS-013.3.36), runs on llama.cpp on every machine; its image then counts as a download.
+- **FS-013.3.13** Of the remaining candidates, the one that the objective ranks first by estimate is tested first. The next is tested only when that one misses a goal or fails to start. For `speed`, candidates whose files are on disk are tested in any case, within the limits of FS-013.3.16; for the other objectives one ranked lower could not win any more.
 - **FS-013.3.14** For llama.cpp, a candidate is tested in steps, and a step is kept only when it shortens the turn time by more than 5%:
   1. Setup's settings. A model that fits is wholly on the GPU; one that does not is placed by llama.cpp (`-ngl` left out, so that `--fit` applies).
   2. `-ub 2048`, with the batch at its default of 2,048.
@@ -334,9 +334,9 @@ User decisions of 2026-12-30:
 
 To confirm during the build:
 
-- That llama.cpp finds a GGUF file which RelayLM downloaded into its cache folder. If not, RelayLM passes the file by its path (`-m`). The engine must not download it again, because that would skip the SHA-256 check.
+- ~~How llama.cpp gets a file that RelayLM downloaded.~~ By its path (`-m`), so that the engine never downloads it again without the SHA-256 check.
 - That the goals of FS-013.3.5 feel right in use. They are judgments, not measurements: try `coding` with OpenCode and Claude Code, and the others with real texts.
-- That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`. It was not downloaded for this spec.
+- ~~That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`.~~ It does (2026-12-30, Q4_K_M, RTX 3060 Ti): five of five probes, and a conversation that reads, edits and runs.
 - Which of the found models' architectures llama.cpp `b13043` knows. Tencent's translation models (`hunyuan-dense`) were not tried.
 - That a publisher and tag filter finds something useful. Tried on 2026-12-30: good for `coding`, `translation` and `clinical`; a few models for `evaluation`, `red-teaming`, `financial`, `research` and `education`, mostly repackaged by `bartowski`; none for `summarization`, which then uses the registry.
 - How `--fit` behaves inside a container. It was measured as a Windows process.
@@ -353,3 +353,4 @@ None.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
+- 2026-12-30, from the build: a model gets 16,384 tokens also when it is too slow at 32,768 (FS-013.3.5); registry models with GGUF files only run on llama.cpp on every machine (FS-013.3.12); files on disk are tested only when they can still win (FS-013.3.13).

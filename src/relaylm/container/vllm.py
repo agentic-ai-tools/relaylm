@@ -1,15 +1,16 @@
 import hashlib
 import json
 import os
+import subprocess
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from functools import cached_property
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from relaylm import netproxy
-from relaylm.config.loader import owner_id
+from relaylm.config.loader import load_config, owner_id
 from relaylm.container.runtime import (
     CACHE_MOUNT,
     CONFIG_LABEL,
@@ -77,6 +78,13 @@ _TEAM_SEQS_MIN = 8
 _TEAM_SEQS_MAX = 256
 
 
+_DOWNLOAD = (
+    "import sys; from huggingface_hub import snapshot_download; "
+    "snapshot_download(sys.argv[1], ignore_patterns=['*.gguf', '*.pth', 'original/*'])"
+)
+_DOWNLOAD_S = 6 * 3600.0
+
+
 def server_port(config: Mapping[str, Any]) -> int:
     """The model server's port on this machine: the last setup's, else 8000."""
     return int((config.get("router") or {}).get("vllm_port", LOCAL_PORT))
@@ -107,6 +115,9 @@ class VLLMOverrides:
     ubatch: int | None = None
     # llama.cpp decides what goes on the GPU, for a model that does not fit.
     placed: bool | None = None
+    # Its GGUF file, checked by RelayLM, as a path inside the model cache. None:
+    # llama.cpp downloads the model's file by itself.
+    model_file: str | None = None
 
 
 @dataclass
@@ -120,6 +131,14 @@ class ResolvedVLLMArgs:
     weights_gb: float
     overhead_gb: float
     kv_budget_gb: float
+
+
+def _gguf_file(args: list[str]) -> str | None:
+    """The name of the GGUF file a llama.cpp server runs, from its arguments."""
+    for flag in ("--hf-file", "-m"):
+        if flag in args[:-1]:
+            return PurePath(args[args.index(flag) + 1]).name
+    return None
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
@@ -211,6 +230,7 @@ def build_llamacpp_args(
     gpu: bool,
     overrides: VLLMOverrides | None = None,
     listen: tuple[str, int] = ("0.0.0.0", CONTAINER_PORT),
+    cache: str = CACHE_MOUNT,
 ) -> ResolvedVLLMArgs:
     """llama-server flags for the selected model's GGUF build."""
     if not specs or specs[0].gguf is None:
@@ -220,9 +240,12 @@ def build_llamacpp_args(
     ctx = int(overrides.max_model_len or MIN_CONTEXT_TOKENS)
     kv_cache = overrides.kv_cache or KV_CACHE
     repo, file = primary.gguf_repo_file
+    source = ["--hf-repo", repo, "--hf-file", file]
+    if overrides.model_file:
+        # The alias is the name it has otherwise, and keeps the path out of it.
+        source = ["-m", f"{cache}/{overrides.model_file}", "--alias", repo]
     args = [
-        "--hf-repo", repo,
-        "--hf-file", file,
+        *source,
         "--host", listen[0],
         "--port", str(listen[1]),
         "-c", str(ctx),
@@ -327,6 +350,8 @@ class VLLMManager:
         self.replace: list[str] = []
         # Ends this install's servers of the other mode, once downloads are done.
         self.retire: Callable[[], None] | None = None
+        # The name the router finds it by; None for a server that only tests.
+        self.alias: str | None = VLLM_ALIAS
 
     @cached_property
     def user(self) -> str | None:
@@ -376,21 +401,29 @@ class VLLMManager:
         """Pull the server image if missing; True when it was already there."""
         return ensure_image(self.runtime, self.image, on_progress)
 
-    def start_container(
-        self,
-        specs: list[ModelSpec],
-        *,
-        gpu: bool = False,
-        total_vram_gb: float,
-        free_vram_gb: float,
-        overrides: VLLMOverrides | None = None,
-        hf_token: str | None = None,
-    ) -> tuple[str, ResolvedVLLMArgs]:
-        """Launch the model server container (detached).
+    def download(self, model: str, hf_token: str | None) -> None:
+        """Put vLLM's files of `model` into the cache, with the Hugging Face
+        client of vLLM's own image. RuntimeError when that fails."""
+        cache = Path.home() / ".cache" / "huggingface"
+        env = self.environment(False, hf_token)
+        cmd = [self.runtime, "run", "--rm", "-v", f"{cache}:{CACHE_MOUNT}"]
+        if self.user:
+            cmd += ["--user", self.user, "-e", "HOME=/tmp"]
+        env = {**netproxy.proxy_env(os.environ), **env}
+        for name in env:  # names only: values would show up in `ps`
+            cmd += ["-e", name]
+        cmd += ["--entrypoint", "python3", self.image, "-c", _DOWNLOAD, model]
+        try:
+            done = subprocess.run(
+                cmd, env={**os.environ, **env}, timeout=_DOWNLOAD_S, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"downloading {model} failed: {exc}") from exc
+        if done.returncode != 0:
+            raise RuntimeError(f"downloading {model} failed; see the output above")
 
-        Returns (container_id, resolved_args). `resolved_args` carries the
-        memory breakdown the CLI may want to echo.
-        """
+    def environment(self, gpu: bool, hf_token: str | None) -> dict[str, str]:
+        """The variables the server gets."""
         cache = Path.home() / ".cache" / "huggingface"
         inside = str(cache) if self.runtime == PROCESS else CACHE_MOUNT
         env = {"HF_HOME": inside}
@@ -407,6 +440,26 @@ class VLLMManager:
             if gpu:
                 # llama.cpp spreads layers over every visible GPU; we sized GPU 0.
                 env["CUDA_VISIBLE_DEVICES"] = "0"
+        return env
+
+    def start_container(
+        self,
+        specs: list[ModelSpec],
+        *,
+        gpu: bool = False,
+        total_vram_gb: float,
+        free_vram_gb: float,
+        overrides: VLLMOverrides | None = None,
+        hf_token: str | None = None,
+    ) -> tuple[str, ResolvedVLLMArgs]:
+        """Launch the model server container (detached).
+
+        Returns (container_id, resolved_args). `resolved_args` carries the
+        memory breakdown the CLI may want to echo.
+        """
+        cache = Path.home() / ".cache" / "huggingface"
+        env = self.environment(gpu, hf_token)
+        if self.backend == "llamacpp":
             resolved = build_llamacpp_args(specs, gpu=gpu, overrides=overrides)
             if self.runtime == PROCESS:
                 # Loopback: it has no key, and no container keeps the LAN out.
@@ -415,6 +468,7 @@ class VLLMManager:
                     gpu=gpu,
                     overrides=overrides,
                     listen=("127.0.0.1", self.port),
+                    cache=str(cache),
                 )
                 if gpu:
                     # Without the GPU it then ends, and does not run on the CPU.
@@ -441,7 +495,7 @@ class VLLMManager:
             runtime=self.runtime,
             image=self.image,
             network=NETWORK,
-            network_alias=VLLM_ALIAS,
+            network_alias=self.alias,
             ports={self.port: CONTAINER_PORT},
             volumes=[f"{cache}:{CACHE_MOUNT}"],
             user=self.user,
@@ -464,10 +518,15 @@ class VLLMManager:
 
     def serves_gguf(self) -> bool:
         """Whether our running server is llama.cpp."""
-        return any(
-            c.status == "running" and "--hf-file" in container_args(self.runtime, c.id)
-            for c in self.find_existing()
-        )
+        return any(_gguf_file(args) for args in self._running_args())
+
+    def serves_profile(self) -> bool:
+        """Whether our running server is a llama.cpp `relaylm optimize` set up."""
+        return any("-m" in args for args in self._running_args())
+
+    def _running_args(self) -> list[list[str]]:
+        ids = [c.id for c in self.find_existing() if c.status == "running"]
+        return [container_args(self.runtime, cid) for cid in ids]
 
     def held_memory_gb(
         self, spec: ModelSpec | None, total_vram_gb: float
@@ -482,17 +541,24 @@ class VLLMManager:
         running = [c.id for c in self.find_existing() if c.status == "running"]
         for cid in running or self.replace:
             args = container_args(self.runtime, cid)
-            if not running and "--hf-file" in args:
-                file = args[args.index("--hf-file") + 1]
-                known = (s for s in REGISTRY if s.gguf)
+            file = _gguf_file(args)
+            if file and (not running or "-m" in args):
+                known = (s.with_file(f) for s in REGISTRY for f in s.gguf_files)
                 spec = next((s for s in known if s.gguf_repo_file[1] == file), None)
             try:
                 if "--gpu-memory-utilization" in args:
                     i = args.index("--gpu-memory-utilization")
                     return float(args[i + 1]) * total_vram_gb
-                if "--hf-file" in args and spec and spec.gguf is not None:
-                    return spec.gguf_runtime_gb(int(args[args.index("-c") + 1]))
-            except (IndexError, ValueError):
+                if "-m" in args and total_vram_gb and "-ngl" not in args:
+                    # llama.cpp chose what went on the GPU: as it was measured.
+                    saved = load_config().get("optimized") or {}
+                    return (saved.get("measured") or {}).get("peak_gpu_gb")
+                if file and spec and spec.gguf is not None:
+                    cache = KV_CACHE
+                    if "-ctk" in args:
+                        cache = args[args.index("-ctk") + 1]
+                    return spec.gguf_runtime_gb(int(args[args.index("-c") + 1]), cache)
+            except (IndexError, ValueError, KeyError):
                 return None
         return None
 

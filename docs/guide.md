@@ -853,6 +853,59 @@ model](#routing-to-the-started-model)), and the measured speed decides which
 tiers stay local (see [Local Tiers](config.md#local-tiers)). The log keeps one 10 MiB backup;
 `relaylm telemetry clear` deletes both files.
 
+### Optimize for What You Do
+
+`relaylm setup` picks a model by its size. `relaylm optimize` measures: you say
+what the model is for, and it tests a few models and settings on this machine,
+runs the best one, and saves it.
+
+```bash
+relaylm optimize                                  # asks what it is for
+relaylm optimize --workload coding                # for coding agents
+relaylm optimize --workload coding --model qwen-coder
+relaylm optimize --workload chat --objective speed
+relaylm optimize --reset                          # forget the saved configuration
+```
+
+| Workload | For | First token within | Tokens per second |
+|---|---|---|---|
+| `coding` | Coding agents; needs tool calls | 15 s for 8,000 tokens | 20 |
+| `chat` | General conversation | 2 s for 500 | 10 |
+| `documents` | Questions about long texts | 60 s for 24,000 | 10 |
+| `evaluation` | Judging the output of other models | 10 s for 4,000 | 10 |
+| `red-teaming` | Authorized security and safety testing | 5 s for 1,000 | 10 |
+| `translation` | Translating text | 5 s for 1,000 | 15 |
+| `summarization` | Shortening long texts | 60 s for 24,000 | 10 |
+| `clinical` | Medical texts and questions | 30 s for 8,000 | 10 |
+| `financial` | Financial texts and questions | 30 s for 8,000 | 10 |
+| `research` | Scientific papers and questions | 60 s for 24,000 | 10 |
+| `education` | Teaching and exercises | 3 s for 1,000 | 10 |
+
+`--objective` says what "best" means: `balanced` (the default) is the best model
+that reaches both goals, `quality` the same with goals four times looser, and
+`speed` the shortest wait. Models are ranked by size and precision; RelayLM does
+not measure how good the answers are. When nothing reaches the goals, the fastest
+configuration runs, and the output says what it misses.
+
+**What happens to your server.** RelayLM first lists what it will test and
+download, and asks. The download finishes before anything stops. Then the local
+model is away for some minutes; meanwhile `relaylm-auto` uses your cloud provider,
+unless [local only](#local-only) is on. If anything fails, or you press Ctrl-C,
+the server you had is started again. If the computer restarts during a test, run
+`relaylm setup`.
+
+**Downloads.** Only the most promising model is downloaded, up to about 30 GB. When
+it misses a goal, RelayLM asks before it downloads one more. Each file is
+checked against the SHA-256 in RelayLM's source before it is loaded.
+
+**Afterwards** `relaylm setup` keeps the configuration. It picks by itself again
+when you pass `--models`, `--backend`, `--max-model-len` or `--team`, and when
+the saved model does not fit the free memory; it then says why.
+
+`clinical` and `financial` ask whether prompts must stay on this machine (default
+yes). Nobody checked these models for professional use: have a professional review
+the answers. Not available in team mode; Colibrì models are not tested.
+
 ### Advanced Tuning
 
 You should not normally need these flags. If auto-sizing failed (rare —

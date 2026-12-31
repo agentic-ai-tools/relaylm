@@ -908,6 +908,10 @@ def _our_server(
         and running
         and bool(managers)
         and manager.serves_gguf()
+        # `relaylm optimize` picked it, for settings this setup does not use.
+        or running
+        and bool(managers)
+        and manager.serves_profile()
     )
     current = saved_specs[0] if running and saved_ok else None
     if not managers:
@@ -1364,8 +1368,17 @@ def _run_setup(
     if rt == PROCESS and backend == "vllm":
         typer.echo("vLLM needs Docker or Podman on Windows, so llama.cpp serves here.")
         backend = "llamacpp"
+    saved = None
+    if rt and not (models or engine or max_model_len or team):
+        from relaylm.cli import optimize
+
+        saved = optimize.for_setup(last, hardware, rt, port)
+        if saved:
+            backend = saved.profile.backend
     llamacpp = backend == "llamacpp"
-    if team:
+    if saved:
+        why = "as `relaylm optimize` found"
+    elif team:
         why = f"team mode, tensor parallel across {tp} GPU(s)"
     elif engine:
         why = "--backend, for this run"
@@ -1401,8 +1414,10 @@ def _run_setup(
     if team:
         # Shared users get the full context the vLLM cap allows.
         contexts = [TEAM_MIN_CONTEXT_TOKENS]
-    elif max_model_len is None and (
-        router == "none" or is_local_only(last) or not has_cloud_provider(last)
+    elif (
+        not saved
+        and max_model_len is None
+        and (router == "none" or is_local_only(last) or not has_cloud_provider(last))
     ):
         contexts.insert(0, LOCAL_ONLY_CONTEXT_TOKENS)
         typer.echo(
@@ -1446,7 +1461,9 @@ def _run_setup(
         backend=backend,
         held_share=gpu_memory_util or TEAM_GPU_UTIL,
     )
-    if models:
+    if saved:
+        primary, select_hw = saved.profile.spec, hardware
+    elif models:
         primary = _named_model(models, label, llamacpp, _probe, bool(hf_token))
         select_hw = _with_held(hardware, held, tp)
     else:
@@ -1499,6 +1516,12 @@ def _run_setup(
         team=team or None,
         tensor_parallel_size=tp if tp > 1 else None,
     )
+    if saved:
+        overrides = replace(
+            saved.overrides,
+            gpu_memory_utilization=gpu_memory_util,
+            max_num_seqs=max_num_seqs,
+        )
     windows: dict[str, Any]
     if manager is None or rt is None:  # --native
         endpoint, windows = _install_native(
@@ -1544,7 +1567,9 @@ def _run_setup(
                 workers=workers,
                 team=team,
                 on_gpu=use_gpu,  # what the model server was started with
-                predicted_tok_s=_logged_speed(
+                predicted_tok_s=saved.profile.tps
+                if saved
+                else _logged_speed(
                     primary.name,
                     backend,
                     use_gpu,
@@ -2470,6 +2495,46 @@ def _start_on_best_backend(
     typer.echo(f"No start of {arch.name} worked:", err=True)
     typer.echo("\n".join(attempts), err=True)
     raise typer.Exit(code=1)
+
+
+@app.command("optimize")
+def optimize_cmd(
+    workload: str | None = typer.Option(
+        None,
+        "--workload",
+        help="What the model is for: coding, chat, documents, evaluation, "
+        "red-teaming, translation, summarization, clinical, financial, research "
+        "or education. Asked when omitted.",
+    ),
+    objective: str = typer.Option(
+        "balanced",
+        "--objective",
+        help="balanced: the best model that is fast enough; quality: the same, "
+        "with four times looser goals; speed: the shortest wait.",
+    ),
+    model: str | None = typer.Option(
+        None, "--model", help="Only models whose name has these parts: qwen-coder"
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "--non-interactive", help="Accept all questions"
+    ),
+    local_only: bool | None = typer.Option(
+        None,
+        "--local-only/--no-local-only",
+        help="Keep the prompts of relaylm-auto on this machine (default: as saved; "
+        "clinical and financial ask).",
+    ),
+    reset: bool = typer.Option(
+        False, "--reset", help="Forget the saved configuration, and do nothing else"
+    ),
+) -> None:
+    """Find, run and save the best local model setup for what you do."""
+    from relaylm.cli import optimize
+
+    if reset:
+        optimize.reset()
+    else:
+        optimize.run(model, workload, objective, yes, local_only)
 
 
 @app.command()

@@ -561,6 +561,13 @@ def stop_container(runtime: str, container_id: str) -> None:
         _call([runtime, "stop", container_id], 30)
 
 
+def resume_container(runtime: str, container_id: str) -> None:
+    """Start a stopped container again, with the arguments it had."""
+    result = _call([runtime, "start", container_id], 300)
+    if result.returncode != 0:
+        raise RuntimeError(f"`{runtime} start` failed: {result.stderr.strip()}")
+
+
 # rm -f of a container that is already gone, or going.
 _GONE = ("no such container", "no container with", "already in progress")
 
