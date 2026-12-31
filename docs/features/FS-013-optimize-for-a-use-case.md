@@ -226,7 +226,7 @@ This shapes the design:
 
 - **FS-013.3.45** The first `relaylm setup`, one with no model saved in `config.yml`, lists the workloads with their one-line descriptions and asks for one, then asks for the objective. No workload is preselected; Enter asks again (user decision). For the objective, Enter means `balanced`.
 - **FS-013.3.46** `setup` takes `--workload` and `--objective`, which answer the questions, and on a later run choose again. Without `--workload`, nothing is asked and `setup` works as it does today with `--yes`, without a terminal, with `--models`, `--backend`, `--max-model-len` or `--team`, and on every later run. `--workload` together with one of those four options stops with exit code 2 and names `relaylm optimize --model`.
-- **FS-013.3.47** After the choice, `setup` downloads the one model ranked first by estimate, and tests only the steps of FS-013.3.14 on it, at most three configurations (user decision). It never downloads a second model. The best of them runs and is saved as the profile. When it misses a goal, the output says which, and that `relaylm optimize` compares more models. When no step works, `setup` goes on as it does today without a profile, and says so.
+- **FS-013.3.47** After the choice, `setup` downloads the one model ranked first by estimate, and tests only the steps of FS-013.3.14 on it, at most three configurations (user decision). It never downloads a second model. The best of them runs and is saved as the profile. When it misses a goal, the output says which, and that `relaylm optimize` compares more models. When no step works, `setup` goes on as it does today without a profile, and says so; it does the same while servers of another install, or of another runtime, still hold the memory. A setup with a profile does not ask for a Hugging Face token, since nothing is left to download.
 
 ## 4. Design
 
@@ -353,5 +353,6 @@ None.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
+- 2026-12-30, from the build of the first `setup`: when it does not tune, and no token question afterwards (FS-013.3.47); `cloud setup` never asks for a workload.
 - 2026-12-30, from the build of the search: how the maker is worded (FS-013.3.41).
 - 2026-12-30, from the build: a model gets 16,384 tokens also when it is too slow at 32,768 (FS-013.3.5); registry models with GGUF files only run on llama.cpp on every machine (FS-013.3.12); files on disk are tested only when they can still win (FS-013.3.13).

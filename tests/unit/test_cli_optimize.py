@@ -652,3 +652,130 @@ def test_uncensored_is_confirmed_by_itself_and_never_by_yes(
     result = _optimize(*args, answers="y\ny\n")
     assert result.exit_code == 0, result.output
     assert load_config()["models"][0]["name"] == "bartowski/Raw-8B-GGUF"
+
+
+def _setup(*args: str, answers: str | None = None) -> Result:
+    return CliRunner().invoke(app, ["setup", "--no-colibri", *args], input=answers)
+
+
+@pytest.fixture
+def fresh(world: World, monkeypatch: pytest.MonkeyPatch) -> World:
+    """A machine that RelayLM was never set up on, with a user at the terminal."""
+    world.containers.clear()
+    endpoints.unregister(endpoints.load())
+    save_config({"container_runtime": "docker"})
+    _tty(monkeypatch)
+    return world
+
+
+# FS-013.6.19
+def test_the_first_setup_asks_tunes_one_model_and_goes_on(fresh: World) -> None:
+    result = _setup(answers="\n1\n\ny\n")
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Number or name") == 2  # Enter asks again
+    assert "balanced" in result.output
+    steps = [s.split(" ")[0] for s in fresh.log]
+    assert steps.count("download") == 1 and 1 <= steps.count("test") <= 3
+    assert steps.count("serve") == 1, "setup started the tuned server again"
+    config = load_config()
+    assert config["optimized"]["workload"] == "coding"
+    assert config["models"][0]["name"] == CODER
+    assert config["router"]["type"] == "litellm"
+    # A later run asks nothing and keeps it.
+    fresh.log.clear()
+    result = _setup()
+    assert result.exit_code == 0, result.output
+    assert "Number or name" not in result.output
+    assert not {"stop", "serve", "test"} & {s.split(" ")[0] for s in fresh.log}
+
+
+# FS-013.6.19
+def test_a_missed_goal_downloads_no_second_model(fresh: World) -> None:
+    fresh.speed = lambda args: (90, 3)
+    result = _setup("--yes", "--workload", "coding")
+    assert result.exit_code == 0, result.output
+    steps = [s.split(" ")[0] for s in fresh.log]
+    assert steps.count("download") == 1 and steps.count("test") <= 3
+    assert "Misses a goal" in result.output
+    assert "`relaylm optimize` compares more models" in result.output
+
+
+# FS-013.6.19
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--yes"],
+        ["--models", "Qwen/Qwen3-4B"],
+        ["--backend", "llamacpp"],
+        ["--max-model-len", "16384"],
+    ],
+)
+def test_options_that_skip_the_questions(
+    fresh: World, args: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    result = _setup(*args)
+    assert result.exit_code == 0, result.output
+    assert "Number or name" not in result.output
+    assert "optimized" not in load_config()
+    assert not any(s.startswith("test") for s in fresh.log)
+
+
+def test_without_a_terminal_nothing_is_asked(
+    fresh: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("relaylm.cli.optimize._interactive", lambda: False)
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    result = _setup()
+    assert result.exit_code == 0 and "Number or name" not in result.output
+
+
+# FS-013.6.19
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (["--workload", "chat", "--models", "x"], "relaylm optimize --model"),
+        (["--workload", "chat", "--backend", "vllm"], "relaylm optimize --model"),
+        (["--workload", "chat", "--max-model-len", "9"], "relaylm optimize --model"),
+        (["--workload", "chat", "--team"], "relaylm optimize --model"),
+        (["--workload", "poetry"], "coding, chat"),
+        (["--workload", "chat", "--objective", "best"], "balanced, quality, speed"),
+        (["--yes", "--objective", "speed"], "--workload"),
+    ],
+)
+def test_setup_refuses_what_does_not_go_together(
+    fresh: World, args: list[str], says: str
+) -> None:
+    result = _setup(*args)
+    assert result.exit_code == 2 and says in result.output, result.output
+    assert fresh.log == []
+
+
+# FS-013.6.19
+def test_setup_goes_on_when_no_step_works(fresh: World) -> None:
+
+    def broken(args: list[str]) -> tuple[float, float]:
+        raise RuntimeError("no answer")
+
+    fresh.speed = broken
+    result = _setup("--yes", "--workload", "chat")
+    assert result.exit_code == 0, result.output
+    assert "picks a model by itself" in result.output
+    assert "optimized" not in load_config()
+    assert len(fresh.running) == 1
+
+
+# FS-013.6.19
+def test_a_workload_on_a_later_setup_chooses_again(world: World) -> None:
+    result = _setup("--yes", "--workload", "chat", "--objective", "speed")
+    assert result.exit_code == 0, result.output
+    profile = load_config()["optimized"]
+    assert (profile["workload"], profile["objective"]) == ("chat", "speed")
+    assert "stop old" in world.log
+
+
+def test_ctrl_c_in_setups_tests_brings_the_old_server_back(world: World) -> None:
+    before = load_config()
+    world.fail = {"measure": KeyboardInterrupt()}
+    assert _setup("--yes", "--workload", "chat").exit_code != 0
+    _unchanged(world, before)

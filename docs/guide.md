@@ -230,6 +230,23 @@ RelayLM auto-detects the available runtime. Podman is preferred when both are pr
 
 ## Basic Setup
 
+### First Setup
+
+```bash
+relaylm setup
+```
+
+The first time, it asks what you will use the model for (coding, chat,
+translation, medical texts and so on) and what matters most: `balanced`, `quality`
+or `speed`. It then picks the model that ranks first for that on your hardware,
+downloads it after your yes, tests up to three engine settings, keeps the best and
+does the steps below. Expect some minutes on top of the download. If no setting
+works, setup picks a model by itself, as with `--yes`.
+
+Later runs ask nothing and keep that model. `relaylm setup --workload translation`
+chooses again; `relaylm optimize` compares several models (see
+[Optimize for What You Do](#optimize-for-what-you-do)).
+
 ### Default Setup
 
 ```bash
@@ -325,6 +342,8 @@ relaylm setup [OPTIONS]
 | `--yes` / `--non-interactive` | Auto-accept all prompts |
 | `--runtime TEXT` | Force container runtime: `podman` or `docker` (default: the last setup's, if it works, then Podman). `none`, on Windows only: run the servers as Windows processes, without containers |
 | `--backend TEXT` | Model server for this run: `vllm` or `llamacpp`, whatever the GPU's size. Not remembered. See [Backends](#backends) |
+| `--workload TEXT` | Choose and tune one model for this use, without the question. For the names, see [Optimize for What You Do](#optimize-for-what-you-do). Not with `--models`, `--backend`, `--max-model-len` or `--team` |
+| `--objective TEXT` | With a workload: `balanced` (default), `quality` or `speed` |
 | `--port INTEGER` | vLLM port (default: the last setup's, else 8000) |
 | `--router TEXT` | Prompt router: `litellm` (default) or `none` |
 | `--router-port INTEGER` | Prompt router port (default: the last setup's, else 4000) |
@@ -510,7 +529,7 @@ again to apply the new key.
 This section describes vLLM (GPUs with 24 GB or more). For llama.cpp, see
 [Backends](#backends).
 
-When you run `relaylm setup` without `--models`, RelayLM picks a model
+When you run `relaylm setup` without `--models` or a workload, RelayLM picks a model
 that actually fits your hardware:
 
 1. **Measures free VRAM** via `nvidia-smi` (not just total — what's
