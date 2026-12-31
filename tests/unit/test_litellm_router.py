@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -593,3 +594,35 @@ def test_a_failed_download_keeps_the_old_router(mgr: litellm.LiteLLMManager) -> 
     ):
         mgr.reconcile({"model_list": []}, {})
     rm.assert_not_called()
+
+
+# FS-013.6.18
+class TestLocalOnly:
+    @staticmethod
+    def _config(value: object = True, **kw: Any) -> dict[str, Any]:
+        config = {
+            "providers": {"anthropic": {"enabled": True}, "openai": {"enabled": True}},
+            "routing": {"local_only": value, **kw},
+        }
+        with patch.object(litellm, "get_key", return_value="k"):
+            return litellm.router_inputs("Qwen/Qwen3-4B", config, 16384)[0]
+
+    @pytest.mark.parametrize("value", [True, "yes", None])
+    def test_auto_has_no_way_to_the_cloud(self, value: object) -> None:
+        cfg = self._config(value, local_tiers=[], complex_keywords=["urgent"])
+        auto = next(m for m in cfg["model_list"] if m["model_name"] == "relaylm-auto")
+        used = json.dumps([auto, cfg["router_settings"]])
+        assert "anthropic" not in used and "openai" not in used
+        assert cfg["router_settings"] == {"enable_pre_call_checks": True}
+        assert not litellm.auto_uses_cloud(cfg)
+        # By their own names they still work.
+        assert litellm.cloud_models(cfg) == ["anthropic", "openai"]
+
+    def test_off_changes_nothing(self) -> None:
+        cfg = self._config(False)
+        assert litellm.auto_uses_cloud(cfg)
+        assert cfg["router_settings"]["fallbacks"]
+
+    def test_the_routing_line_says_so(self) -> None:
+        line = litellm.routing_line(self._config())
+        assert line is not None and "stays on this machine" in line

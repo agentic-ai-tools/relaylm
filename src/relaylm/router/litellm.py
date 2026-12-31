@@ -130,6 +130,7 @@ def build_litellm_config(
     team: bool = False,
     local_tiers: Sequence[str] = ("SIMPLE", "MEDIUM"),
     others: Sequence[InferenceEndpoint] = (),
+    local_only: bool = False,
 ) -> dict[str, Any]:
     """LiteLLM proxy config. `providers` holds only those with a usable key.
 
@@ -142,6 +143,9 @@ def build_litellm_config(
     With `context_tokens` (the local server's window), prompts too long for
     it are refused before they reach it; `relaylm-auto` sends those to the
     cloud instead.
+
+    `local_only`: `relaylm-auto` never uses a cloud model, not even as a
+    fallback; those stay reachable by their own names (FS-013.3.44).
     """
     local: dict[str, Any] = {
         "litellm_params": {
@@ -172,6 +176,8 @@ def build_litellm_config(
             other = {"model": f"hosted_vllm/{ep.model_id}", "api_base": ep.router_url}
             model_list.append({"model_name": ep.model, "litellm_params": other})
 
+    if local_only:
+        clouds = []
     cloud = clouds[0] if clouds else None
     easy = LOCAL_MODEL
     router_settings: dict[str, Any] = {}
@@ -239,6 +245,25 @@ def _usable_providers(config: dict[str, Any]) -> dict[str, tuple[dict[str, Any],
     return out
 
 
+def is_local_only(config: dict[str, Any]) -> bool:
+    """Whether `relaylm-auto` must keep prompts on this machine. A value that is
+    neither true nor false counts as true: a typo must not send prompts away."""
+    return (config.get("routing") or {}).get("local_only", False) is not False
+
+
+def auto_uses_cloud(litellm_config: dict[str, Any]) -> bool:
+    """Whether `relaylm-auto` can send a prompt to a cloud model."""
+    clouds = cloud_models(litellm_config)
+    auto = next(
+        m for m in litellm_config["model_list"] if m["model_name"] == AUTO_MODEL
+    )
+    tiers = auto["litellm_params"]["complexity_router_config"]["tiers"]
+    fallbacks = litellm_config.get("router_settings", {}).get("fallbacks")
+    return bool(clouds) and (
+        bool(fallbacks) or not {*clouds}.isdisjoint(tiers.values())
+    )
+
+
 def has_cloud_provider(config: dict[str, Any]) -> bool:
     return bool(_usable_providers(config))
 
@@ -279,6 +304,7 @@ def router_inputs(
         team=config.get("mode") == "team",
         local_tiers=resolve_local_tiers(config, params_b, on_gpu, predicted_tok_s),
         others=others,
+        local_only=is_local_only(config),
     )
     return cfg, env
 
@@ -289,6 +315,11 @@ def routing_line(litellm_config: dict[str, Any]) -> str | None:
     clouds = cloud_models(litellm_config)
     if not clouds:
         return None
+    if not auto_uses_cloud(litellm_config):
+        return (
+            f"Routing: {AUTO_MODEL} stays on this machine; {', '.join(clouds)} only "
+            "for who asks for it by name"
+        )
     auto = next(
         m for m in litellm_config["model_list"] if m["model_name"] == AUTO_MODEL
     )
