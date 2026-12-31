@@ -141,6 +141,15 @@ def _gguf_file(args: list[str]) -> str | None:
     return None
 
 
+def _measured_gpu_gb() -> float | None:
+    """What the server of `relaylm optimize` holds: llama.cpp chose what went on
+    the GPU, so only the measurement tells."""
+    config = load_config()
+    measured = (config.get("optimized") or {}).get("measured") or {}
+    kept = next(iter(config.get("models") or []), {})  # after `--reset`
+    return measured.get("peak_gpu_gb") or kept.get("gpu_gb")
+
+
 def _clamp(x: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, x))
 
@@ -550,9 +559,7 @@ class VLLMManager:
                     i = args.index("--gpu-memory-utilization")
                     return float(args[i + 1]) * total_vram_gb
                 if "-m" in args and total_vram_gb and "-ngl" not in args:
-                    # llama.cpp chose what went on the GPU: as it was measured.
-                    saved = load_config().get("optimized") or {}
-                    return (saved.get("measured") or {}).get("peak_gpu_gb")
+                    return _measured_gpu_gb()
                 if file and spec and spec.gguf is not None:
                     cache = KV_CACHE
                     if "-ctk" in args:

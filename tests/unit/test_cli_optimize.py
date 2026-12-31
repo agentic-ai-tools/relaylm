@@ -21,6 +21,7 @@ from relaylm.models import download
 from relaylm.providers.keychain import store_key
 
 CODER = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+PEAK_GB = 5.5
 URL = "http://127.0.0.1:8000/v1"
 OLD_ARGS = ["--hf-file", "Qwen3-4B-Q4_K_M.gguf", "-c", "16384", "-ctk", "q8_0"]
 
@@ -162,6 +163,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         return BenchResult("m", ttft, tps, "server_timings", tokens, (tps,) * 3)
 
     monkeypatch.setattr("relaylm.ami.bench.run", bench)
+    monkeypatch.setattr("relaylm.cli.optimize._PeakMemory.gb", PEAK_GB)
     monkeypatch.setattr(
         "relaylm.ami.backends.base.probe_tool_calls", lambda url: w.tools
     )
@@ -511,6 +513,9 @@ class TestSetupWithTheProfile:
         result = _optimize("--reset")
         assert result.exit_code == 0 and world.running == servers
         assert "optimized" not in load_config()
+        # What it holds stays known, so that `setup` does not pick too small.
+        manager = vllm.VLLMManager("docker", 8000, "llamacpp", True)
+        assert manager.held_memory_gb(None, 8.0) == PEAK_GB
         assert self._setup().exit_code == 0
         (server,) = world.running.values()
         assert "Coder" not in str(server["args"])

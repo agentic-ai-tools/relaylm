@@ -40,9 +40,12 @@ def reset() -> None:
     from relaylm.config.loader import load_config, save_config
 
     config = load_config()
-    if config.pop(saved.KEY, None) is None:
+    if (gone := config.pop(saved.KEY, None)) is None:
         typer.echo("There is no saved configuration.")
         return
+    # Its server may still run: the next `setup` must know what it holds.
+    if (gb := (gone.get("measured") or {}).get("peak_gpu_gb")) and config.get("models"):
+        config["models"][0]["gpu_gb"] = gb
     create_backup()
     save_config(config)
     typer.echo(
