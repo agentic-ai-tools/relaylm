@@ -102,6 +102,7 @@ class Candidate:
     tps: float | None  # estimated; None: unknown
     on_disk: bool = False
     made_for: bool = False
+    ours: bool = False  # made for the workload, and in RelayLM's own list
     f16_fits: bool = False  # with an f16 KV cache, in the same place
     fewer_threads: bool = False  # part of it runs on more cores than THREADS
 
@@ -122,10 +123,12 @@ class Candidate:
         return spec.gguf_gb if self.backend == "llamacpp" else spec.weights_gb
 
     @property
-    def quality(self) -> tuple[float, float]:
-        """Ranked by size: parameters, then bits per weight (FS-013.3.9)."""
+    def quality(self) -> tuple[bool, float, float]:
+        """Our own model for the workload, then by size: parameters, then bits
+        per weight (FS-013.3.9)."""
         params = self.spec.params_b
-        return params * (_MADE_FOR if self.made_for else 1), self.size_gb * 8 / params
+        counted = params * (_MADE_FOR if self.made_for else 1)
+        return self.ours, counted, self.size_gb * 8 / params
 
 
 @dataclass(frozen=True)
@@ -234,7 +237,8 @@ def candidates(
     search found for this workload."""
     found = []
     for spec in specs:
-        made = spec.coding and workload.tools or spec.name in made_for
+        ours = spec.coding and workload.tools
+        made = ours or spec.name in made_for
         builds: list[tuple[ModelSpec, Backend]] = [
             (spec.with_file(f), "llamacpp") for f in spec.gguf_files
         ]
@@ -247,7 +251,7 @@ def candidates(
             c = _fitting(build, backend, topo, workload, (histories or {}).get(backend))
             if c is None:
                 continue
-            c = replace(c, made_for=made)
+            c = replace(c, made_for=made, ours=ours)
             c = replace(c, on_disk=on_disk(c))
             if backend == engines[0] or only_gguf or c.on_disk:
                 found.append(c)

@@ -140,6 +140,28 @@ class TestChoose:
         twice = replace(plain, spec=replace(plain.spec, params_b=61.0))
         assert replace(coder, made_for=True).quality < twice.quality
 
+    def test_our_own_model_for_the_workload_goes_before_found_ones(self) -> None:
+        coder = find(CODER)
+        assert coder is not None
+        found = replace(coder, name="someone/Big-35B-GGUF", params_b=35.5, coding=False)
+
+        def first(workload: str, *specs) -> str:
+            cands = opt.candidates(
+                specs, _topo(BIG), W[workload], ["llamacpp"],
+                on_disk=lambda c: False, made_for={found.name},
+            )  # fmt: skip
+            results = [_res(c) for c in cands]
+            best = opt.choose(results, W[workload], "balanced")
+            order = opt.shortlist(cands, W[workload], "balanced")
+            assert best and best.candidate.spec.name == order[0].spec.name
+            return order[0].spec.name
+
+        assert first("coding", coder, found) == CODER
+        assert first("research", coder, found) == found.name
+        # Without ours, a found one still goes before a general one.
+        general = find("Qwen/Qwen3-30B-A3B")
+        assert general and first("coding", general, found) == found.name
+
 
 # FS-013.6.3
 class TestCandidates:
