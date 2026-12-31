@@ -211,6 +211,7 @@ This shapes the design:
 - **FS-013.3.40** The list of publishers is in the source: `Qwen`, `google`, `tencent`, `ibm-granite`, `ggml-org`, `unsloth` and `bartowski`. It is the publisher of the files that counts. When the model was made by someone else, the question before the download names them (user decision).
 - **FS-013.3.41** A model that the search finds is a candidate only when all of this holds, checked before any download:
   - It has a GGUF file of 4 bits or more, a chat template, and a context length of at least the workload's.
+  - For `coding`, its chat template mentions tools. Without that, it could never win (FS-013.3.25).
   - The pinned llama.cpp knows its architecture, and the Hub's task for it, if set, is one that answers in text.
   - It is not a merge of several models, and it is open to download without a license step.
   - It is not marked as uncensored, by a word such as `uncensored`, `abliterated`, `heretic` or `decensored` in its name or tags. For `red-teaming` such models are candidates and are labeled `uncensored`; downloading one needs a confirmation of its own, which `--yes` does not give: with `--yes` they are left out (user decision).
@@ -353,7 +354,7 @@ None.
 - 2026-12-30: the first `setup` asks for workload and objective; eight more workloads; the search on Hugging Face (FS-013.3.38 to FS-013.3.41); agents and private data (FS-013.3.42 to FS-013.3.44); no default workload.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
-- 2026-12-31, from the test on a rented RTX 4090 (24 GB RAM, i7-14700K as a virtual machine with 26 cores): a 33 GB model split between GPU and RAM ran at 3 to 6 tokens/s with llama.cpp's 26 threads and at 52 to 61 with 8 or 13. One such test took the whole 15 minutes, and its result won. FS-013.3.14 therefore tries 8 threads, and FS-013.3.24 also stops early on a slow reply.
+- 2026-12-31, from the test on a rented RTX 4090 (24 GB RAM, i7-14700K as a virtual machine with 26 cores): a 33 GB model split between GPU and RAM ran at 3 to 6 tokens/s with llama.cpp's 26 threads and at 52 to 61 with 8 or 13. One such test took the whole 15 minutes, and its result won. FS-013.3.14 therefore tries 8 threads, and FS-013.3.24 also stops early on a slow reply. For `coding`, the search had put a model without tool calls first; FS-013.3.41 now leaves those out before the download.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
 - 2026-12-30, from the build of the search: how the maker is worded (FS-013.3.41).
 - 2026-12-30, from the build: a model gets 16,384 tokens also when it is too slow at 32,768 (FS-013.3.5); registry models with GGUF files only run on llama.cpp on every machine (FS-013.3.12); files on disk are tested only when they can still win (FS-013.3.13).

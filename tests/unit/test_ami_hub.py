@@ -155,6 +155,13 @@ def test_reasons_to_leave_a_model_out(
         search()
 
 
+def test_coding_needs_a_chat_template_that_knows_tools() -> None:
+    plain, tools = model(), model(gguf={"chat_template": "{% if tools %}"})
+    assert "tool" in (hub.refusal(plain, "coding", 16384) or "")
+    assert hub.refusal(plain, "translation", 16384) is None
+    assert hub.refusal(tools, "coding", 16384) is None
+
+
 def test_the_maker_is_what_the_card_says_or_not_stated(web: Hub) -> None:
     # A card may name the model it was trained from, so "made by" would mislead.
     web.models = {
