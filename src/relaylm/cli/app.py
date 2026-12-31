@@ -441,6 +441,11 @@ def _start_router(
         saved["local_tok_s_for"] = main.host_url
     if line := litellm.routing_line(litellm_config):
         typer.echo(line)
+    if litellm.is_local_only(config):
+        typer.echo(
+            "Local only: relaylm-auto sends no prompt to a cloud provider. "
+            "`relaylm setup --no-local-only` lifts it."
+        )
     return mgr.endpoint_url, saved
 
 
@@ -552,10 +557,10 @@ def _windows(
 ) -> dict[str, int]:
     """Context windows to save under ``router`` for a running router."""
     from relaylm.models.selector import MIN_CONTEXT_TOKENS
-    from relaylm.router.litellm import cloud_models, cloud_window
+    from relaylm.router.litellm import auto_uses_cloud, cloud_models, cloud_window
 
     local = context or MIN_CONTEXT_TOKENS
-    clouds = cloud_models(litellm_config)
+    clouds = cloud_models(litellm_config) if auto_uses_cloud(litellm_config) else []
     auto = cloud_window(url, env["LITELLM_MASTER_KEY"], clouds) if clouds else local
     return {"context": local, "auto_context": auto}
 
@@ -718,6 +723,13 @@ def setup(
         help="With --team: address LiteLLM listens on (default: the last team "
         "setup's, else 0.0.0.0). vLLM stays on localhost.",
     ),
+    local_only: bool | None = typer.Option(
+        None,
+        "--local-only/--no-local-only",
+        help="Keep the prompts of relaylm-auto on this machine, also when the local "
+        "model is down or the prompt is too long (default: as saved, else off). "
+        "A cloud model asked for by name still works.",
+    ),
     no_colibri: bool = typer.Option(
         False,
         "--no-colibri",
@@ -740,6 +752,7 @@ def setup(
         team=team,
         native=native,
         bind=bind,
+        local_only=local_only,
     )
     if sys.platform != "win32" or team:
         return
@@ -1190,6 +1203,7 @@ def _run_setup(
     native: bool = False,
     bind: str | None = None,
     agents: bool = True,
+    local_only: bool | None = None,
 ) -> None:
     """`relaylm setup`. Ports, runtime and bind address not given are the last
     setup's. `agents=False`: leave the coding agents' config alone (FR-001)."""
@@ -1218,6 +1232,7 @@ def _run_setup(
         ROUTER_PORT,
         ROUTERS,
         has_cloud_provider,
+        is_local_only,
         num_workers,
     )
 
@@ -1265,6 +1280,11 @@ def _run_setup(
             )
             raise typer.Exit(code=2)
         _check_routing(last)
+    if local_only is not None and local_only != is_local_only(last):
+        # Saved before any server starts, so that no router is built without it.
+        create_backup()
+        last.setdefault("routing", {})["local_only"] = local_only
+        save_config(last)
     if native:
         from relaylm import native as native_mod
 
@@ -1382,11 +1402,12 @@ def _run_setup(
         # Shared users get the full context the vLLM cap allows.
         contexts = [TEAM_MIN_CONTEXT_TOKENS]
     elif max_model_len is None and (
-        router == "none" or not has_cloud_provider(load_config())
+        router == "none" or is_local_only(last) or not has_cloud_provider(last)
     ):
         contexts.insert(0, LOCAL_ONLY_CONTEXT_TOKENS)
         typer.echo(
-            "No cloud provider: aiming for a "
+            f"{'Local only' if is_local_only(last) else 'No cloud provider'}: aiming "
+            "for a "
             f"{LOCAL_ONLY_CONTEXT_TOKENS // 1024}k context if it fits, so agents "
             "have room to edit code."
         )

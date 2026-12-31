@@ -1064,6 +1064,19 @@ differently from the model: about 11k tokens at a 16k context. Below an
 agent's session therefore starts locally and moves to the cloud as it
 grows.
 
+#### Local only
+
+`relaylm setup --local-only` keeps every prompt of `relaylm-auto` on this
+machine, for work with private data. No tier and no fallback then uses the
+cloud: a prompt that is too long, or that comes while the local model is down,
+gets an error instead. Each setup prints that it is on, and it stays on until
+`relaylm setup --no-local-only`.
+
+- It covers `relaylm-auto`. An agent that asks for `anthropic` or `openai` by
+  name still sends its prompts there.
+- RelayLM 0.7 and older do not know the setting. Before you go back to one of
+  them, remove the provider with `relaylm providers remove`.
+
 The router serves these model names:
 
 - `relaylm-auto`: automatic routing (use this in your agent)

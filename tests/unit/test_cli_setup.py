@@ -1,3 +1,4 @@
+import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -1218,3 +1219,34 @@ def test_vllm_does_not_keep_a_model_that_only_fits_as_gguf(
     result, _ = _run(["--backend", "vllm"], manager, hw=hw, cloud=True)
     assert result.exit_code == 0, result.output
     assert manager.reconcile.call_args.kwargs["specs"][0].name == "Qwen/Qwen3-4B-AWQ"
+
+
+# FS-013.6.18
+def test_local_only_is_saved_before_the_router_and_stays(fs001_config: None) -> None:
+    def names(spy: Any) -> str:
+        cfg = spy.call_args.args[0]
+        auto = next(m for m in cfg["model_list"] if m["model_name"] == "relaylm-auto")
+        return json.dumps([auto, cfg["router_settings"]])
+
+    save_config({"providers": GPU_14B_CONFIG["providers"]})
+    router = _router()
+    result, _ = _run(["--local-only"], _manager(), router=router, cloud=True)
+    assert result.exit_code == 0, result.output
+    assert "Local only: relaylm-auto sends no prompt" in result.output
+    assert "Local only: aiming for a 32k context" in result.output
+    assert "anthropic" not in names(router.reconcile)
+    saved = load_config()
+    assert saved["routing"]["local_only"] is True
+    # What relaylm-auto takes is what the local model takes.
+    assert saved["router"]["auto_context"] == 16384
+
+    router = _router()
+    result, _ = _run([], _manager(), router=router, cloud=True)
+    assert "Local only:" in result.output
+    assert "anthropic" not in names(router.reconcile)
+
+    router = _router()
+    result, _ = _run(["--no-local-only"], _manager(), router=router, cloud=True)
+    assert "Local only:" not in result.output
+    assert "anthropic" in names(router.reconcile)
+    assert load_config()["routing"]["local_only"] is False
