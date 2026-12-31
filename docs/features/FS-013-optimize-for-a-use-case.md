@@ -341,7 +341,7 @@ To confirm during the build:
 - ~~That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`.~~ It does (2026-12-30, Q4_K_M, RTX 3060 Ti): five of five probes, and a conversation that reads, edits and runs.
 - ~~Which of the found models' architectures llama.cpp `b13043` knows.~~ The list from its source is next to the pin in `engines.py`; `hunyuan-dense` and `hy_v3` (Tencent) are in it.
 - That a publisher and tag filter finds something useful. Tried on 2026-12-30: good for `coding`, `translation` and `clinical`; a few models for `evaluation`, `red-teaming`, `financial`, `research` and `education`, mostly repackaged by `bartowski`; none for `summarization`, which then uses the registry.
-- How `--fit` behaves inside a container. It was measured as a Windows process.
+- ~~How `--fit` behaves inside a container.~~ As it does outside one (2026-12-31, RTX 4090, Docker): it filled 22.4 of 24 GB and left the rest in RAM. The number of threads was the problem there, see FS-013.3.14.
 
 ## 9. Deprecations
 
@@ -354,6 +354,7 @@ None.
 - 2026-12-30: the first `setup` asks for workload and objective; eight more workloads; the search on Hugging Face (FS-013.3.38 to FS-013.3.41); agents and private data (FS-013.3.42 to FS-013.3.44); no default workload.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
+- 2026-12-31: checks by hand on the rented RTX 4090, Ubuntu 22.04 with Docker. FS-013.6.16 passes: `optimize --workload coding --model qwen3-14b` tested Qwen3-14B-AWQ on vLLM (84.6 tokens/s, first token 1.2 s for 8,000 tokens), and `setup` reused the server. Ctrl-C brought the same vLLM server back in under 30 s. `translation` chose Hy-MT3-30B-A3B Q8_0 (69.4 tokens/s), and `coding` over all models Salience-1.5-Pro Q8_0 (80.2 tokens/s, tool calls work); both are split between GPU and RAM. After `--reset`, `setup` went back to vLLM.
 - 2026-12-31, from the test on a rented RTX 4090 (24 GB RAM, i7-14700K as a virtual machine with 26 cores): a 33 GB model split between GPU and RAM ran at 3 to 6 tokens/s with llama.cpp's 26 threads and at 52 to 61 with 8 or 13. One such test took the whole 15 minutes, and its result won. FS-013.3.14 therefore tries 8 threads, and FS-013.3.24 also stops early on a slow reply. For `coding`, the search had put a model without tool calls first; FS-013.3.41 now leaves those out before the download.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
 - 2026-12-30, from the build of the first `setup`: when it does not tune, and no token question afterwards (FS-013.3.47); `cloud setup` never asks for a workload.
