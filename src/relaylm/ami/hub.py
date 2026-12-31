@@ -244,7 +244,7 @@ def _spec(
         )
     return ModelSpec(
         name=repo,
-        params_b=arch.total_params_b,
+        params_b=round(arch.total_params_b, 2),
         hidden_size=arch.hidden_size,
         num_layers=arch.num_layers,
         gguf=f"{repo}/{files[0].name}",

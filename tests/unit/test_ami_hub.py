@@ -116,7 +116,7 @@ def test_a_found_model_has_what_the_sizing_needs(web: Hub) -> None:
     assert spec.gguf_commit == SHA and spec.gguf_files[0].sha256 == HASH
     assert [f.size for f in spec.gguf_files] == [1133080512, 1908528288]
     assert (spec.num_layers, spec.hidden_size, spec.kv_dim) == (32, 2048, 512)
-    assert spec.params_b == pytest.approx(1.79, abs=0.01) and not spec.auto
+    assert spec.params_b == 1.79 and not spec.auto
     # No token, and nothing but the search itself.
     assert all(
         not r.get_header("Authorization") and "hf_secret" not in r.full_url
