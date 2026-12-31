@@ -174,16 +174,19 @@ def run(
     timeout: float = 600,
     prompts: Sequence[str] | None = None,
     give_up_s: float = math.inf,
+    give_up_tps: float = 0.0,
 ) -> BenchResult:
     """Median time to first token and decode speed over the prompts (the fixed
     ones by default) that could be timed; `UnmeasurableError` when none could.
-    The rest is not sent once a first token took longer than `give_up_s`."""
+    The rest is not sent once a first token took longer than `give_up_s`, or a
+    reply came slower than `give_up_tps`."""
     try:
         model = str(_json(f"{url}/models")["data"][0]["id"])
         found = []
         for prompt in PROMPTS if prompts is None else prompts:
             found.append(_one(url, model, prompt, tokens, timeout))
-            if (last := found[-1]) and last[0] > give_up_s:
+            last = found[-1]
+            if last and (last[0] > give_up_s or last[1] < give_up_tps):
                 break
     except (
         OSError,

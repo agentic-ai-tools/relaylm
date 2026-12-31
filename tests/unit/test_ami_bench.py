@@ -384,8 +384,9 @@ def test_given_prompts_are_sent_instead_of_the_fixed_ones():
 
 
 # FS-013.6.7
-def test_a_slow_first_token_ends_the_benchmark():
-    result, seen = measure({"give_up_s": 0.1}, tokens=8, first_s=0.3, decode_s=0.4)
+@pytest.mark.parametrize("limit", [{"give_up_s": 0.1}, {"give_up_tps": 1000}])
+def test_a_reply_far_too_slow_ends_the_benchmark(limit):
+    result, seen = measure(limit, tokens=8, first_s=0.3, decode_s=0.4)
     assert len(seen) == 1 and result.confidence != "High"
 
 
