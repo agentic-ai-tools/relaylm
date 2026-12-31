@@ -83,4 +83,4 @@ def _registry(spec: ModelSpec) -> ModelArchitecture:
 
 
 def candidates() -> list[ModelArchitecture]:
-    return [_registry(s) for s in REGISTRY] + list(OUT_OF_CORE)
+    return [_registry(s) for s in REGISTRY if s.auto] + list(OUT_OF_CORE)

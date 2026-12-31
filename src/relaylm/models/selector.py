@@ -91,6 +91,8 @@ def select_model(
         REGISTRY, key=lambda s: (s.params_b, s.bytes_per_param), reverse=True
     )
     for spec in candidates:
+        if not spec.auto:
+            continue
         if spec.min_ram_gb > hardware.ram_gb or tool_parser(spec.name) is None:
             continue
         if no_awq and spec.quant == "awq":
@@ -110,7 +112,7 @@ def _select_gguf(
     budget_gb = free_gb * SAFETY_MARGIN
     candidates = sorted(REGISTRY, key=lambda s: s.params_b, reverse=True)
     for spec in candidates:
-        if spec.gguf is None:
+        if spec.gguf is None or not spec.auto:
             continue
         # shortcut: 1B params per logical core keeps CPU prompt reading
         # bearable; replace with a measured tokens/s probe if it misjudges.

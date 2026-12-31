@@ -232,6 +232,9 @@ To add a new model:
      model card if uncertain).
    - Default dtype → `dtype` (`fp16` for most chat models; `bf16` for
      some Llama/Qwen variants).
+   - For a GGUF build: the sizes, SHA-256 and commit of its Q4_K_M, Q5_K_M,
+     Q6_K and Q8_0 files → `gguf_files` and `gguf_commit`, from
+     `https://huggingface.co/api/models/<repo>/tree/main`.
 3. **Append a `ModelSpec(...)`** to the `REGISTRY` tuple. Ordering
    doesn't matter for correctness, but keep entries grouped by family
    for readability.

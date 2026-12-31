@@ -1,7 +1,10 @@
+import pytest
+
 from relaylm.hardware.detector import HardwareProfile
 from relaylm.models.registry import REGISTRY, ModelSpec
 from relaylm.models.registry import find as find_spec
 from relaylm.models.selector import (
+    Backend,
     pick_backend,
     resolve_specs,
     select_model,
@@ -153,6 +156,18 @@ class TestSelectGguf:
             hp = _hardware(free_vram=free, total_vram=12.0)
             chosen = select_model(hp, backend="llamacpp")
             assert chosen is not None and chosen.name == name
+
+    # FS-013.6.10
+    @pytest.mark.parametrize("backend", ["vllm", "llamacpp"])
+    def test_the_30b_moe_models_are_never_picked(self, backend: Backend) -> None:
+        # 96 GB would hold them in any precision.
+        asked: list[str] = []
+        select_model(
+            _hardware(free_vram=96.0, total_vram=96.0),
+            backend=backend,
+            is_available=lambda s: asked.append(s.name) or False,
+        )
+        assert asked and not [n for n in asked if "A3B" in n]
 
     def test_only_gguf_models(self) -> None:
         seen: list[str] = []
