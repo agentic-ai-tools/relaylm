@@ -371,6 +371,7 @@ def _free_port() -> int:
 def _in_words(c: opt.Candidate, s: opt.Settings) -> str:
     extra = [f"microbatch {s.ubatch:,}"] if s.ubatch else []
     extra += [f"{s.kv_cache} KV cache"] if s.kv_cache else []
+    extra += [f"{s.threads} threads"] if s.threads else []
     engine = "llama.cpp" if c.backend == "llamacpp" else "vLLM"
     return ", ".join([f"{c.label} on {engine}", *extra])
 
@@ -420,6 +421,7 @@ class _Bench:
                     _REQUEST_S,
                     self.prompts,
                     give_up_s=2 * w.ttft_s,
+                    give_up_tps=w.tps / 2,
                 )
                 if c.label not in self.tools:
                     self.tools[c.label] = probe_tool_calls(manager.endpoint_url)
@@ -743,6 +745,8 @@ def _summary(
             ("KV cache", r.settings.kv_cache or KV_CACHE),
             ("Batch / microbatch", f"2,048 / {r.settings.ubatch or 512:,}"),
         ]
+        if r.settings.threads:
+            rows.append(("Processor threads", str(r.settings.threads)))
     rows += [
         ("Peak GPU memory" if gpu else "Memory", memory),
         (

@@ -41,6 +41,7 @@ def overrides(r: Result, model_file: str | None = None) -> VLLMOverrides:
         max_model_len=c.context,
         kv_cache=r.settings.kv_cache,
         ubatch=r.settings.ubatch,
+        threads=r.settings.threads,
         placed=c.placed or None,
         model_file=model_file,
     )
@@ -57,6 +58,7 @@ def dump(
         "context": c.context,
         "kv_cache": r.settings.kv_cache,
         "ubatch": r.settings.ubatch,
+        "threads": r.settings.threads,
         "placed": c.placed or None,
     }
     out: dict[str, Any] = {
@@ -101,6 +103,7 @@ def load(doc: Any) -> Profile | str:
             max_model_len=int(doc["context"]),
             kv_cache=doc.get("kv_cache"),
             ubatch=doc.get("ubatch"),
+            threads=doc.get("threads"),
             placed=doc.get("placed"),
         )
         title = f"{doc['workload']}, {doc['objective']}"

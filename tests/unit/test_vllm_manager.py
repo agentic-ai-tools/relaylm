@@ -707,6 +707,7 @@ class TestLlamaCpp:
         plain = args()
         assert "-ub" not in plain
         assert args(ubatch=2048) == [*plain[:-2], "-ub", "2048", *plain[-2:]]
+        assert args(threads=8) == [*plain[:-2], "-t", "8", *plain[-2:]]
         f16 = args(kv_cache="f16")
         assert f16[f16.index("-ctk") + 1] == f16[f16.index("-ctv") + 1] == "f16"
         # Without -ngl, llama.cpp's own --fit applies.
@@ -724,9 +725,14 @@ class TestLlamaCpp:
         assert signature() == plain
         given = [
             signature(**s)
-            for s in ({"ubatch": 2048}, {"kv_cache": "f16"}, {"placed": True})
+            for s in (
+                {"ubatch": 2048},
+                {"kv_cache": "f16"},
+                {"placed": True},
+                {"threads": 8},
+            )
         ]
-        assert len({plain, *given}) == 4
+        assert len({plain, *given}) == 5
 
     def test_rejects_model_without_gguf(self, primary_spec: ModelSpec) -> None:
         with pytest.raises(ValueError):

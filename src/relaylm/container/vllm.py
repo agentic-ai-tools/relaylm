@@ -113,6 +113,7 @@ class VLLMOverrides:
     # llama.cpp settings that `relaylm optimize` tries; None: as setup runs it.
     kv_cache: str | None = None  # its type, such as "f16"
     ubatch: int | None = None
+    threads: int | None = None
     # llama.cpp decides what goes on the GPU, for a model that does not fit.
     placed: bool | None = None
     # Its GGUF file, checked by RelayLM, as a path inside the model cache. None:
@@ -270,6 +271,8 @@ def build_llamacpp_args(
     ]  # fmt: skip
     if overrides.ubatch:
         args += ["-ub", str(overrides.ubatch)]
+    if overrides.threads:
+        args += ["-t", str(overrides.threads)]
     if gpu and not overrides.placed:
         args += ["-ngl", "999"]  # every layer on the GPU
     return ResolvedVLLMArgs(

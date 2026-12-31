@@ -156,7 +156,14 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     monkeypatch.setattr("relaylm.ami.profiler.profile_topology", lambda d: topo)
     monkeypatch.setattr("relaylm.ami.profiler.hardware_key", lambda d: topo.key)
 
-    def bench(url: str, tokens: int, timeout: float, prompts: Any, give_up_s: float):
+    def bench(
+        url: str,
+        tokens: int,
+        timeout: float,
+        prompts: Any,
+        give_up_s: float,
+        give_up_tps=0.0,
+    ):
         w.step("measure")
         (server,) = w.running.values()
         assert len(set(p[:5] for p in prompts)) == 3
@@ -266,7 +273,7 @@ def test_asks_for_the_workload_and_no_changes_nothing(
 
 # FS-013.6.5, FS-013.6.6, FS-013.6.9
 def test_the_winner_replaces_the_server(world: World) -> None:
-    world.speed = lambda args: (12, 24) if "-ub" in args else (60, 24)
+    world.speed = lambda args: (12 if "-ub" in args else 60, 24 if "-t" in args else 3)
     result = _optimize("--workload", "coding", "--model", "qwen-coder")
     assert result.exit_code == 0, result.output
     steps = [s.split(" ")[0] for s in world.log]
@@ -276,11 +283,13 @@ def test_the_winner_replaces_the_server(world: World) -> None:
     assert server["port"] == "8000" and server["alias"] == vllm.VLLM_ALIAS
     args = server["args"]
     assert args[args.index("-ub") + 1] == "2048" and "-ngl" not in args
+    assert args[args.index("-t") + 1] == "8"
     assert args[args.index("-m") + 1].startswith("/")
     saved = load_config()
     assert saved["models"][0]["name"] == CODER
     profile = saved["optimized"]
     assert profile["ubatch"] == 2048 and profile["placed"] is True
+    assert profile["threads"] == 8 and "threads:  8" in result.output
     assert profile["context"] == saved["router"]["context"] == 32768
     assert "agents 32768" in result.output
     assert str(Path.home()) not in json.dumps(profile)
