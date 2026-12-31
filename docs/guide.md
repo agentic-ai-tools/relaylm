@@ -894,9 +894,21 @@ unless [local only](#local-only) is on. If anything fails, or you press Ctrl-C,
 the server you had is started again. If the computer restarts during a test, run
 `relaylm setup`.
 
-**Downloads.** Only the most promising model is downloaded, up to about 30 GB. When
+**Downloads.** Only the most promising model is downloaded, after your yes. When
 it misses a goal, RelayLM asks before it downloads one more. Each file is
-checked against the SHA-256 in RelayLM's source before it is loaded.
+checked against its SHA-256 before it is loaded.
+
+**Models from Hugging Face.** Besides the models RelayLM knows, `optimize` looks
+on Hugging Face for ones made for your workload (not for `chat` and `documents`),
+among the files of `Qwen`, `google`, `tencent`, `ibm-granite`, `ggml-org`,
+`unsloth` and `bartowski`. The list shows the model it was made from, as its page says, who published
+the files, and its license, which you should read before you use it for work. The tags
+come from the uploaders; nobody checked that a model is good at what they say.
+For `coding`, Qwen3-Coder from RelayLM's own list goes before them where it runs well.
+The search sends only the tags and those names, without your token. Without a
+connection, `optimize` goes on with the models it knows. Models whose safeguards
+were removed are offered only for `red-teaming`, marked `uncensored`, and each needs
+your own yes: `--yes` leaves them out.
 
 **Afterwards** `relaylm setup` keeps the configuration. It picks by itself again
 when you pass `--models`, `--backend`, `--max-model-len` or `--team`, and when

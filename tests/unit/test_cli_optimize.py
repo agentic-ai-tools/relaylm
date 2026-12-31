@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 from typer.testing import CliRunner, Result
 
-from relaylm.ami import endpoints, telemetry
+from relaylm.ami import endpoints, hub, telemetry
 from relaylm.ami.bench import BenchResult
 from relaylm.ami.profiler import GpuInfo, Measure, MemoryTopology, StorageInfo
 from relaylm.cli.app import app
@@ -18,6 +18,7 @@ from relaylm.config.loader import CONFIG_DIR, load_config, save_config
 from relaylm.container import runtime, vllm
 from relaylm.hardware.detector import HardwareProfile
 from relaylm.models import download
+from relaylm.models.registry import GgufFile, ModelSpec
 from relaylm.providers.keychain import store_key
 
 CODER = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
@@ -179,6 +180,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
         download, "on_disk", lambda spec: spec.gguf_repo_file[1] in w.disk
     )
     monkeypatch.setattr(download, "fetch", w.fetch)
+
+    def offline(*a: Any, **k: Any) -> list[hub.Found]:
+        raise hub.HubError("Hugging Face did not answer (offline)")
+
+    monkeypatch.setattr(hub, "search", offline)
     monkeypatch.setattr(download, "free_bytes", lambda: 500 * 10**9)
     monkeypatch.setattr(
         download, "names", lambda s: [f"llama.cpp/x/{s.gguf_repo_file[1]}"]
@@ -616,3 +622,56 @@ class TestProcessMode:
             session.pause()
         session.restore()
         assert records["started"] == [] and records["alive"] == {"llamacpp-1-1"}
+
+
+def _found(name: str, uncensored: bool = False) -> hub.Found:
+    file = GgufFile(f"{name}-Q4_K_M.gguf", 5 * 10**9, "a" * 64)
+    spec = ModelSpec(
+        name=f"bartowski/{name}-GGUF", params_b=8.0, hidden_size=4096, num_layers=36,
+        gguf=f"bartowski/{name}-GGUF/{file.name}", gguf_gb=5.0, gguf_files=(file,),
+        gguf_commit="b" * 40, kv_dim=1024, auto=False,
+    )  # fmt: skip
+    return hub.Found(spec, "bartowski", "maker/x", "mit", "security", uncensored)
+
+
+# FS-013.6.17
+def test_without_the_hub_the_known_models_are_used(world: World) -> None:
+    result = _optimize("--workload", "coding")
+    assert result.exit_code == 0, result.output
+    assert "did not answer (offline). Going on with the models" in result.output
+    assert load_config()["models"][0]["name"] == CODER
+
+
+# FS-013.6.17
+def test_a_found_model_is_named_run_and_kept_by_setup(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hub, "search", lambda *a: [_found("Medic-8B")])
+    result = _optimize("--workload", "clinical", "--model", "medic")
+    assert result.exit_code == 0, result.output
+    assert "made from maker/x, files by bartowski, license mit, tagged" in result.output
+    config = load_config()
+    assert config["models"][0]["name"] == "bartowski/Medic-8B-GGUF"
+    assert config["optimized"]["spec"]["num_layers"] == 36
+    world.log.clear()
+    monkeypatch.setattr(hub, "search", lambda *a: 1 / 0)  # `setup` never searches
+    result = CliRunner().invoke(app, ["setup", "--yes", "--no-colibri"])
+    assert result.exit_code == 0, result.output
+    assert not {"stop", "serve", "end"} & {s.split(" ")[0] for s in world.log}
+    assert load_config()["models"][0]["name"] == "bartowski/Medic-8B-GGUF"
+
+
+# FS-013.6.17
+def test_uncensored_is_confirmed_by_itself_and_never_by_yes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hub, "search", lambda *a: [_found("Raw-8B", True)])
+    args = ("--workload", "red-teaming", "--model", "raw")
+    result = _optimize(*args)
+    assert result.exit_code == 2 and world.log == []
+    _tty(monkeypatch)
+    result = _optimize(*args, answers="n\n")
+    assert "is uncensored" in result.output and world.log == []
+    result = _optimize(*args, answers="y\ny\n")
+    assert result.exit_code == 0, result.output
+    assert load_config()["models"][0]["name"] == "bartowski/Raw-8B-GGUF"

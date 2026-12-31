@@ -8,7 +8,9 @@ FP16 is the assumed dtype unless the upstream model ships in a different
 precision.
 """
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import astuple, dataclass, replace
+from typing import Any
 
 # Per-element byte sizes for common dtypes (weights and KV cache assume
 # the same dtype unless the model card says otherwise).
@@ -475,6 +477,39 @@ def find(name: str) -> ModelSpec | None:
         if spec.name == name:
             return spec
     return None
+
+
+def dump_spec(spec: ModelSpec) -> dict[str, Any]:
+    """A model that is not in the registry, for config.yml (FS-013.3.30)."""
+    moe = spec.experts
+    return {
+        "params_b": spec.params_b,
+        "hidden_size": spec.hidden_size,
+        "num_layers": spec.num_layers,
+        "kv_dim": spec.kv_dim,
+        **({"experts": list(astuple(moe))} if moe else {}),
+    }
+
+
+def load_spec(name: str, doc: Mapping[str, Any]) -> ModelSpec:
+    """The model `optimize` saved as `doc`, with its one file. LookupError,
+    TypeError or ValueError when that is not all there."""
+    size, gguf = doc["spec"], doc["gguf"]
+    moe = size.get("experts")
+    file = GgufFile(str(gguf["file"]), int(gguf["size"]), str(gguf["sha256"]))
+    spec = ModelSpec(
+        name=name,
+        params_b=float(size["params_b"]),
+        hidden_size=int(size["hidden_size"]),
+        num_layers=int(size["num_layers"]),
+        kv_dim=int(size["kv_dim"]),
+        gguf=f"{gguf['repo']}/{file.name}",
+        gguf_files=(file,),
+        gguf_commit=str(gguf["commit"]),
+        experts=Experts(*moe) if moe else None,
+        auto=False,
+    )
+    return spec.with_file(file)
 
 
 def heuristic_spec(name: str) -> ModelSpec:

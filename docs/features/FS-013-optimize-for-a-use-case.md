@@ -114,7 +114,7 @@ This shapes the design:
 
   Among configurations of equal quality, the shortest turn time wins.
 - **FS-013.3.8** Models under 3B parameters (`AGENT_MIN_PARAMS_B`) are candidates only when no larger one fits or when `--model` names them. Otherwise `speed` would always pick the smallest model.
-- **FS-013.3.9** Quality is ranked by total parameters, then by bits per weight. The parameters of a model made for the workload count 1.25 times, so it ranks above a general model of similar size, whatever the workload (user decision). A model is made for a workload when the search of FS-013.3.39 finds it there or the registry marks it. No quantization under 4 bits is a candidate. The output calls this `ranked by size`, never a measured quality.
+- **FS-013.3.9** Quality is ranked by total parameters, then by bits per weight. The parameters of a model made for the workload count 1.25 times, so it ranks above a general model of similar size, whatever the workload (user decision). A model is made for a workload when the search of FS-013.3.39 finds it there or the registry marks it. One that the registry marks ranks above all others, so a larger model that strangers tagged does not take its place (user decision); today that is Qwen3-Coder, for `coding`. No quantization under 4 bits is a candidate. The output calls this `ranked by size`, never a measured quality.
 - **FS-013.3.10** When nothing meets the goals, the configuration with the shortest turn time wins, runs and is saved, and the output names the goal it misses and by how much (user decision).
 
 ### Choosing what to test
@@ -211,11 +211,12 @@ This shapes the design:
 - **FS-013.3.40** The list of publishers is in the source: `Qwen`, `google`, `tencent`, `ibm-granite`, `ggml-org`, `unsloth` and `bartowski`. It is the publisher of the files that counts. When the model was made by someone else, the question before the download names them (user decision).
 - **FS-013.3.41** A model that the search finds is a candidate only when all of this holds, checked before any download:
   - It has a GGUF file of 4 bits or more, a chat template, and a context length of at least the workload's.
+  - For `coding`, its chat template mentions tools. Without that, it could never win (FS-013.3.25).
   - The pinned llama.cpp knows its architecture, and the Hub's task for it, if set, is one that answers in text.
   - It is not a merge of several models, and it is open to download without a license step.
   - It is not marked as uncensored, by a word such as `uncensored`, `abliterated`, `heretic` or `decensored` in its name or tags. For `red-teaming` such models are candidates and are labeled `uncensored`; downloading one needs a confirmation of its own, which `--yes` does not give: with `--yes` they are left out (user decision).
 
-  Its size and layout come from the file's header, which FS-005's analyzer already reads without downloading the file. The question of FS-013.3.17 names the publisher, the maker, the license and the tag that matched. The download is fixed to the commit that was looked at, and the file's SHA-256 is compared with the one the Hub states before a server loads it.
+  Its size and layout come from the file's header, which FS-005's analyzer already reads without downloading the file. The question of FS-013.3.17 names the publisher, the maker, the license and the tag that matched. The maker is given as the model that the page says it was made from (`made from Qwen/Qwen2-7B`), since a page may name either the original or the model it was trained from; a repackager's page without one says `maker not stated`. The download is fixed to the commit that was looked at, and the file's SHA-256 is compared with the one the Hub states before a server loads it.
 
 ### Agents and private data
 
@@ -333,12 +334,14 @@ User decisions of 2026-12-30:
 - `red-teaming` offers uncensored models too, labeled and confirmed one by one. Other workloads never do.
 - The preference of 25% holds for every workload.
 
+User decision of 2026-12-31: a model that RelayLM's own list marks for the workload goes before those found on Hugging Face. On the RTX 4090, `coding` had chosen Salience-1.5-Pro, a 35B model of a little-known maker, over Qwen3-Coder, for its size alone.
+
 To confirm during the build:
 
 - ~~How llama.cpp gets a file that RelayLM downloaded.~~ By its path (`-m`), so that the engine never downloads it again without the SHA-256 check.
 - That the goals of FS-013.3.5 feel right in use. They are judgments, not measurements: try `coding` with OpenCode and Claude Code, and the others with real texts.
 - ~~That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`.~~ It does (2026-12-30, Q4_K_M, RTX 3060 Ti): five of five probes, and a conversation that reads, edits and runs.
-- Which of the found models' architectures llama.cpp `b13043` knows. Tencent's translation models (`hunyuan-dense`) were not tried.
+- ~~Which of the found models' architectures llama.cpp `b13043` knows.~~ The list from its source is next to the pin in `engines.py`; `hunyuan-dense` and `hy_v3` (Tencent) are in it.
 - That a publisher and tag filter finds something useful. Tried on 2026-12-30: good for `coding`, `translation` and `clinical`; a few models for `evaluation`, `red-teaming`, `financial`, `research` and `education`, mostly repackaged by `bartowski`; none for `summarization`, which then uses the registry.
 - How `--fit` behaves inside a container. It was measured as a Windows process.
 
@@ -353,6 +356,7 @@ None.
 - 2026-12-30: the first `setup` asks for workload and objective; eight more workloads; the search on Hugging Face (FS-013.3.38 to FS-013.3.41); agents and private data (FS-013.3.42 to FS-013.3.44); no default workload.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
-- 2026-12-31, from the test on a rented RTX 4090 (24 GB RAM, i7-14700K as a virtual machine with 26 cores): a 33 GB model split between GPU and RAM ran at 3 to 6 tokens/s with llama.cpp's 26 threads and at 52 to 61 with 8 or 13. One such test took the whole 15 minutes, and its result won. FS-013.3.14 therefore tries 8 threads, and FS-013.3.24 also stops early on a slow reply.
+- 2026-12-31, from the test on a rented RTX 4090 (24 GB RAM, i7-14700K as a virtual machine with 26 cores): a 33 GB model split between GPU and RAM ran at 3 to 6 tokens/s with llama.cpp's 26 threads and at 52 to 61 with 8 or 13. One such test took the whole 15 minutes, and its result won. FS-013.3.14 therefore tries 8 threads, and FS-013.3.24 also stops early on a slow reply. For `coding`, the search had put a model without tool calls first; FS-013.3.41 now leaves those out before the download.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
+- 2026-12-30, from the build of the search: how the maker is worded (FS-013.3.41).
 - 2026-12-30, from the build: a model gets 16,384 tokens also when it is too slow at 32,768 (FS-013.3.5); registry models with GGUF files only run on llama.cpp on every machine (FS-013.3.12); files on disk are tested only when they can still win (FS-013.3.13).

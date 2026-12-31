@@ -8,12 +8,14 @@ at a usable minimum context, leaving a safety margin for measurement drift.
 from collections.abc import Callable
 from typing import Any, Literal
 
+from relaylm.config.loader import load_config
 from relaylm.hardware.detector import HardwareProfile
 from relaylm.models.registry import (
     REGISTRY,
     ModelSpec,
     find,
     heuristic_spec,
+    load_spec,
     tool_parser,
 )
 
@@ -123,6 +125,15 @@ def _select_gguf(
     return None
 
 
+def _saved_spec(name: str) -> ModelSpec | None:
+    """The model `relaylm optimize` found and saved, when it is `name`."""
+    doc = load_config().get("optimized") or {}
+    try:
+        return load_spec(name, doc) if doc["model"] == name else None
+    except (LookupError, TypeError, ValueError):
+        return None
+
+
 def resolve_specs(model_ids: list[str]) -> list[ModelSpec]:
     """Resolve user-supplied HF ids to ModelSpec, falling back to heuristic."""
     out: list[ModelSpec] = []
@@ -130,8 +141,7 @@ def resolve_specs(model_ids: list[str]) -> list[ModelSpec]:
         name = raw.strip()
         if not name:
             continue
-        match = find(name)
-        out.append(match if match is not None else heuristic_spec(name))
+        out.append(find(name) or _saved_spec(name) or heuristic_spec(name))
     return out
 
 

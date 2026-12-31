@@ -32,6 +32,31 @@ PROCESS = "none"  # the runtime's name in `--runtime none`
 ENGINES = CONFIG_DIR / "engines"
 MODEL_SERVER, ROUTER = "llamacpp", "litellm"
 LLAMACPP_BUILD = "b13043"
+# The language models this build runs, from its src/llama-arch.cpp. Read them
+# again when the pin moves.
+LLAMACPP_ARCHITECTURES = frozenset(
+    """
+    afmoe apertus arcee arctic arwkv7 baichuan bailingmoe bailingmoe2
+    bailingmoe3 beam bitnet bloom chameleon chatglm clef clef-omni clover_moe
+    codeshell cogvlm cohere2 cohere2moe command-r dbrx deci deepseek deepseek2
+    deepseek32 deepseek4 deepseek41 domynedge dots1 dots3note dream ergo
+    ernie4_5 ernie4_5-moe exaone exaone-moe exaone4 falcon falcon-h1 flint gemma
+    gemma2 gemma3 gemma3n gemma4 glm-dsa glm4 glm4moe glm5-next gpt-oss gpt2
+    gptj gptneox granite granite_swa granitehybrid granitemoe graniteswitch grok
+    grovemoe hrm_text hunyuan-dense hunyuan-moe hunyuan_vl hy_v3 hy_v4
+    hy_v4_flash inkling2 inkling2_loop internlm2 jais jais2 jamba k2-horizon
+    kimi-k3 kimi-k31 kimi-linear kolibri1 laguna lfm2 lfm2moe lfm3 limite llada
+    llada-moe llama llama4 maincoder maion-coder mamba mamba2 maple mellum
+    metis16 mimo2 minicpm minicpm3 minicpm5_moe minimax-01 minimax-m2 minimax-m3
+    mistral-large4 mistral3 mistral4 mpt muse-glimmer muse-spark nanbeige
+    nemotron nemotron_h nemotron_h_moe olmo olmo2 olmoe openelm orion
+    pangu-embedded phi2 phi3 phimoe plamo plamo2 plamo3 plm qwen qwen2 qwen2moe
+    qwen2vl qwen3 qwen35 qwen35moe qwen3moe qwen3next qwen3vl qwen3vlmoe
+    qwen4exp raon1 refact ricursive rnd1 rwkv6 rwkv6qwen2 rwkv7 seed_oss
+    sensenova_u1 smallthinker smollm3 spark2_5 stablelm starcoder starcoder2
+    step35 t5 talkie vllm-decision2 xing4_0 xverse zaya1
+    """.split()
+)
 _LLAMACPP_URL = "https://github.com/ggml-org/llama.cpp/releases/download/"
 _MB = 1 << 20
 _STOP_WAIT_S = 15.0

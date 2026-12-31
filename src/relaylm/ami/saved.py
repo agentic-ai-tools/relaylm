@@ -11,7 +11,7 @@ from relaylm.ami import profiler
 from relaylm.ami.optimize import Result, Workload
 from relaylm.container.vllm import VLLMOverrides
 from relaylm.models.download import cache_dir, gguf_file
-from relaylm.models.registry import ModelSpec, find
+from relaylm.models.registry import ModelSpec, dump_spec, find, load_spec
 from relaylm.models.selector import Backend
 
 KEY = "optimized"
@@ -84,7 +84,10 @@ def dump(
             "file": name,
             "commit": c.spec.gguf_commit,
             "sha256": gguf_file(c.spec).sha256,
+            "size": gguf_file(c.spec).size,
         }
+        if find(c.spec.name) is None:  # found on Hugging Face
+            out["spec"] = dump_spec(c.spec)
     return out
 
 
@@ -95,7 +98,9 @@ def load(doc: Any) -> Profile | str:
             return "it was made on another machine"
         backend: Backend = "vllm" if doc["backend"] == "vllm" else "llamacpp"
         spec = find(doc["model"])
-        if spec is not None and backend == "llamacpp":
+        if spec is None and "spec" in doc and backend == "llamacpp":
+            spec = load_spec(doc["model"], doc)
+        elif spec is not None and backend == "llamacpp":
             spec = _with_file(spec, doc["gguf"])
         if spec is None:
             return f"RelayLM no longer lists {doc['model']} with that file"
@@ -109,7 +114,7 @@ def load(doc: Any) -> Profile | str:
         title = f"{doc['workload']}, {doc['objective']}"
         tps = float(doc["measured"]["decode_tps"])
         return Profile(spec, backend, made, title, tps, doc.get("engine_version"))
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (LookupError, TypeError, ValueError, AttributeError):
         return "it cannot be read"
 
 
