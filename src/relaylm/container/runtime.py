@@ -383,11 +383,25 @@ def check_foreign(
 
 def gpu_help(runtime: str, stderr: str) -> str:
     """How to give `runtime` the GPU, when that is why a container did not
-    start on Windows; else ""."""
+    start; else ""."""
     text = stderr.lower()
     marks = ("cdi device", "nvidia.com/gpu", "device driver", "nvidia-container")
-    if sys.platform != "win32" or not any(m in text for m in marks):
+    if not any(m in text for m in marks):
         return ""
+    if sys.platform != "win32":
+        configure = (
+            "sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+            if runtime == "podman"
+            else "sudo nvidia-ctk runtime configure --runtime=docker\n"
+            "  sudo systemctl restart docker"
+        )
+        return (
+            f"\n{runtime.capitalize()} cannot use the GPU yet. Install the NVIDIA "
+            "Container Toolkit:\n"
+            "  https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/"
+            f"latest/install-guide.html\nthen run:\n  {configure}\n"
+            "and `relaylm setup` again."
+        )
     if runtime == "podman":
         return (
             "\nPodman's machine has no NVIDIA support yet. Run `podman machine ssh`, "
