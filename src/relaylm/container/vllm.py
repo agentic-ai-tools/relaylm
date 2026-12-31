@@ -146,7 +146,7 @@ def _measured_gpu_gb() -> float | None:
     the GPU, so only the measurement tells."""
     config = load_config()
     measured = (config.get("optimized") or {}).get("measured") or {}
-    kept = next(iter(config.get("models") or []), {})  # after `--reset`
+    kept: dict[str, Any] = next(iter(config.get("models") or []), {})  # after `--reset`
     return measured.get("peak_gpu_gb") or kept.get("gpu_gb")
 
 
