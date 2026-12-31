@@ -214,7 +214,7 @@ This shapes the design:
   - It is not a merge of several models, and it is open to download without a license step.
   - It is not marked as uncensored, by a word such as `uncensored`, `abliterated`, `heretic` or `decensored` in its name or tags. For `red-teaming` such models are candidates and are labeled `uncensored`; downloading one needs a confirmation of its own, which `--yes` does not give: with `--yes` they are left out (user decision).
 
-  Its size and layout come from the file's header, which FS-005's analyzer already reads without downloading the file. The question of FS-013.3.17 names the publisher, the maker, the license and the tag that matched. The download is fixed to the commit that was looked at, and the file's SHA-256 is compared with the one the Hub states before a server loads it.
+  Its size and layout come from the file's header, which FS-005's analyzer already reads without downloading the file. The question of FS-013.3.17 names the publisher, the maker, the license and the tag that matched. The maker is given as the model that the page says it was made from (`made from Qwen/Qwen2-7B`), since a page may name either the original or the model it was trained from; a repackager's page without one says `maker not stated`. The download is fixed to the commit that was looked at, and the file's SHA-256 is compared with the one the Hub states before a server loads it.
 
 ### Agents and private data
 
@@ -337,7 +337,7 @@ To confirm during the build:
 - ~~How llama.cpp gets a file that RelayLM downloaded.~~ By its path (`-m`), so that the engine never downloads it again without the SHA-256 check.
 - That the goals of FS-013.3.5 feel right in use. They are judgments, not measurements: try `coding` with OpenCode and Claude Code, and the others with real texts.
 - ~~That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`.~~ It does (2026-12-30, Q4_K_M, RTX 3060 Ti): five of five probes, and a conversation that reads, edits and runs.
-- Which of the found models' architectures llama.cpp `b13043` knows. Tencent's translation models (`hunyuan-dense`) were not tried.
+- ~~Which of the found models' architectures llama.cpp `b13043` knows.~~ The list from its source is next to the pin in `engines.py`; `hunyuan-dense` and `hy_v3` (Tencent) are in it.
 - That a publisher and tag filter finds something useful. Tried on 2026-12-30: good for `coding`, `translation` and `clinical`; a few models for `evaluation`, `red-teaming`, `financial`, `research` and `education`, mostly repackaged by `bartowski`; none for `summarization`, which then uses the registry.
 - How `--fit` behaves inside a container. It was measured as a Windows process.
 
@@ -353,4 +353,5 @@ None.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
+- 2026-12-30, from the build of the search: how the maker is worded (FS-013.3.41).
 - 2026-12-30, from the build: a model gets 16,384 tokens also when it is too slow at 32,768 (FS-013.3.5); registry models with GGUF files only run on llama.cpp on every machine (FS-013.3.12); files on disk are tested only when they can still win (FS-013.3.13).

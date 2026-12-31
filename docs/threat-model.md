@@ -54,9 +54,11 @@ flowchart LR
   end
   subgraph cloud[External]
     provider[Cloud provider]
+    hub[Hugging Face]
   end
   cli --> registry
   cli --> router
+  cli -.-> hub
   agent -.-> router
   router -.-> vllm
   router -.-> coli
@@ -89,6 +91,8 @@ flowchart LR
 | T-6 | MXC launcher download | Tampering | A changed launcher runs as the user and contains nothing | 1 | 5 | 5 Low | SHA-256 fixed in the source; without support for the policy nothing is started | relaylm maintainers | `test_a_changed_launcher_is_not_used`, `test_no_support_starts_nothing` |
 | T-7 | Colibrì download on Windows | Tampering | A changed release archive or a broken connection makes RelayLM run another program as the user | 1 | 5 | 5 Low | HTTPS; each archive's SHA-256 is fixed in the source and checked before unpacking; paths that leave the folder are refused; a failed check installs nothing; the server listens on loopback only (I-3) | relaylm maintainers | `test_a_bad_archive_installs_nothing`, `test_setup_installs_the_release_that_fits_the_gpu` |
 | T-8 | GGUF files of `unsloth` | Tampering | `unsloth`, who converts models of others, or someone with its Hugging Face account, publishes a file that exploits llama.cpp's parser or holds a changed model (FS-013) | 1 | 4 | 4 Low | `setup` and `fit` never pick these two models by themselves; llama.cpp gets no secrets and listens on loopback, in a container where there is one. The files' SHA-256 and commit are fixed in the source; `relaylm optimize`, and `setup` with its result, check a file before llama.cpp loads it by its path. What `setup --models` names, llama.cpp downloads itself over HTTPS, without that check | relaylm maintainers | `test_the_30b_moe_models_are_never_picked`, `test_every_file_has_its_own_hash_and_a_commit`, `test_a_download_that_differs_is_refused`, `test_a_checked_file_is_passed_by_path` |
+| T-9 | Models found on Hugging Face | Tampering | A stranger's model, repackaged by one of the seven publishers of `ami/hub.py`, exploits llama.cpp's parser, or its details mislead RelayLM or the terminal (FS-013) | 1 | 4 | 4 Low | Only those publishers' files; names, commit and SHA-256 are checked against patterns and shown texts are cleaned; the header is read with a size limit; the user sees maker, publisher and license before a download, which is fixed to the commit and checked against the SHA-256 the Hub stated; llama.cpp gets no secrets and listens on loopback, in a container where there is one | relaylm maintainers | `test_reasons_to_leave_a_model_out`, `test_no_usable_file_no_candidate`, `test_nonsense_answers_never_break_the_command`, `test_a_download_that_differs_is_refused` |
+| I-10 | The search on Hugging Face | Information disclosure | The request tells the Hub, which sees the IP address, what the user works on (FS-013) | 2 | 1 | 2 Low | It holds only fixed tags and publishers, never the token, the hardware or a prompt; the guide says so; `setup` without a workload never searches | relaylm maintainers | `test_every_workload_asks_each_publisher_for_its_tags`, `test_a_found_model_has_what_the_sizing_needs` |
 | I-9 | Test servers of `relaylm optimize` | Information disclosure | While it tests, another program reaches the test server, or prompts reach a cloud provider because the local server is away (FS-013) | 2 | 2 | 4 Low | Test servers listen on loopback only, on a random port, without the router's network name, and get no user data; the question before the start says where prompts go, and local-only keeps them here | relaylm maintainers | `test_test_servers_stay_out_of_reach`, `test_private_workloads_keep_prompts_here` |
 | I-8 | Local-only routing | Information disclosure | With local-only on, private prompts still reach a cloud provider: an agent asks for a cloud model by its name, or an older RelayLM that does not know the setting rebuilds the router | 2 | 3 | 6 Medium | Accepted: a name is the user's own choice, and the output and the guide say both; any value but `false` keeps it on; it is saved before a router is built | relaylm maintainers | `test_auto_has_no_way_to_the_cloud`, `test_local_only_is_saved_before_the_router_and_stays` |
 | E-5 | Model cache repair | Elevation of privilege | The container that gives a root-owned cache back runs as root on the user's files, and a link planted in the cache makes it change a file elsewhere (FS-012) | 1 | 4 | 4 Low | One fixed `chown` in the pinned server image, with no network and only the cache mounted; it changes links themselves and only root's entries; it runs only for a user who already controls Docker; the model servers themselves no longer run as root there | relaylm maintainers | `test_a_root_owned_cache_is_given_back_first` |
@@ -106,6 +110,7 @@ flowchart LR
 | AI-1 | LiteLLM router | Infrastructure | Model Impersonation | A server poses as the registered local model and answers prompts with its own output | 1 | 4 | 4 Low | Live check of model id and pid at each build (S-1); registry writable only by the user (T-1) | LLM03 | `test_restart_keeps_a_running_colibri` |
 | AI-2 | Colibrì | Infrastructure | Resource Exhaustion | Unauthenticated requests from other local containers keep Colibrì busy, so agent prompts wait | 2 | 2 | 4 Low | Accepted: local-only reach (I-1); `relaylm stop colibri` ends it | LLM10 | |
 | AI-3 | LiteLLM router | Application | Provenance Loss | A reply cannot be traced to the server that produced it once endpoints change | 2 | 1 | 2 Low | Accepted: each non-primary endpoint keeps its own model name in the router config; builds print dropped endpoints | LLM09 | `test_other_endpoints_reachable_by_name` |
+| AI-4 | Models found on Hugging Face | Model | Model and prompt supply chain | A repackaged model was trained to give harmful answers or tool calls, or has no safeguards, and an agent acts on them (FS-013) | 1 | 4 | 4 Low | Only seven publishers, merges left out, the maker shown before a download; models marked uncensored only for `red-teaming`, each with its own yes and never by `--yes`. What a model learned cannot be checked: the coding agent's own permission questions remain the last control | LLM03 | `test_uncensored_models_only_for_red_teaming_and_labeled`, `test_uncensored_is_confirmed_by_itself_and_never_by_yes` |
 
 ## Attack chains
 
@@ -122,6 +127,7 @@ flowchart LR
 
 ## Review
 
+- 2026-12-30: the search for models on Hugging Face (FS-013): T-9, I-10 and AI-4.
 - 2026-12-30: `relaylm optimize` (FS-013): I-9, and T-8 now that RelayLM checks the files.
 - 2026-12-30: added local-only routing (FS-013): I-8, and a control for I-2.
 - 2026-12-30: added GGUF files of a publisher other than the model's maker (FS-013): T-8.

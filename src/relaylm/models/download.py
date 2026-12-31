@@ -7,6 +7,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from urllib.parse import quote
 
 from relaylm import engines
 from relaylm.models.registry import GgufFile, ModelSpec
@@ -97,7 +98,7 @@ def fetch(spec: ModelSpec, tell: Tell = lambda done: None) -> str:
             f"{free / 1e9:.1f} GB is free"
         )
     repo = spec.gguf_repo_file[0]
-    url = f"{HUB}/{repo}/resolve/{spec.gguf_commit}/{file.name}"
+    url = f"{HUB}/{repo}/resolve/{spec.gguf_commit}/{quote(file.name)}"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Tried often: each try goes on where the last one stopped.

@@ -11,7 +11,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,7 @@ from relaylm.ami import saved
 
 if TYPE_CHECKING:
     from relaylm.ami.endpoints import InferenceEndpoint
+    from relaylm.ami.hub import Found
     from relaylm.ami.profiler import MemoryTopology
     from relaylm.container.vllm import VLLMManager
     from relaylm.hardware.detector import HardwareProfile
@@ -66,13 +67,56 @@ def _refuse(message: str, code: int = 2) -> typer.Exit:
 def _named(asked: str | None) -> "list[ModelSpec]":
     from relaylm.models.registry import REGISTRY
 
-    if asked is None:
-        return list(REGISTRY)
-    found = [s for s in REGISTRY if opt.matches(asked, s.name)]
-    if not found:
-        names = "\n".join(f"  {s.name}" for s in REGISTRY)
-        raise _refuse(f"no model matches '{asked}'. RelayLM knows:\n{names}")
-    return found
+    return [s for s in REGISTRY if asked is None or opt.matches(asked, s.name)]
+
+
+def _unknown(asked: str) -> typer.Exit:
+    from relaylm.models.registry import REGISTRY
+
+    names = "\n".join(f"  {s.name}" for s in REGISTRY)
+    return _refuse(f"no model matches '{asked}'. RelayLM knows:\n{names}")
+
+
+def find_online(
+    workload: opt.Workload, topo: "MemoryTopology", asked: str | None, yes: bool
+) -> "dict[str, Found]":
+    """Models for the workload from Hugging Face, by name; none, with one line
+    that says why, when the search fails (FS-013.3.39)."""
+    from relaylm.ami import hub
+
+    if workload.name not in hub.TAGS:
+        return {}
+
+    def could_run(spec: "ModelSpec") -> bool:
+        if asked is not None and not opt.matches(asked, spec.name):
+            return False
+        near = opt.candidates(
+            [spec], topo, workload, ("llamacpp",), on_disk=lambda c: False, named=True
+        )
+        # The size is a guess, so what is nearly fast enough stays in.
+        return any(c.tps is None or c.tps >= workload.tps * 0.7 for c in near)
+
+    typer.echo(f"Looking for {workload.name} models on Hugging Face...")
+    try:
+        found = hub.search(workload.name, workload.contexts[0], could_run)
+    except hub.HubError as exc:
+        typer.echo(f"  {exc}. Going on with the models RelayLM knows.")
+        return {}
+    # `--yes` never agrees to a model without safeguards.
+    kept = {f.spec.name: f for f in found if not (yes and f.uncensored)}
+    typer.echo(f"  {len(kept)} may suit this machine.")
+    return kept
+
+
+def _agree_uncensored(found: "Found | None", c: opt.Candidate, yes: bool) -> bool:
+    """A question of its own for a model without safeguards (FS-013.3.41)."""
+    if found is None or not found.uncensored or c.on_disk:
+        return True
+    return not yes and typer.confirm(
+        f"{c.spec.name} is uncensored: it was changed so that it refuses nothing. "
+        "Use it only for authorized testing. Download it?",
+        default=False,
+    )
 
 
 def ask_workload() -> str:
@@ -625,6 +669,8 @@ def shortlist(
     workload: opt.Workload,
     objective: str,
     named: bool,
+    online: "Mapping[str, Found] | None" = None,
+    yes: bool = False,
 ) -> list[opt.Candidate]:
     """What to test, best first, without models this user may not download."""
     from relaylm import engines
@@ -639,12 +685,13 @@ def shortlist(
     if possible and store.image_ready(other):
         use.append(other)
     found = opt.candidates(
-        specs,
+        [*specs, *(f.spec for f in (online or {}).values())],
         topo,
         workload,
         use,
         on_disk=store.has,
         histories={b.name: h for b, h in _engines(None)},
+        made_for=online or (),
         named=named,
     )
     order = opt.shortlist(found, workload, objective)
@@ -654,11 +701,21 @@ def shortlist(
             break
         found.remove(order[0])
         order = opt.shortlist(found, workload, objective)
+    while order and not _agree_uncensored(
+        (online or {}).get(order[0].spec.name), order[0], yes
+    ):
+        name = order[0].spec.name
+        found = [c for c in found if c.spec.name != name]
+        order = opt.shortlist(found, workload, objective)
     return order
 
 
 def _announce(
-    order: list[opt.Candidate], store: _Store, local_only: bool, config: dict[str, Any]
+    order: list[opt.Candidate],
+    store: _Store,
+    local_only: bool,
+    config: dict[str, Any],
+    online: "Mapping[str, Found]",
 ) -> None:
     """What will happen, before anything does (FS-013.3.17)."""
     from relaylm.router.litellm import has_cloud_provider
@@ -672,6 +729,8 @@ def _announce(
             f"  {i}. {_in_words(c, opt.Settings())}, {c.context:,} tokens of context: "
             f"{speed} by estimate, {where}"
         )
+        if about := online.get(c.spec.name):
+            typer.echo(f"     {about}")
     if len(order) > _SHOWN:
         typer.echo(f"  and {len(order) - _SHOWN} more")
     if len(order) > 1:
@@ -848,6 +907,7 @@ def run(
 ) -> None:
     """`relaylm optimize`."""
     from relaylm import engines
+    from relaylm.ami import hub
     from relaylm.cli.app import _choose_runtime, _run_setup, _within_runtime
     from relaylm.config.loader import load_config
     from relaylm.container.runtime import foreign_containers
@@ -856,6 +916,10 @@ def run(
 
     check_choice(workload_name, objective)
     specs = _named(model)
+    # A search may still find it, unless the workload has none.
+    searched = workload_name is None or workload_name in hub.TAGS
+    if model and not specs and not searched:
+        raise _unknown(model)
     config = load_config()
     if config.get("mode") == "team":
         raise _refuse("`relaylm optimize` does not work in team mode.")
@@ -889,12 +953,24 @@ def run(
     store = _Store(session)
     hardware = _with_paused_memory(session, hardware, config)
     topo = _topology(hardware)
+    online = find_online(workload, topo, model, yes)
+    if model and not specs and not online:
+        raise _unknown(model)
     order = shortlist(
-        session, store, hardware, topo, specs, workload, objective, model is not None
+        session,
+        store,
+        hardware,
+        topo,
+        specs,
+        workload,
+        objective,
+        model is not None,
+        online,
+        yes,
     )
     if not order:
         raise _refuse("no model fits this machine's free memory.", code=1)
-    _announce(order, store, local, config)
+    _announce(order, store, local, config, online)
     if not yes and not typer.confirm("Go on?", default=True):
         typer.echo("Nothing was changed.")
         return
@@ -908,9 +984,12 @@ def run(
         need = store.describe(c)
         if not yes and not typer.confirm(
             f"No configuration meets the goals yet. Download {need} to test "
-            f"{c.label} too? The local model stays away meanwhile.",
+            f"{c.label} too? The local model stays away meanwhile."
+            + (f" It is {about}." if (about := online.get(c.spec.name)) else ""),
             default=True,
         ):
+            return False
+        if not _agree_uncensored(online.get(c.spec.name), c, yes):
             return False
         try:
             store.get(c)

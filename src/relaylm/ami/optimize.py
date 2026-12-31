@@ -11,7 +11,7 @@ configurable if users disagree with them.
 import math
 import re
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -220,14 +220,16 @@ def candidates(
     *,
     on_disk: Callable[[Candidate], bool],
     histories: Mapping[str, History] | None = None,
+    made_for: Collection[str] = (),
     named: bool = False,
 ) -> list[Candidate]:
     """Every model that fits, in each quantization, on the engine `setup` would
     use (`engines[0]`); on the others only with its files on disk. `topo` counts
-    the memory of the servers to be paused as free."""
+    the memory of the servers to be paused as free. `made_for`: the names that a
+    search found for this workload."""
     found = []
     for spec in specs:
-        coding = spec.coding and workload.tools
+        made = spec.coding and workload.tools or spec.name in made_for
         builds: list[tuple[ModelSpec, Backend]] = [
             (spec.with_file(f), "llamacpp") for f in spec.gguf_files
         ]
@@ -240,7 +242,7 @@ def candidates(
             c = _fitting(build, backend, topo, workload, (histories or {}).get(backend))
             if c is None:
                 continue
-            c = replace(c, made_for=coding)
+            c = replace(c, made_for=made)
             c = replace(c, on_disk=on_disk(c))
             if backend == engines[0] or only_gguf or c.on_disk:
                 found.append(c)
