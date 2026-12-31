@@ -207,27 +207,41 @@ def test_windows_cache_folder_with_a_space_is_one_argument() -> None:
 
 # FS-011.6.8
 @pytest.mark.parametrize(
-    ("rt", "stderr", "advice"),
+    ("system", "rt", "stderr", "advice"),
     [
         (
+            "win32",
             "podman",
             "Error: unresolvable CDI devices nvidia.com/gpu=all",
             "nvidia-ctk cdi generate",
         ),
         (
+            "win32",
             "docker",
             'could not select device driver "" with capabilities: [[gpu]]',
             "WSL 2",
         ),
+        (
+            "linux",
+            "podman",
+            "Error: unresolvable CDI devices nvidia.com/gpu=all",
+            "nvidia-ctk cdi generate",
+        ),
+        (
+            "linux",
+            "docker",
+            'could not select device driver "" with capabilities: [[gpu]]',
+            "nvidia-ctk runtime configure",
+        ),
     ],
 )
 def test_gpu_start_errors_say_how_to_fix_the_runtime(
-    monkeypatch: pytest.MonkeyPatch, rt: str, stderr: str, advice: str
+    monkeypatch: pytest.MonkeyPatch, system: str, rt: str, stderr: str, advice: str
 ) -> None:
     from relaylm.container import runtime, vllm
     from relaylm.models.registry import find
 
-    monkeypatch.setattr(runtime.sys, "platform", "win32")
+    monkeypatch.setattr(runtime.sys, "platform", system)
     spec = find("Qwen/Qwen3-8B")
     assert spec
     failed = MagicMock(returncode=125, stdout="", stderr=stderr)
