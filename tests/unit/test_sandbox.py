@@ -43,7 +43,13 @@ def test_the_first_list_covers_what_relaylm_uses():
     assert "ghcr.io/" in source
     assert "ghcr.io" in hosts
     # Pages that messages name for a person to open.
-    for_people = {"docs.anthropic.com", "opencode.ai", "nvidia.github.io", "podman.io"}
+    for_people = {
+        "docs.anthropic.com",
+        "docs.nvidia.com",
+        "nvidia.github.io",
+        "opencode.ai",
+        "podman.io",
+    }
     used = set(re.findall(r"https://([a-z0-9.-]+\.[a-z]+)", source)) - for_people
     assert {h for h in used if not allowed(h, hosts)} == set()
 
