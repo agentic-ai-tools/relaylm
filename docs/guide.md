@@ -1656,6 +1656,11 @@ nvidia-smi
 
 If `nvidia-smi` is not found, install NVIDIA drivers and the CUDA toolkit.
 
+**Error**: `could not select device driver` or `unresolvable CDI devices` on
+Linux. The driver works, but containers cannot use the GPU yet. Install the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+run the commands that `setup` shows, then run `relaylm setup` again.
+
 ### Colibrì Doesn't Work on Windows
 
 **Symptom**: `relaylm setup` warns about Colibrì, or `relaylm fit` says
