@@ -282,6 +282,12 @@ def _load(cid: str) -> dict[str, Any]:
         return {}
 
 
+def saved(cid: str) -> tuple[list[str], str]:
+    """(arguments, signature) of `cid`, for `run` to start it again."""
+    record = _load(cid)
+    return [str(a) for a in record.get("args", [])], str(record.get("signature", ""))
+
+
 def _clear_linux_links(cache: Path) -> None:
     """Remove the links a Linux container made in the model cache: Windows
     cannot open them. llama-server then uses the data they point to, without

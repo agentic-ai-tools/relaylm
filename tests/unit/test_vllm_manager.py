@@ -707,6 +707,7 @@ class TestLlamaCpp:
         plain = args()
         assert "-ub" not in plain
         assert args(ubatch=2048) == [*plain[:-2], "-ub", "2048", *plain[-2:]]
+        assert args(threads=8) == [*plain[:-2], "-t", "8", *plain[-2:]]
         f16 = args(kv_cache="f16")
         assert f16[f16.index("-ctk") + 1] == f16[f16.index("-ctv") + 1] == "f16"
         # Without -ngl, llama.cpp's own --fit applies.
@@ -724,9 +725,14 @@ class TestLlamaCpp:
         assert signature() == plain
         given = [
             signature(**s)
-            for s in ({"ubatch": 2048}, {"kv_cache": "f16"}, {"placed": True})
+            for s in (
+                {"ubatch": 2048},
+                {"kv_cache": "f16"},
+                {"placed": True},
+                {"threads": 8},
+            )
         ]
-        assert len({plain, *given}) == 4
+        assert len({plain, *given}) == 5
 
     def test_rejects_model_without_gguf(self, primary_spec: ModelSpec) -> None:
         with pytest.raises(ValueError):
@@ -888,3 +894,16 @@ def test_a_failed_download_keeps_the_old_server() -> None:
     ):
         manager.reconcile([REGISTRY[0]], assume_yes=True, **_reconcile_inputs())
     shutdown.assert_not_called()
+
+
+# FS-013.6.10
+def test_a_checked_file_is_passed_by_path() -> None:
+    from relaylm.container.vllm import VLLMOverrides, build_llamacpp_args
+    from relaylm.models.registry import find
+
+    spec = find("Qwen/Qwen3-4B")
+    assert spec is not None
+    overrides = VLLMOverrides(model_file="llama.cpp/a/b.gguf")
+    args = build_llamacpp_args([spec], gpu=True, overrides=overrides, cache="/c").args
+    assert args[:4] == ["-m", "/c/llama.cpp/a/b.gguf", "--alias", "Qwen/Qwen3-4B-GGUF"]
+    assert "--hf-repo" not in args  # llama.cpp must not download it again

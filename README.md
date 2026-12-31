@@ -131,6 +131,7 @@ models, so keep them on a local NVMe or SSD drive.
 |---------|-------------|
 | `relaylm setup` | Bootstrap the local AI routing environment |
 | `relaylm fit` | The largest useful model this machine can run, and how fast; `--start` starts it |
+| `relaylm optimize` | Test a few local models and settings for what you do, run the best one and save it |
 | `relaylm stop [backend]` | Stop the servers `fit --start` started, and route without them. Without containers, stop all |
 | `relaylm sandbox -- <cmd>` | Run a program with little of the PC in reach (Windows) |
 | `relaylm bench` | Measure time to first token and decode speed of a running server |

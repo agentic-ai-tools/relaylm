@@ -102,7 +102,7 @@ This shapes the design:
   | `research` | Scientific papers and questions | 32,768 | 24,000 / 1,000 | 60 s | 10 tok/s |
   | `education` | Teaching and exercises | 16,384 | 1,000 / 512 | 3 s | 10 tok/s |
 
-  Where the table says "else 16,384", that context is used for a model only when 32,768 does not fit. No workload goes below 16,384, the least that agents configured by RelayLM need (user decision). Only `coding` requires tool calls (FS-013.3.25).
+  Where the table says "else 16,384", that context is used for a model only when it does not fit at 32,768, or misses the speed goal there by estimate. No workload goes below 16,384, the least that agents configured by RelayLM need (user decision). Only `coding` requires tool calls (FS-013.3.25).
 - **FS-013.3.6** *Turn time* is the time to first token plus the reply's tokens over the decode speed. It is what the user waits for, and it is how configurations of one model are compared.
 - **FS-013.3.7** An objective decides which configuration wins:
 
@@ -120,12 +120,13 @@ This shapes the design:
 ### Choosing what to test
 
 - **FS-013.3.11** Candidates come from FS-005's plans and estimates, at the workload's context, with the memory of the server that will be paused counted as free. A candidate that does not fit, or whose estimated decode speed is under the goal, is not tested. When that leaves none, the fitting candidate with the highest estimated speed is tested. One of unknown speed ranks below the others.
-- **FS-013.3.12** The engine is the one `setup` would use (`pick_backend`). The other one is tested as well only when it can run the model and both its image and the model's files are already on disk. A model found by the search has GGUF files only, so llama.cpp runs it on every machine; its image then counts as a download.
-- **FS-013.3.13** Of the remaining candidates, the one that the objective ranks first by estimate is tested first. The next is tested only when that one misses a goal or fails to start. Candidates whose files are on disk are tested in any case, within the limits of FS-013.3.16.
+- **FS-013.3.12** The engine is the one `setup` would use (`pick_backend`). The other one is tested as well only when it can run the model and both its image and the model's files are already on disk. A model with GGUF files only, from the search or the registry (FS-013.3.36), runs on llama.cpp on every machine; its image then counts as a download.
+- **FS-013.3.13** Of the remaining candidates, the one that the objective ranks first by estimate is tested first. The next is tested only when that one misses a goal or fails to start. For `speed`, candidates whose files are on disk are tested in any case, within the limits of FS-013.3.16; for the other objectives one ranked lower could not win any more.
 - **FS-013.3.14** For llama.cpp, a candidate is tested in steps, and a step is kept only when it shortens the turn time by more than 5%:
   1. Setup's settings. A model that fits is wholly on the GPU; one that does not is placed by llama.cpp (`-ngl` left out, so that `--fit` applies).
-  2. `-ub 2048`, with the batch at its default of 2,048.
-  3. f16 KV cache, when it fits by estimate.
+  2. `-t 8`, when part of the model runs on the processor and it has more than 8 cores. In a virtual machine, which Docker Desktop and WSL2 are too, llama.cpp cannot see which cores are fast and starts a thread for each; they then wait for each other.
+  3. `-ub 2048`, with the batch at its default of 2,048.
+  4. f16 KV cache, when it fits by estimate.
 
   vLLM has one step, the arguments `setup` computes for the workload's context, because it sizes its KV cache and batches by itself.
 - **FS-013.3.15** A configuration that does not start, or runs out of memory, is recorded as failed and the next one is tested. It never ends the command.
@@ -146,7 +147,7 @@ This shapes the design:
 
 ### Measuring
 
-- **FS-013.3.24** The benchmark sends three prompts of the workload's length, built from text in the source. Each begins differently, so that no server answers from its prompt cache. No user data is sent. When the first token of the first prompt takes over twice the workload's goal, the other two are not sent, and a request that ends at the limit of 5 minutes counts as too slow: a model in RAM can need minutes to read one long prompt, and the next step often makes it much faster. The figures are medians, measured as FS-007.3.9 and FS-007.3.28 to FS-007.3.32 define them. `relaylm bench` keeps its own prompts.
+- **FS-013.3.24** The benchmark sends three prompts of the workload's length, built from text in the source. Each begins differently, so that no server answers from its prompt cache. No user data is sent. When the first token of a prompt takes over twice the workload's goal, or its reply comes at under half the speed goal, the prompts after it are not sent, and a request that ends at the limit of 5 minutes counts as too slow: a model in RAM can need minutes to read one long prompt, and the next step often makes it much faster. The figures are medians, measured as FS-007.3.9 and FS-007.3.28 to FS-007.3.32 define them. `relaylm bench` keeps its own prompts.
 - **FS-013.3.25** The tool-call probe (`probe_tool_calls`) runs on every model tested. For `coding`, a configuration can win only when it succeeds. For the other workloads, FS-013.3.42 applies.
 - **FS-013.3.26** Peak memory is the highest GPU memory in use during the test minus what was in use before the server started. Without a GPU, the estimate is shown and marked `estimated`.
 - **FS-013.3.27** Confidence: `High` when tokens were counted exactly and the three decode speeds are within 10% of their median; `Medium` when counted exactly but further apart; `Low` when counted from stream events. A `Low` result never beats a better one of the same quality.
@@ -177,7 +178,7 @@ This shapes the design:
   ```
 
   The figures are an illustration, not a measurement of this command.
-- **FS-013.3.30** The winner is saved as `optimized` in `config.yml`: workload, objective, model, GGUF file with its repository's commit and SHA-256, backend, context, KV cache type, microbatch, offload, the measured figures, the machine's key, the engine's version and the date. There is one profile; the next `optimize` replaces it. It is written only after the winner answers.
+- **FS-013.3.30** The winner is saved as `optimized` in `config.yml`: workload, objective, model, GGUF file with its repository's commit and SHA-256, backend, context, KV cache type, microbatch, threads, offload, the measured figures, the machine's key, the engine's version and the date. There is one profile; the next `optimize` replaces it. It is written only after the winner answers.
 - **FS-013.3.31** `relaylm setup` without `--workload`, `--models`, `--backend`, `--max-model-len` or `--team` uses the profile, and says so in one line. Its server then has the signature of the running one, so it is reused and nothing restarts.
 - **FS-013.3.32** `setup` picks as it does today, and says why, when the profile is of another machine or does not fit the free memory now, or when its model is from the registry and no longer there, or its file is neither on disk nor to be downloaded with the saved SHA-256. The profile stays saved. When only the engine's version differs, `setup` uses the profile and suggests running `optimize` again.
 - **FS-013.3.33** `relaylm optimize --reset` removes the profile and changes nothing else. The next `setup` picks by itself again.
@@ -218,7 +219,7 @@ This shapes the design:
 
 ### Agents and private data
 
-- **FS-013.3.42** When the winner of a workload other than `coding` fails the tool-call probe and RelayLM has configured a coding agent, the output says that the agent will stop working with the local model, and asks before switching; `--yes` answers. On no, the best tested configuration that passed the probe wins, or else the old server comes back. Without a configured agent there is neither a question nor a warning, since not every user codes (user decision).
+- **FS-013.3.42** When the winner of a workload other than `coding` fails the tool-call probe and RelayLM has configured a coding agent, or finds one installed that the first `setup` will configure, the output says that the agent will not work with the local model, and asks before switching; `--yes` answers. On no, the best tested configuration that passed the probe wins, or else the old server comes back. Without an agent there is neither a question nor a warning, since not every user codes (user decision).
 - **FS-013.3.43** For `clinical` and `financial`, the command asks whether prompts must stay on this machine. The default is yes, and `--yes` gives the default (user decision). `--local-only` and `--no-local-only`, on `optimize` and `setup`, answer it, and set or lift it with any workload. Without a cloud provider nothing is asked and it is set, so that a provider added later gets no prompts unnoticed.
 - **FS-013.3.44** Local-only is saved in `config.yml`, and stays until `--no-local-only`, also after another workload is chosen and after `optimize --reset`; each `setup` and `optimize` prints that it is on. `relaylm-auto` then has only local models and no cloud fallback: a prompt that is too long, or that comes while no local server runs, gets an error that says why. A cloud model that an agent asks for by its own name still goes to the cloud, and the output says so. `setup` sizes the context as it does without a cloud provider.
 
@@ -334,9 +335,9 @@ User decisions of 2026-12-30:
 
 To confirm during the build:
 
-- That llama.cpp finds a GGUF file which RelayLM downloaded into its cache folder. If not, RelayLM passes the file by its path (`-m`). The engine must not download it again, because that would skip the SHA-256 check.
+- ~~How llama.cpp gets a file that RelayLM downloaded.~~ By its path (`-m`), so that the engine never downloads it again without the SHA-256 check.
 - That the goals of FS-013.3.5 feel right in use. They are judgments, not measurements: try `coding` with OpenCode and Claude Code, and the others with real texts.
-- That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`. It was not downloaded for this spec.
+- ~~That Qwen3-Coder passes the tool-call probe on llama.cpp `b13043`.~~ It does (2026-12-30, Q4_K_M, RTX 3060 Ti): five of five probes, and a conversation that reads, edits and runs.
 - Which of the found models' architectures llama.cpp `b13043` knows. Tencent's translation models (`hunyuan-dense`) were not tried.
 - That a publisher and tag filter finds something useful. Tried on 2026-12-30: good for `coding`, `translation` and `clinical`; a few models for `evaluation`, `red-teaming`, `financial`, `research` and `education`, mostly repackaged by `bartowski`; none for `summarization`, which then uses the registry.
 - How `--fit` behaves inside a container. It was measured as a Windows process.
@@ -352,4 +353,6 @@ None.
 - 2026-12-30: the first `setup` asks for workload and objective; eight more workloads; the search on Hugging Face (FS-013.3.38 to FS-013.3.41); agents and private data (FS-013.3.42 to FS-013.3.44); no default workload.
 - 2026-12-30: approved.
 - 2026-12-30: FS-013.3.35 lists four quantizations per model instead of every file; `fit` keeps its list.
+- 2026-12-31, from the test on a rented RTX 4090 (24 GB RAM, i7-14700K as a virtual machine with 26 cores): a 33 GB model split between GPU and RAM ran at 3 to 6 tokens/s with llama.cpp's 26 threads and at 52 to 61 with 8 or 13. One such test took the whole 15 minutes, and its result won. FS-013.3.14 therefore tries 8 threads, and FS-013.3.24 also stops early on a slow reply.
 - 2026-12-30: FS-013.3.24 stops a benchmark early when the first token takes over twice the goal.
+- 2026-12-30, from the build: a model gets 16,384 tokens also when it is too slow at 32,768 (FS-013.3.5); registry models with GGUF files only run on llama.cpp on every machine (FS-013.3.12); files on disk are tested only when they can still win (FS-013.3.13).

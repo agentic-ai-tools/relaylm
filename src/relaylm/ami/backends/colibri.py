@@ -15,9 +15,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from relaylm import engines, process
 from relaylm.ami import artifacts
@@ -503,6 +504,10 @@ class ColibriBackend:
         return CONFIG_DIR / "colibri.pid"
 
     @property
+    def _args_file(self) -> Path:
+        return CONFIG_DIR / "colibri.args.json"
+
+    @property
     def _log(self) -> Path:
         return CONFIG_DIR / "colibri.log"
 
@@ -760,6 +765,7 @@ class ColibriBackend:
         self._started = process.started_at(self._proc.pid)
         record = f"{self._proc.pid} {self._started or ''}".strip()
         self._pid_file.write_text(record, encoding="utf-8")
+        self._args_file.write_text(json.dumps(launch.args), encoding="utf-8")
         deadline = time.monotonic() + _READY_TIMEOUT_S
         while time.monotonic() < deadline and self._proc.poll() is None:
             if self.health():
@@ -772,6 +778,19 @@ class ColibriBackend:
         last = self._last_log_line()
         self.stop()
         raise RuntimeError(f"coli did not start: {last or 'no output'}")
+
+    def resume(self, was: InferenceEndpoint) -> InferenceEndpoint:
+        """Start the server that served `was` again, with the arguments it had;
+        its new record. RuntimeError when that fails."""
+        try:
+            args = json.loads(self._args_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("its arguments were not saved") from exc
+        self.host = urlsplit(was.host_url).hostname or LOOPBACK
+        self._serving = None
+        self.start(LaunchSpec(args, {}, self.port))
+        pid = self._proc.pid if self._proc else None
+        return replace(was, pid=pid, pid_started=self._started)
 
     def _register(self, pid: int) -> None:
         if self._serving is None:

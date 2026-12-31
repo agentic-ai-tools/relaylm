@@ -37,6 +37,7 @@ def _manager(existing: list[ManagedContainer] | None = None) -> MagicMock:
     m.find_existing.return_value = existing or []
     m.held_memory_gb.return_value = None
     m.serves_gguf.return_value = False
+    m.serves_profile.return_value = False
     m.reconcile.return_value = (
         "cid",
         False,

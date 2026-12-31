@@ -1079,3 +1079,43 @@ def test_a_server_that_does_not_end_stays_recorded(fake, tmp_path, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path / "config")
     fake.coli = coli
+
+
+# FS-013.6.6
+def test_resume_uses_the_arguments_it_had(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from relaylm.ami.backends import colibri
+    from relaylm.ami.backends.base import LaunchSpec
+    from relaylm.ami.endpoints import InferenceEndpoint
+
+    monkeypatch.setattr(colibri, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(colibri, "find_coli", lambda config: None)
+    started: list[list[str]] = []
+
+    class Proc:
+        pid = 77
+
+        def poll(self) -> None:
+            return None
+
+    def start(args: list[str], log: object, env: object) -> Proc:
+        started.append(args)
+        return Proc()
+
+    monkeypatch.setattr(colibri.process, "start", start)
+    monkeypatch.setattr(colibri.process, "started_at", lambda pid: 5)
+    monkeypatch.setattr(colibri, "probe_tool_calls", lambda url: True)
+    was = InferenceEndpoint(
+        "colibri", "m", "m", "http://127.0.0.1:8001/v1", None, 4096, 30.0, 1.0, 3
+    )
+    backend = colibri.ColibriBackend({})
+    with pytest.raises(RuntimeError, match="not saved"):
+        backend.resume(was)
+    healthy = iter([False, True, False, True])
+    monkeypatch.setattr(backend, "health", lambda: next(healthy))
+    monkeypatch.setattr(backend, "stop", lambda: None)
+    backend.start(LaunchSpec(["coli", "serve"], {}, 8001))
+    now = backend.resume(was)
+    assert started == [["coli", "serve"]] * 2
+    assert (now.pid, now.pid_started, now.model) == (77, 5, "m")
