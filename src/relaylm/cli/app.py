@@ -730,6 +730,17 @@ def setup(
         "model is down or the prompt is too long (default: as saved, else off). "
         "A cloud model asked for by name still works.",
     ),
+    workload: str | None = typer.Option(
+        None,
+        "--workload",
+        help="What the model is for, as in `relaylm optimize`: one model is chosen "
+        "for it and tuned. The first setup asks.",
+    ),
+    objective: str | None = typer.Option(
+        None,
+        "--objective",
+        help="With a workload: balanced (default), quality or speed.",
+    ),
     no_colibri: bool = typer.Option(
         False,
         "--no-colibri",
@@ -738,6 +749,11 @@ def setup(
     ),
 ) -> None:
     """Bootstrap the local AI routing environment."""
+    from relaylm.cli import optimize
+
+    choice = optimize.ask_first(
+        workload, objective, yes, bool(models or backend or max_model_len or team)
+    )
     _run_setup(
         models=models,
         yes=yes,
@@ -753,6 +769,7 @@ def setup(
         native=native,
         bind=bind,
         local_only=local_only,
+        choice=choice,
     )
     if sys.platform != "win32" or team:
         return
@@ -1208,9 +1225,11 @@ def _run_setup(
     bind: str | None = None,
     agents: bool = True,
     local_only: bool | None = None,
+    choice: tuple[str, str] | None = None,
 ) -> None:
     """`relaylm setup`. Ports, runtime and bind address not given are the last
-    setup's. `agents=False`: leave the coding agents' config alone (FR-001)."""
+    setup's. `agents=False`: leave the coding agents' config alone (FR-001).
+    `choice`: the workload and objective to tune a model for first."""
     from relaylm.config.backup import create_backup
     from relaylm.config.loader import load_config, save_config
     from relaylm.container.runtime import image_id, runtime_of
@@ -1372,6 +1391,10 @@ def _run_setup(
     if rt and not (models or engine or max_model_len or team):
         from relaylm.cli import optimize
 
+        if choice:
+            busy = new_mode or any(c.role == "true" for c in foreign)
+            optimize.tune_one(choice, last, hardware, rt, port, yes, local_only, busy)
+            last = load_config()
         saved = optimize.for_setup(last, hardware, rt, port)
         if saved:
             backend = saved.profile.backend
@@ -1435,7 +1458,7 @@ def _run_setup(
         return spec.name, check_access(spec.name, hf_token)
 
     hf_token = os.environ.get("HF_TOKEN")
-    if not hf_token and not yes:
+    if not (hf_token or yes or saved):  # a saved model is on this disk
         typer.echo(
             "Hugging Face token not set. A token enables higher download "
             "rate limits and access to gated models "
@@ -1445,7 +1468,7 @@ def _run_setup(
         hf_token = entered or None
     if hf_token:
         typer.echo("Using HF_TOKEN for Hugging Face authentication.")
-    else:
+    elif not saved:
         typer.echo(
             "No HF_TOKEN set — downloads will be unauthenticated and rate-limited. "
             "Set HF_TOKEN in your environment to authenticate."

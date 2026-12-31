@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 _START_S = 900.0  # as `setup` waits
 _REQUEST_S = 300.0
 _PROGRESS_S = 15.0
+_SETUP_TESTS = 3
 _SHOWN = 5  # candidates listed before the question
 
 
@@ -134,6 +135,36 @@ def ask_workload() -> str:
             return names[int(answer) - 1]
 
 
+def ask_first(
+    workload: str | None, objective: str | None, yes: bool, by_hand: bool
+) -> tuple[str, str] | None:
+    """The workload and objective `setup` tunes a model for: as given, or asked
+    on the first one (FS-013.3.45, FS-013.3.46). `by_hand`: the user chose the
+    model, engine or context."""
+    from relaylm.config.loader import load_config
+
+    if workload is not None and by_hand:
+        raise _refuse(
+            "--workload chooses the model and its settings, so it does not go with "
+            "--models, --backend, --max-model-len or --team. To tune a model you "
+            "name: relaylm optimize --model NAME --workload " + workload
+        )
+    check_choice(workload, objective or "balanced")
+    first = not load_config().get("models") and not (yes or by_hand)
+    if workload is None and first and _interactive():
+        workload = ask_workload()
+        while objective is None:
+            answer = typer.prompt(
+                "What matters most: balanced, quality or speed", default="balanced"
+            )
+            objective = answer if answer in opt.OBJECTIVES else None
+    if workload is None:
+        if objective is not None:
+            raise _refuse("--objective needs --workload")
+        return None
+    return workload, objective or "balanced"
+
+
 def check_choice(workload: str | None, objective: str) -> None:
     """Exit code 2 for a value that does not exist."""
     if workload is not None and workload not in opt.WORKLOADS:
@@ -159,6 +190,18 @@ def decide_local_only(
         "prompts to relaylm-auto stay on this machine?",
         default=True,
     )
+
+
+def _decide(
+    workload: opt.Workload, asked: bool | None, config: dict[str, Any], yes: bool
+) -> bool:
+    local = decide_local_only(workload, asked, config, yes)
+    if workload.private:
+        typer.echo(
+            "Nobody checked this model's answers for professional use: have a "
+            "professional review them."
+        )
+    return local
 
 
 def _progress(what: str) -> Callable[[int, int], None]:
@@ -940,12 +983,7 @@ def run(
             "https://podman.io/docs/installation"
         )
     workload = opt.WORKLOADS[workload_name or ask_workload()]
-    local = decide_local_only(workload, local_only, config, yes)
-    if workload.private:
-        typer.echo(
-            "Nobody checked this model's answers for professional use: have a "
-            "professional review them."
-        )
+    local = _decide(workload, local_only, config, yes)
 
     hardware = detect()
     typer.echo(f"Detected hardware: {hardware}")
@@ -1015,6 +1053,71 @@ def run(
         "\nRunning now, and saved for future setups. "
         "Undo with: relaylm optimize --reset"
     )
+
+
+def tune_one(
+    choice: tuple[str, str],
+    config: dict[str, Any],
+    hardware: "HardwareProfile",
+    rt: str,
+    port: int,
+    yes: bool,
+    local_only: bool | None,
+    busy: bool,
+) -> None:
+    """For `setup`: tune the one model that ranks first by estimate, and save it
+    (FS-013.3.47). When that does not work, `setup` picks a model by itself.
+    `busy`: `setup` is still to stop servers that hold the memory."""
+    from relaylm.models.registry import REGISTRY
+
+    workload, objective = opt.WORKLOADS[choice[0]], choice[1]
+    local = _decide(workload, local_only, config, yes)
+    _apply_local_only(config, local)
+
+    def go_on(why: str) -> None:
+        typer.echo(
+            f"{why}, so setup picks a model by itself. To tune one later: "
+            f"relaylm optimize --workload {workload.name}"
+        )
+
+    if busy:
+        return go_on("Servers of another setup still run")
+    session = Session(rt, port, hardware.has_nvidia_gpu)
+    store = _Store(session)
+    hardware = _with_paused_memory(session, hardware, config)
+    topo = _topology(hardware)
+    online = find_online(workload, topo, None, yes)
+    order = shortlist(
+        session,
+        store,
+        hardware,
+        topo,
+        REGISTRY,
+        workload,
+        objective,
+        False,
+        online,
+        yes,
+    )[:1]
+    if not order:
+        return go_on("No model for this workload fits the free memory")
+    _announce(order, store, local, config, online)
+    if not yes and not typer.confirm("Go on?", default=True):
+        typer.echo("Setup stopped. No server was changed.")
+        raise typer.Exit
+    try:
+        store.get(order[0])
+        done = tune(
+            session, store, order, workload, objective, topo, lambda c: False, yes,
+            max_tests=_SETUP_TESTS,
+        )  # fmt: skip
+    except (RuntimeError, OSError) as exc:
+        if isinstance(exc, typer.Exit | typer.Abort) and exc.__cause__ is None:
+            raise
+        return go_on("Tuning failed" if exc.__cause__ else str(exc))
+    if not done:
+        return go_on("No tested configuration works")
+    typer.echo("`relaylm optimize` compares more models.\n")
 
 
 def tune(

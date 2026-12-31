@@ -57,6 +57,10 @@ runs your working copy, so code edits take effect on the next run.
 relaylm setup --yes
 ```
 
+The first `relaylm setup` asks what you will use the model for, then picks, downloads
+and tunes one for that (see [First Setup](docs/guide.md#first-setup)). With `--yes`
+it asks nothing and picks a general model.
+
 This will:
 
 1. Detect your hardware (RAM, CPU cores, GPU)
